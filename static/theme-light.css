@@ -285,6 +285,26 @@ html {
   color: #ffffff;
 }
 
+.category-sheet {
+  border-color: var(--line);
+  background: linear-gradient(180deg, #fffefa 0%, #fbf8f0 100%);
+}
+
+.category-head {
+  border-bottom-color: var(--line);
+}
+
+.category-back {
+  border-color: rgba(28, 24, 16, 0.16);
+  background: rgba(24, 20, 14, 0.78);
+  color: #ffffff;
+}
+
+.category-back:hover {
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(24, 20, 14, 0.9);
+}
+
 .detail-sheet {
   border-color: var(--line);
   background: linear-gradient(180deg, #fffefa 0%, #fbf8f0 100%);
@@ -327,6 +347,20 @@ html {
 .fact.star {
   border-color: rgba(169, 122, 0, 0.22);
   background: rgba(255, 212, 59, 0.14);
+  color: var(--accent-strong);
+}
+
+.fact-button:hover,
+.fact-button:focus-visible {
+  border-color: rgba(169, 122, 0, 0.36);
+  background: rgba(255, 212, 59, 0.16);
+  color: var(--text);
+}
+
+.fact-button.star:hover,
+.fact-button.star:focus-visible {
+  border-color: rgba(169, 122, 0, 0.4);
+  background: rgba(255, 212, 59, 0.22);
   color: var(--accent-strong);
 }
 

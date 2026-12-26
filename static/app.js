@@ -33,6 +33,16 @@
     pcm_s16le: 'PCM', pcm_s24le: 'PCM', pcm_s32le: 'PCM', wmav2: 'WMA',
     aac_latm: 'AAC',
   };
+  const FACT_CATEGORY_LABELS = {
+    year: '年份',
+    duration: '时长',
+    rating: '评分',
+    resolution: '分辨率',
+    hdr: 'HDR',
+    codec: '视频编码',
+    audio: '音频',
+    genre: '类型',
+  };
 
   const els = {};
   const state = {
@@ -47,6 +57,7 @@
     sort: 'added',
     query: '',
     selectedId: null,
+    viewStack: [],
     fetchInFlight: false,
     scanRequest: false,
     updateBusy: false,
@@ -55,7 +66,6 @@
     eventSource: null,
     fallbackPolling: false,
     statusReturnFocus: null,
-    detailReturnFocus: null,
     player: null,
     playSeq: 0,
     toastTimer: null,
@@ -76,6 +86,9 @@
       'detailOriginal', 'detailFacts', 'playPrimary', 'playPrimaryIcon',
       'playPrimaryText', 'qualityControl', 'qualitySelect',
       'detailOverview', 'detailSpecs', 'detailPath', 'copyPath',
+      'categoryLayer', 'categorySheet', 'categoryBack', 'categoryKicker',
+      'categoryTitle', 'categorySummary', 'categoryBody', 'categoryEmpty',
+      'categoryGrid',
       'statusLayer', 'statusSheet', 'statusClose', 'statusBody', 'playerLayer',
       'playerStage', 'playerVideo', 'playerClose', 'playerKicker', 'playerTitle', 'playerBadges',
       'playerControls', 'playerTimeline', 'playerSeek', 'playerBuffered', 'playerPlayed',
@@ -374,10 +387,13 @@
       }
     }
     state.items = incoming;
-    if (!els.detailLayer.hidden && state.selectedId && !state.player) {
-      if (!incoming.some((item) => item.id === state.selectedId)) {
-        closeDetail({ restoreFocus: false });
-      }
+    const previousStackLength = state.viewStack.length;
+    state.viewStack = state.viewStack.filter(
+      (entry) => entry.type !== 'detail' || incoming.some((item) => item.id === entry.itemId)
+    );
+    const top = topView();
+    if (state.viewStack.length !== previousStackLength || (top && top.type === 'category')) {
+      showTopView({ focus: false });
     }
     render();
   }
@@ -507,6 +523,10 @@
         return tokens.every((token) => haystack.includes(token));
       });
     }
+    return sortLibraryItems(list);
+  }
+
+  function sortLibraryItems(list) {
     const sorted = [...list];
     const sort = state.sort;
     if (sort === 'title') {
@@ -713,6 +733,7 @@
     }
 
     const play = makeEl('span', 'card-play');
+    play.title = '直接播放';
     const playIcon = document.createElement('span');
     playIcon.innerHTML = SVG.play;
     play.appendChild(playIcon.firstElementChild || playIcon);
@@ -743,6 +764,41 @@
     if (item.hardlinked) parts.push('硬链接文件');
     if (!item.playable) parts.push('格式无法识别');
     return parts.join('，');
+  }
+
+  function defaultTranscodeQuality(item) {
+    const video = (item.media && item.media.video) || {};
+    const { height } = videoDisplaySize(video);
+    if (height >= 1080) return '1080';
+    if (height >= 720) return '720';
+    return '480';
+  }
+
+  function playItemDirect(item) {
+    if (!item) return;
+    if (!item.playable) {
+      showToast('该文件无法识别视频流');
+      return;
+    }
+    const quality = item.direct_playable ? 'original' : defaultTranscodeQuality(item);
+    const mode = quality === 'original' ? 'direct' : 'transcode';
+    openPlayer(item, mode, quality);
+  }
+
+  function handleCardClick(event) {
+    const card = event.target.closest('.media-card');
+    if (!card) return;
+    const item = findItem(card.dataset.id);
+    if (!item) {
+      showToast('媒体项已不存在');
+      return;
+    }
+    if (event.target.closest('.card-play')) {
+      event.preventDefault();
+      playItemDirect(item);
+      return;
+    }
+    openDetail(item.id, card);
   }
 
   function appendMetaParts(parent, item) {
@@ -781,23 +837,94 @@
       showToast('媒体项已不存在');
       return;
     }
-    state.selectedId = itemId;
-    state.detailReturnFocus = trigger || document.activeElement;
-    fillDetail(item);
-    els.detailLayer.hidden = false;
+    pushView({ type: 'detail', itemId }, trigger);
+  }
+
+  function openCategory(fact, trigger) {
+    if (!fact || !fact.key) return;
+    pushView({
+      type: 'category',
+      fact: {
+        key: fact.key,
+        value: fact.value,
+        label: fact.label || fact.text || fact.value || '',
+        text: fact.text || '',
+      },
+    }, trigger);
+  }
+
+  function topView() {
+    return state.viewStack[state.viewStack.length - 1] || null;
+  }
+
+  function pushView(entry, trigger) {
+    entry.trigger = trigger || document.activeElement;
+    state.viewStack.push(entry);
+    if (entry.type === 'detail') els.detailLayer.scrollTop = 0;
+    if (entry.type === 'category') els.categoryBody.scrollTop = 0;
+    showTopView({ focus: true });
+  }
+
+  function showTopView({ focus = false } = {}) {
+    while (state.viewStack.length) {
+      const top = topView();
+      if (!top || top.type !== 'detail' || findItem(top.itemId)) break;
+      state.viewStack.pop();
+    }
+    const top = topView();
+    const detailOpen = Boolean(top && top.type === 'detail');
+    const categoryOpen = Boolean(top && top.type === 'category');
+    state.selectedId = detailOpen ? top.itemId : null;
+    els.detailLayer.hidden = !detailOpen;
+    els.categoryLayer.hidden = !categoryOpen;
+    if (detailOpen) {
+      const item = findItem(top.itemId);
+      if (item) fillDetail(item);
+      if (focus) {
+        window.requestAnimationFrame(() => els.detailSheet.focus({ preventScroll: true }));
+      }
+    } else if (categoryOpen) {
+      renderCategoryView(top);
+      if (focus) {
+        window.requestAnimationFrame(() => els.categorySheet.focus({ preventScroll: true }));
+      }
+    }
     syncBodyLock();
-    window.requestAnimationFrame(() => els.detailSheet.focus({ preventScroll: true }));
+  }
+
+  function popView({ restoreFocus = true } = {}) {
+    if (!state.viewStack.length) return;
+    const popped = state.viewStack.pop();
+    const top = topView();
+    showTopView({ focus: restoreFocus && Boolean(top) });
+    if (restoreFocus && !top && popped.trigger && popped.trigger.isConnected) {
+      window.requestAnimationFrame(() => popped.trigger.focus({ preventScroll: true }));
+    }
   }
 
   function closeDetail({ restoreFocus = true } = {}) {
-    if (els.detailLayer.hidden) return;
-    els.detailLayer.hidden = true;
-    state.selectedId = null;
-    syncBodyLock();
-    if (restoreFocus && state.detailReturnFocus && state.detailReturnFocus.isConnected) {
-      state.detailReturnFocus.focus({ preventScroll: true });
+    const top = topView();
+    if (!top || top.type !== 'detail') return;
+    popView({ restoreFocus });
+  }
+
+  function renderCategoryView(entry) {
+    const fact = entry.fact || {};
+    const label = fact.label || fact.text || fact.value || '';
+    els.categoryKicker.textContent = `分类 · ${FACT_CATEGORY_LABELS[fact.key] || '其他'}`;
+    els.categoryTitle.textContent = label;
+    const items = getCategoryItems(fact);
+    els.categorySummary.textContent = `共 ${items.length} 个视频`;
+    const hasItems = items.length > 0;
+    els.categoryEmpty.hidden = hasItems;
+    els.categoryGrid.hidden = !hasItems;
+    if (!hasItems) {
+      els.categoryGrid.replaceChildren();
+      return;
     }
-    state.detailReturnFocus = null;
+    const fragment = document.createDocumentFragment();
+    for (const item of items) fragment.appendChild(createCard(item));
+    els.categoryGrid.replaceChildren(fragment);
   }
 
   function fillDetail(item) {
@@ -849,34 +976,112 @@
     updateDetailState(item);
   }
 
-  function renderDetailFacts(item) {
-    clearNode(els.detailFacts);
+  function audioFactText(audio) {
+    if (!audio) return '';
+    const channels = channelsLabel(audio);
+    return `${audioLabel(audio.codec)}${channels ? ` ${channels}` : ''}`;
+  }
+
+  function detailFactsFor(item) {
     const media = item.media || {};
     const video = media.video;
     const facts = [];
-    if (item.year) facts.push({ text: String(item.year) });
+    if (item.year) {
+      const year = String(item.year);
+      facts.push({ text: year, key: 'year', value: year, label: year });
+    }
     const duration = formatDuration(media.duration);
-    if (duration) facts.push({ text: duration });
-    if (item.rating) facts.push({ text: String(item.rating), icon: SVG.star, className: 'star' });
+    if (duration) {
+      facts.push({ text: duration, key: 'duration', value: duration, label: duration });
+    }
+    if (item.rating) {
+      const rating = String(item.rating);
+      facts.push({
+        text: rating,
+        icon: SVG.star,
+        className: 'star',
+        key: 'rating',
+        value: rating,
+        label: rating,
+      });
+    }
     if (video) {
       const resolution = resolutionLabel(video);
       const { width, height } = videoDisplaySize(video);
-      if (resolution) facts.push({ text: `${resolution}${width && height ? ` · ${width}×${height}` : ''}` });
-      if (video.hdr) facts.push({ text: video.hdr });
-      facts.push({ text: codecLabel(video.codec) });
+      if (resolution) {
+        facts.push({
+          text: `${resolution}${width && height ? ` · ${width}×${height}` : ''}`,
+          key: 'resolution',
+          value: resolution,
+          label: resolution,
+        });
+      }
+      if (video.hdr) {
+        facts.push({ text: video.hdr, key: 'hdr', value: video.hdr, label: video.hdr });
+      }
+      facts.push({
+        text: codecLabel(video.codec),
+        key: 'codec',
+        value: String(video.codec || '').toLowerCase(),
+        label: codecLabel(video.codec),
+      });
     }
-    if (item.media && item.media.audio) {
-      const channels = channelsLabel(item.media.audio);
-      facts.push({ text: `${audioLabel(item.media.audio.codec)}${channels ? ` ${channels}` : ''}` });
+    if (media.audio) {
+      const audio = audioFactText(media.audio);
+      facts.push({ text: audio, key: 'audio', value: audio, label: audio });
     }
     for (const genre of (item.genres || []).slice(0, 3)) {
-      facts.push({ text: genre });
+      facts.push({ text: genre, key: 'genre', value: genre, label: genre });
     }
-    if (facts.length === 0) {
-      facts.push({ text: '暂无媒体信息' });
+    return facts;
+  }
+
+  function itemMatchesCategory(item, fact) {
+    const media = item.media || {};
+    const video = media.video || {};
+    const audio = media.audio || null;
+    switch (fact.key) {
+      case 'year':
+        return item.year != null && String(item.year) === String(fact.value);
+      case 'duration':
+        return formatDuration(media.duration) === fact.value;
+      case 'rating':
+        return item.rating != null && String(item.rating) === String(fact.value);
+      case 'resolution':
+        return resolutionLabel(video) === fact.value;
+      case 'hdr':
+        return (video.hdr || '') === fact.value;
+      case 'codec':
+        return String(video.codec || '').toLowerCase() === String(fact.value).toLowerCase();
+      case 'audio':
+        return audioFactText(audio) === fact.value;
+      case 'genre':
+        return (item.genres || []).includes(fact.value);
+      default:
+        return false;
+    }
+  }
+
+  function getCategoryItems(fact) {
+    return sortLibraryItems(state.items.filter((item) => itemMatchesCategory(item, fact)));
+  }
+
+  function renderDetailFacts(item) {
+    clearNode(els.detailFacts);
+    let facts = detailFactsFor(item);
+    if (!facts.length) {
+      facts = [{ text: '暂无媒体信息' }];
     }
     for (const fact of facts) {
-      const chip = makeEl('span', `fact${fact.className ? ` ${fact.className}` : ''}`);
+      const chip = makeEl(
+        fact.key ? 'button' : 'span',
+        `fact${fact.key ? ' fact-button' : ''}${fact.className ? ` ${fact.className}` : ''}`
+      );
+      if (fact.key) {
+        chip.type = 'button';
+        chip.title = '查看同类';
+        chip.addEventListener('click', () => openCategory(fact, chip));
+      }
       if (fact.icon) {
         const icon = document.createElement('span');
         icon.innerHTML = fact.icon;
@@ -1060,7 +1265,7 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.5.0'}`);
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.6.0'}`);
     statusRow(appSection, '说明', '只读读取；不会重命名、移动或改写媒体文件');
   }
 
@@ -1987,7 +2192,10 @@
   // ---- 其他交互 ----
 
   function syncBodyLock() {
-    const locked = !els.detailLayer.hidden || !els.statusLayer.hidden || !els.playerLayer.hidden;
+    const locked = !els.categoryLayer.hidden
+      || !els.detailLayer.hidden
+      || !els.statusLayer.hidden
+      || !els.playerLayer.hidden;
     document.body.classList.toggle('modal-open', locked);
     const playerOpen = !els.playerLayer.hidden;
     for (const node of [els.topbar, els.main]) {
@@ -1995,6 +2203,7 @@
     }
     // 播放器打开时，详情页位于其下方，不应再接收键盘焦点。
     els.detailLayer.inert = playerOpen || !els.statusLayer.hidden;
+    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden;
     els.statusLayer.inert = playerOpen;
   }
 
@@ -2032,6 +2241,7 @@
     let container = null;
     if (!els.playerLayer.hidden) container = els.playerStage;
     else if (!els.statusLayer.hidden) container = els.statusSheet;
+    else if (!els.categoryLayer.hidden) container = els.categorySheet;
     else if (!els.detailLayer.hidden) container = els.detailSheet;
     if (!container) return;
     const focusables = Array.from(container.querySelectorAll(
@@ -2189,6 +2399,7 @@
     els.emptyStatusBtn.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.statusClose.addEventListener('click', closeStatus);
     els.detailClose.addEventListener('click', () => closeDetail());
+    els.categoryBack.addEventListener('click', () => popView());
     els.playerClose.addEventListener('click', () => closePlayer());
     els.playerErrorClose.addEventListener('click', () => closePlayer());
     els.playerRetry.addEventListener('click', () => {
@@ -2212,15 +2423,15 @@
     els.detailLayer.addEventListener('click', (event) => {
       if (event.target === els.detailLayer) closeDetail();
     });
+    els.categoryLayer.addEventListener('click', (event) => {
+      if (event.target === els.categoryLayer) popView();
+    });
     els.statusLayer.addEventListener('click', (event) => {
       if (event.target === els.statusLayer) closeStatus();
     });
 
-    els.mediaGrid.addEventListener('click', (event) => {
-      const card = event.target.closest('.media-card');
-      if (!card) return;
-      openDetail(card.dataset.id, card);
-    });
+    els.mediaGrid.addEventListener('click', handleCardClick);
+    els.categoryGrid.addEventListener('click', handleCardClick);
 
     els.searchInput.addEventListener('input', () => {
       state.query = els.searchInput.value.trim().toLowerCase();
@@ -2419,6 +2630,11 @@
           closeStatus();
           return;
         }
+        if (!els.categoryLayer.hidden) {
+          event.preventDefault();
+          popView();
+          return;
+        }
         if (!els.detailLayer.hidden) {
           event.preventDefault();
           closeDetail();
@@ -2426,7 +2642,9 @@
         }
         return;
       }
-      const modalOpen = !els.detailLayer.hidden || !els.statusLayer.hidden;
+      const modalOpen = !els.categoryLayer.hidden
+        || !els.detailLayer.hidden
+        || !els.statusLayer.hidden;
       if (
         event.key === '/'
         && !event.ctrlKey && !event.metaKey && !event.altKey

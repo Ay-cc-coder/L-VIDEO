@@ -203,6 +203,29 @@
     </section>
   </main>
 
+  <!-- 同分类列表 -->
+  <div class="sheet-layer category-layer" id="categoryLayer" hidden>
+    <section class="category-sheet" id="categorySheet" role="dialog" aria-modal="true" aria-labelledby="categoryTitle" tabindex="-1">
+      <header class="category-head">
+        <button class="category-back" id="categoryBack" type="button" aria-label="返回">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="m14 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>返回</span>
+        </button>
+        <div class="category-heading">
+          <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span><span id="categoryKicker">分类</span></p>
+          <h2 class="category-title" id="categoryTitle"></h2>
+          <p class="category-summary" id="categorySummary"></p>
+        </div>
+      </header>
+      <div class="category-body" id="categoryBody">
+        <p class="category-empty" id="categoryEmpty" hidden>没有同分类的视频</p>
+        <div class="media-grid category-grid" id="categoryGrid"></div>
+      </div>
+    </section>
+  </div>
+
   <!-- 媒体详情 -->
   <div class="sheet-layer" id="detailLayer" hidden>
     <section class="detail-sheet" id="detailSheet" role="dialog" aria-modal="true" aria-labelledby="detailTitle" tabindex="-1">
