@@ -1,0 +1,81 @@
+name: lvideo-mdc
+
+# 使用前：
+#   1. cp .env.example .env，填好媒体路径、PUID/PGID、端口、MDC 密码等；
+#   2. 如果旧的 emby-mdc / mdc 还在运行，先停掉旧 compose，避免 mdc 容器名冲突；
+#   3. docker compose up -d --build
+#
+# 硬链接路径：
+#   宿主机媒体父目录（例）：/vol1/1000/media
+#   MDC 容器内看到的父目录：/media
+#   MDC 硬链接输出目录（例）：/media/library
+#   L-VIDEO 只读看到的输出目录：/library
+#
+# MDC 必须挂载整个父目录 /vol1/1000/media -> /media，才能在 /media/library 内做硬链接；
+# 如果把源目录和目标目录分别挂载成两个不同 bind mount，跨挂载点硬链接会报 EXDEV。
+# 请确认 MDC 里的硬链接输出目录配置为 /media/library；如果不是，请同步修改 LIBRARY_DIR。
+# L-VIDEO 只读挂载 /vol1/1000/media/library，不挂载源目录，也不会写入媒体库。
+
+services:
+  lvideo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: l-video:local
+    container_name: lvideo
+    restart: unless-stopped
+    init: true
+    ports:
+      # 当前 DSH 测试实例占用 18888 时，请在 .env 中把 LVIDEO_PORT 改成 9734 等空闲端口，
+      # 或者先停掉旧实例。改成 9734 后浏览器/WebClip 地址也要改到 :9734。
+      - "${LVIDEO_PORT:-18888}:18888"
+    volumes:
+      # 只存海报缓存和 HLS 临时分片，不是媒体库，可以删除后重建。
+      - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
+      # 只读挂载 MDC 的硬链接输出目录。
+      - "${LIBRARY_DIR:-/vol1/1000/media/library}:/library:ro"
+    environment:
+      TZ: Asia/Shanghai
+      # 容器内以该用户运行，/config 会自动 chown。
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      # /dev/dri 的组 GID；用 `getent group video render` 在宿主机确认。
+      VIDEO_GID: "${VIDEO_GID:-44}"
+      RENDER_GID: "${RENDER_GID:-105}"
+    devices:
+      # Intel/AMD 的 VAAPI / QSV 硬解；如果宿主机没有 /dev/dri，可以删除这一项。
+      - /dev/dri:/dev/dri
+    # NVIDIA 硬解：宿主机安装 nvidia-container-toolkit 后取消 runtime 注释，
+    # 并把下面两个环境变量加入上面的 environment。
+    # runtime: nvidia
+    # NVIDIA_VISIBLE_DEVICES: all
+    # NVIDIA_DRIVER_CAPABILITIES: video,utility
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mdc:
+    image: mdcng/mdc:v1.36.0
+    container_name: mdc
+    restart: unless-stopped
+    ports:
+      - "9208:9208"
+    volumes:
+      # 如果要沿用现有 MDC 配置，把 MDC_CONFIG_DIR 指向原来的 mdc 配置目录。
+      - "${MDC_CONFIG_DIR:-./mdc}:/config"
+      # 必须挂父目录，不能分别挂源目录和目标目录，否则硬链接会报 EXDEV。
+      - "${MEDIA_PARENT:-/vol1/1000/media}:/media"
+    environment:
+      TZ: Asia/Shanghai
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      MDC_USERNAME: "${MDC_USERNAME:-admin}"
+      # 不要在本文件里写明文密码；放进 .env，且 .env 已被 .gitignore 忽略。
+      MDC_PASSWORD: "${MDC_PASSWORD:?请在 .env 中设置 MDC_PASSWORD}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

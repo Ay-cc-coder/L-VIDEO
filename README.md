@@ -100,6 +100,33 @@ cd /vol2/@appshare/fn-deepseek-harness/自用播放器
 
 缓存目录默认是隐藏目录 `.fnplayer/`，不会出现在媒体列表中。可以随时删除，重启后会重新生成。
 
+## Docker Compose（与 MDC 一起使用）
+
+仓库根目录提供 `Dockerfile`、`docker-compose.yml` 和 `.env.example`。示例按下面的硬链接路径编写：
+
+| 位置 | 宿主机路径 | 容器内路径 |
+| --- | --- | --- |
+| MDC 媒体父目录 | `/vol1/1000/media` | MDC：`/media` |
+| MDC 硬链接输出目录 | `/vol1/1000/media/library` | MDC：`/media/library`；L-VIDEO：`/library`（只读） |
+
+MDC 必须挂载整个父目录，不能把源目录和目标目录分别挂成两个 bind mount，否则跨挂载点硬链接会报 `EXDEV`。请确认 MDC 的硬链接输出目录配置为 `/media/library`；如果你在 MDC 里改成了别的目录，需要同步修改 `.env` 里的 `LIBRARY_DIR`。
+
+安装步骤：
+
+```bash
+git clone git@github.com:Ay-cc-coder/L-VIDEO.git
+cd L-VIDEO
+cp .env.example .env
+# 编辑 .env：媒体路径、端口、PUID/PGID、MDC 密码
+docker compose up -d --build
+```
+
+- 默认访问端口是 `18888`。如果当前的 DSH 测试实例仍在运行并占用 18888，先把 `.env` 里的 `LVIDEO_PORT` 改成 `9734` 等空闲端口，或者先停掉测试实例。
+- 如果之前运行的是 `emby-mdc`，请先停掉旧 compose，否则 `container_name: mdc` 会冲突。
+- 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
+- `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
+- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 来自 Debian，包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。
+
 ## 识别规则
 
 ### 视频格式
@@ -234,6 +261,11 @@ sudo usermod -aG video,render <运行本程序的用户>
 ├── server.py              # HTTP 服务、实时监听、识别、GPU 检测、HLS 转码
 ├── start.sh               # 启动脚本
 ├── service.sh             # 后台启动 / 停止 / 状态
+├── Dockerfile             # 容器镜像
+├── docker-entrypoint.sh   # PUID/PGID 与 GPU 组处理
+├── docker-compose.yml     # L-VIDEO + MDC 组合示例
+├── .env.example           # 部署路径/端口/密码模板
+├── .dockerignore
 ├── static/
 │   ├── index.html         # 页面
 │   ├── style.css          # 基础样式
@@ -243,6 +275,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 │   └── vendor/hls.min.js  # hls.js 1.5.20 + 许可证
 ├── tests/test_core.py     # 核心识别逻辑测试
 ├── README.md
+├── .gitignore
 └── .fnplayer/             # 运行时生成：缓存、检测片段、HLS 分片
 ```
 

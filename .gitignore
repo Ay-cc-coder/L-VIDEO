@@ -3,6 +3,10 @@ __pycache__/
 *.pyc
 *.log
 *.pid
+.env
+/lvideo/
+/mdc/
+/config/
 
 # 本地媒体库内容只读保存，不随程序源码上传
 MIMK-136/
