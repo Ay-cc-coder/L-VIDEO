@@ -125,7 +125,7 @@ docker compose up -d --build
 - 如果之前运行的是 `emby-mdc`，请先停掉旧 compose，否则 `container_name: mdc` 会冲突。
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
-- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 来自 Debian，包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。
+- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。
 
 ## 识别规则
 

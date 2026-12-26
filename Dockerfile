@@ -14,6 +14,9 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ffmpeg \
         gosu \
+        i965-va-driver \
+        intel-media-va-driver \
+        mesa-va-drivers \
         passwd \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
