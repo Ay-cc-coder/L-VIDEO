@@ -146,6 +146,7 @@ docker compose up -d --build
 ### 常见构建问题
 
 - `failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory`：这是旧版 YAML 使用 `build.context: .` 时的错误。最新 YAML 已把构建上下文改成 GitHub `main`，不再要求本地源码；如果仍出现，请换成仓库里的最新 `docker-compose.yml`。
+- `fatal: could not read Username for 'https://github.com'` / `failed to fetch remote https://github.com/Ay-cc-coder/L-VIDEO.git`：构建时无法匿名读取仓库，说明仓库仍是私有的（或地址写错）。把 GitHub 仓库设为 Public 后重试；无痕窗口能打开仓库页面即表示已公开。
 - `Image l-video:local Pulling` / `pull access denied`：`l-video:local` 是本地构建的镜像标签，不是远程仓库镜像，所以无法 pull。它本身不是私有仓库权限问题。最新 `docker-compose.yml` 已加入 `pull_policy: build`，会直接本地构建；如果仍看到 `Pulling`，说明使用的是旧 YAML。
 - `The "MDC_PASSWORD" variable is not set`：缺少 `.env`，或 `.env` 不在 compose 文件目录。执行 `cp .env.example .env` 后填写变量。
 - 远程构建要求仓库公开；如果以后改回私有仓库，需要让 Docker BuildKit 获得 GitHub 凭据，或把 `build.context` 改回本地源码目录。当前没有使用 GHCR 镜像。
