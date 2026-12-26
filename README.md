@@ -16,7 +16,7 @@
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 
-版本：`0.6.0`
+版本：`0.6.1`
 
 ## 界面预览
 
@@ -130,7 +130,9 @@ docker compose up -d --build
 - 如果之前运行的是 `emby-mdc`，请先停掉旧 compose，否则 `container_name: mdc` 会冲突。
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
-- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。当前仓库尚未发布镜像；构建上下文是公开的 GitHub 源码。
+- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。
+- 容器启动时会自动读取 `/dev/dri` 和 `/dev/nvidia*` 设备节点所属的组并加入运行用户，`VIDEO_GID` / `RENDER_GID` 只是兜底值。NVIDIA 硬解还需要宿主机配置 `nvidia-container-toolkit`，并在 compose 里启用 `runtime: nvidia` 及 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器出现 `/dev/nvidia0`。
+- 修改 `docker-entrypoint.sh`、`Dockerfile` 或系统依赖后必须重新构建镜像；页面上的“更新”按钮只更新 `server.py` 和 `static/`，不会更新容器启动脚本。
 
 ### 后续更新与页面更新按钮
 
@@ -199,7 +201,7 @@ mp4 m4v mkv avi mov wmv flv webm ts m2ts mts mpg mpeg vob rmvb rm
 详情页只有一个“播放”按钮；播放方式由旁边的“分辨率”选择自动决定：
 
 - **原画**：不经过服务端转码，直接把原始文件交给浏览器解码。MP4 H.264/AAC 通常可用；Chrome / Edge 在部分环境下也能直接播放 MKV / HEVC。浏览器是否支持某种封装和编码取决于浏览器版本、操作系统和解码器；不支持时页面会提示，并可通过“改为转码播放”切回转码。
-- **1080P / 720P / 480P**：由 FFmpeg 解码并输出浏览器可播放的 H.264 + AAC HLS 流。有可用显卡时优先使用 **NVIDIA NVDEC / NVENC**，其次 **VAAPI**，再次 **Intel QSV**；显卡不可用或硬解启动失败时回退到 CPU（libx264）。当前部署没有 GPU 权限，所以这几个选项会走 CPU 转码。
+- **1080P / 720P / 480P**：由 FFmpeg 解码并输出浏览器可播放的 H.264 + AAC HLS 流。有可用显卡时优先使用 **NVIDIA NVDEC / NVENC**，其次 **VAAPI**，再次 **Intel QSV**；显卡不可用或硬解启动失败时回退到 CPU（libx264）。当前运行环境没有可用 GPU 权限时，这几个选项会走 CPU 转码。
 
 分辨率的默认值是“原画”。选择低分辨率才会触发转码；效果和实际使用的解码方式会显示在播放器上方的标签里。播放时底部控制条也有分辨率下拉框，切换时会保留当前播放位置和暂停/播放状态，并自动切换到直连或转码。
 
@@ -227,6 +229,15 @@ sudo usermod -aG video,render <运行本程序的用户>
 与 VAAPI 相同的 `/dev/dri` 权限，并要求 FFmpeg 编译了 QSV / libvpl。VAAPI 不可用时会尝试这一路径。
 
 以 root 运行可以绕开组权限问题，但**不建议**在多人环境里使用 root 运行。更合理的方式是给 FNOS 上的专用服务用户授予 `video`、`render` 组和所需的设备访问权限。
+
+**Docker 容器**
+
+- 最新启动脚本会读取 `/dev/dri`、`/dev/nvidia*` 设备节点的 GID 并加入运行用户；重建镜像后可用 `docker logs lvideo | grep 运行用户` 查看启动时解析到的用户组。
+- 如果 VAAPI/QSV 仍不可用，检查实际 Python 进程的组（容器启用 `init: true` 时 PID 1 是 docker-init，不是 Python）、`docker exec lvideo ls -l /dev/dri` 以及宿主机上的 `getent group video render`：
+  ```bash
+  docker exec lvideo sh -c 'for p in /proc/[0-9]*; do grep -qa server.py "$p/cmdline" 2>/dev/null && grep -E "^(Uid|Gid|Groups):" "$p/status"; done'
+  ```
+- NVIDIA 需要在 compose 中启用 `runtime: nvidia` 和 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器看到 `/dev/nvidia0`。
 
 ### 当前部署环境说明
 

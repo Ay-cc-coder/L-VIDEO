@@ -606,5 +606,13 @@ class RotatedPlaybackTests(unittest.TestCase):
                 manager.shutdown()
 
 
+class EntrypointTests(unittest.TestCase):
+    def test_supplementary_groups_survive_gosu(self) -> None:
+        script = (ROOT_DIR / "docker-entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn("stat -c '%g'", script)
+        self.assertIn('exec gosu "$RUN_USER" "$@"', script)
+        self.assertNotIn('exec gosu "$PUID:$PGID"', script)
+
+
 if __name__ == "__main__":
     unittest.main()

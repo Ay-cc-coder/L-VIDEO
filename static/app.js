@@ -1265,7 +1265,7 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.6.0'}`);
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.6.1'}`);
     statusRow(appSection, '说明', '只读读取；不会重命名、移动或改写媒体文件');
   }
 
