@@ -10,6 +10,7 @@
 - 播放器显示完整总时长，支持任意位置拖动；转码播放时跳到尚未生成的位置会自动从目标时间重新开始转码；
 - 读取显示矩阵/旋转元数据；竖屏视频在宽屏窗口中自动切换为竖向播放器，HLS 转码目标尺寸也按旋转后的显示尺寸计算；带旋转元数据的视频使用 CPU 转码以避免硬件帧跳过旋转，原画直连仍由浏览器处理旋转；
 - Docker 部署配置好更新口令后，页面顶部提供远程更新按钮，可从 GitHub 拉取最新应用代码，不需要每次手动拉取仓库；
+- Docker Compose 的构建上下文直接指向 GitHub `main`；重新构建即可拉取最新代码，不需要在 NAS 上 clone 源码或修改版本号；
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 
@@ -113,46 +114,41 @@ cd /vol2/@appshare/fn-deepseek-harness/自用播放器
 
 MDC 必须挂载整个父目录，不能把源目录和目标目录分别挂成两个 bind mount，否则跨挂载点硬链接会报 `EXDEV`。请确认 MDC 的硬链接输出目录配置为 `/media/library`；如果你在 MDC 里改成了别的目录，需要同步修改 `.env` 里的 `LIBRARY_DIR`。
 
-安装步骤：
+构建时 Docker 会直接从 GitHub `main` 获取 `Dockerfile` 和服务端代码，不需要先在 NAS 上 clone 源码；仓库需要是公开的。把本仓库的 `docker-compose.yml` 和 `.env.example` 放到部署目录后执行：
 
 ```bash
-git clone git@github.com:Ay-cc-coder/L-VIDEO.git
-cd L-VIDEO
 cp .env.example .env
 # 编辑 .env：媒体路径、端口、PUID/PGID、MDC 密码、远程更新口令/token
 docker compose up -d --build
 ```
 
+以后再次执行 `docker compose up -d --build`，Docker 会重新获取 GitHub `main` 的最新代码并重建镜像；不需要修改 YAML、不需要写版本号，也不需要维护本地仓库。
+
 - 默认访问端口是 `18888`。如果当前的 DSH 测试实例仍在运行并占用 18888，先把 `.env` 里的 `LVIDEO_PORT` 改成 `9734` 等空闲端口，或者先停掉测试实例。
 - 如果之前运行的是 `emby-mdc`，请先停掉旧 compose，否则 `container_name: mdc` 会冲突。
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
-- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。
+- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。当前仓库尚未发布镜像；构建上下文是公开的 GitHub 源码。
 
-### 远程更新
+### 后续更新与页面更新按钮
 
-compose 把 `/app` 挂载到命名卷 `lvideo_app`，首次启动时从镜像复制代码。之后点击页面右上角的“更新”按钮，程序会从 GitHub 下载当前分支、比较并替换 `server.py` 与 `static/`，然后自动重启进程；不需要重新拉取仓库或重建镜像。
+项目代码更新后不需要改 YAML 或写版本号：
 
-1. 在 `.env` 里设置更新口令，例如 `LVIDEO_UPDATE_TOKEN=一个长的随机字符串`。只有设置后顶部才会出现“更新”按钮；首次点击会询问这个口令。
-2. 仓库目前是私有仓库，需要设置 `LVIDEO_GITHUB_TOKEN`：
-   - GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens
-   - 仓库选择 `Ay-cc-coder/L-VIDEO`，Repository permissions → Contents 设为 Read-only
-   - 把 token 填进 `.env` 的 `LVIDEO_GITHUB_TOKEN`。以后如果把仓库改成公开，可以留空。
-3. 执行一次 `docker compose up -d --build`，让镜像带上更新功能和 `/app` 代码卷。
-4. 点击“更新”：有变化时替换代码并重启，没有变化时提示“已是最新代码”。
+- 执行 `docker compose up -d --build`（或 FNOS Compose 的重新构建/启动），构建上下文会重新获取 GitHub `main` 的最新代码并构建镜像。
+- 页面右上角仍保留“更新”按钮。在 `.env` 设置 `LVIDEO_UPDATE_TOKEN` 后才会显示；首次点击会询问口令，然后下载 `main` 的最新代码，替换 `server.py` / `static/` 并自动重启进程。仓库公开时 `LVIDEO_GITHUB_TOKEN` 可以留空；只有把仓库改回私有或使用私有 fork 时才需要它。
+- 页面按钮更新的是当前容器。容器重建/重新构建后，以镜像里的最新代码为准。
+- 更新按钮范围是 `server.py`（以及后续新增的 Python 模块）和 `static/`；`Dockerfile`、FFmpeg、系统依赖等镜像内容通过重新构建镜像生效。
 
 注意：
 
-- 更新范围是 `server.py`（以及后续新增的 Python 模块）和 `static/`；`Dockerfile`、FFmpeg、系统依赖等镜像内容仍需重新构建镜像。
-- `lvideo_app` 卷会保留通过按钮更新的代码。若要恢复镜像内置代码，停止容器后删除这个卷再启动。
 - 更新接口需要更新口令；如果从公网访问，请放在 HTTPS 反向代理后面，不要直接暴露 HTTP。
 
 ### 常见构建问题
 
-- `failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory`：当前 compose 项目目录没有仓库源码。`build.context: .` 要求 `Dockerfile` 和服务端/前端文件就在 compose 文件所在的目录；只把 YAML 粘贴到 Compose 界面无法构建镜像。请先 clone 仓库，或在 GitHub 下载 ZIP 后上传/解压，再在这个目录执行 `docker compose up -d --build`。
+- `failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory`：这是旧版 YAML 使用 `build.context: .` 时的错误。最新 YAML 已把构建上下文改成 GitHub `main`，不再要求本地源码；如果仍出现，请换成仓库里的最新 `docker-compose.yml`。
 - `Image l-video:local Pulling` / `pull access denied`：`l-video:local` 是本地构建的镜像标签，不是远程仓库镜像，所以无法 pull。它本身不是私有仓库权限问题。最新 `docker-compose.yml` 已加入 `pull_policy: build`，会直接本地构建；如果仍看到 `Pulling`，说明使用的是旧 YAML。
 - `The "MDC_PASSWORD" variable is not set`：缺少 `.env`，或 `.env` 不在 compose 文件目录。执行 `cp .env.example .env` 后填写变量。
-- 私有仓库 clone：可以用 SSH（`git clone git@github.com:Ay-cc-coder/L-VIDEO.git`），也可以使用带 Contents 读取权限的 GitHub token 走 HTTPS；没有终端时，可以在 GitHub 网页下载 ZIP 后放到 NAS。当前 compose 不使用 GHCR 镜像，因此不需要先配置私有镜像仓库。
+- 远程构建要求仓库公开；如果以后改回私有仓库，需要让 Docker BuildKit 获得 GitHub 凭据，或把 `build.context` 改回本地源码目录。当前没有使用 GHCR 镜像。
 
 ## 识别规则
 

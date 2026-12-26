@@ -4,6 +4,9 @@ name: lvideo-mdc
 #   1. cp .env.example .env，填好媒体路径、PUID/PGID、端口、MDC 密码等；
 #   2. 如果旧的 emby-mdc / mdc 还在运行，先停掉旧 compose，避免 mdc 容器名冲突；
 #   3. docker compose up -d --build
+#   4. 服务端镜像直接从公开 GitHub 仓库 main 构建；以后再次执行
+#      docker compose up -d --build 就会获取最新代码，不需要改版本号。
+#      仓库必须保持公开；如果是私有仓库，构建上下文需要额外的 GitHub 凭据。
 #
 # 硬链接路径：
 #   宿主机媒体父目录（例）：/vol1/1000/media
@@ -19,10 +22,11 @@ name: lvideo-mdc
 services:
   lvideo:
     build:
-      context: .
+      # 直接使用 GitHub 上的 main 分支作为构建上下文；不需要本地先 clone。
+      context: https://github.com/Ay-cc-coder/L-VIDEO.git#main
       dockerfile: Dockerfile
     image: l-video:local
-    # 只从本地源码构建，不尝试从 Docker Hub/私有仓库拉取 l-video:local。
+    # 每次都重建，不尝试从镜像仓库拉取 l-video:local。
     pull_policy: build
     container_name: lvideo
     restart: unless-stopped
@@ -32,9 +36,6 @@ services:
       # 或者先停掉旧实例。改成 9734 后浏览器/WebClip 地址也要改到 :9734。
       - "${LVIDEO_PORT:-18888}:18888"
     volumes:
-      # 代码卷：首次从镜像复制；之后“更新”按钮写入这里，容器重建后仍保留。
-      # 如果想让镜像里的新代码重新生效，可以删除这个卷后重建。
-      - "lvideo_app:/app"
       # 只存海报缓存和 HLS 临时分片，不是媒体库，可以删除后重建。
       - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
       # 只读挂载 MDC 的硬链接输出目录。
@@ -49,7 +50,7 @@ services:
       RENDER_GID: "${RENDER_GID:-105}"
       # 远程更新按钮：设置了口令后顶部会出现“更新”按钮；口令在浏览器中只输入一次。
       LVIDEO_UPDATE_TOKEN: "${LVIDEO_UPDATE_TOKEN:-}"
-      # 私有仓库读取 token（fine-grained PAT，Contents: Read）；公开仓库可留空。
+      # 仓库已公开时可留空；如果仓库仍是私有，需要 fine-grained PAT。
       LVIDEO_GITHUB_TOKEN: "${LVIDEO_GITHUB_TOKEN:-}"
       LVIDEO_UPDATE_REPO: "${LVIDEO_UPDATE_REPO:-Ay-cc-coder/L-VIDEO}"
       LVIDEO_UPDATE_REF: "${LVIDEO_UPDATE_REF:-main}"
@@ -90,6 +91,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  lvideo_app:
