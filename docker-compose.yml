@@ -22,6 +22,8 @@ services:
       context: .
       dockerfile: Dockerfile
     image: l-video:local
+    # 只从本地源码构建，不尝试从 Docker Hub/私有仓库拉取 l-video:local。
+    pull_policy: build
     container_name: lvideo
     restart: unless-stopped
     init: true

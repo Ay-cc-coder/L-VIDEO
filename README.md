@@ -147,6 +147,13 @@ compose 把 `/app` 挂载到命名卷 `lvideo_app`，首次启动时从镜像复
 - `lvideo_app` 卷会保留通过按钮更新的代码。若要恢复镜像内置代码，停止容器后删除这个卷再启动。
 - 更新接口需要更新口令；如果从公网访问，请放在 HTTPS 反向代理后面，不要直接暴露 HTTP。
 
+### 常见构建问题
+
+- `failed to solve: failed to read dockerfile: open Dockerfile: no such file or directory`：当前 compose 项目目录没有仓库源码。`build.context: .` 要求 `Dockerfile` 和服务端/前端文件就在 compose 文件所在的目录；只把 YAML 粘贴到 Compose 界面无法构建镜像。请先 clone 仓库，或在 GitHub 下载 ZIP 后上传/解压，再在这个目录执行 `docker compose up -d --build`。
+- `Image l-video:local Pulling` / `pull access denied`：`l-video:local` 是本地构建的镜像标签，不是远程仓库镜像，所以无法 pull。它本身不是私有仓库权限问题。最新 `docker-compose.yml` 已加入 `pull_policy: build`，会直接本地构建；如果仍看到 `Pulling`，说明使用的是旧 YAML。
+- `The "MDC_PASSWORD" variable is not set`：缺少 `.env`，或 `.env` 不在 compose 文件目录。执行 `cp .env.example .env` 后填写变量。
+- 私有仓库 clone：可以用 SSH（`git clone git@github.com:Ay-cc-coder/L-VIDEO.git`），也可以使用带 Contents 读取权限的 GitHub token 走 HTTPS；没有终端时，可以在 GitHub 网页下载 ZIP 后放到 NAS。当前 compose 不使用 GHCR 镜像，因此不需要先配置私有镜像仓库。
+
 ## 识别规则
 
 ### 视频格式
