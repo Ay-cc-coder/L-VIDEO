@@ -1,0 +1,3472 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""L-VIDEO — 只读本地媒体库，带 GPU 硬件解码 / HLS 转码。
+
+一个尽量简单、无第三方 Python 依赖的应用：
+  * 只读监听媒体目录，文件写入完成后识别视频、图片与 NFO，不改动任何源文件；
+  * 自动识别同目录 / 上级目录 / NFO / 内嵌海报；
+  * 浏览器直连 H.264/AAC 等原生格式，其余格式使用 FFmpeg 转成 HLS；
+  * 转码时优先调用 NVIDIA NVDEC+NVENC、VAAPI 或 Intel QSV。
+
+运行环境要求：Python 3.10+、ffmpeg、ffprobe（用于识别和转码）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import json
+import mimetypes
+import os
+import queue
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+APP_NAME = "L-VIDEO"
+APP_VERSION = "0.4.0"
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+
+VIDEO_EXTS = {
+    ".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
+    ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob", ".rmvb", ".rm",
+    ".3gp", ".3g2", ".ogv", ".f4v", ".divx", ".asf", ".mxf",
+}
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif"}
+IMAGE_PRIORITY = {".jpg": 0, ".jpeg": 1, ".png": 2, ".webp": 3, ".avif": 4, ".bmp": 5, ".gif": 6}
+
+EXCLUDED_DIRS = {
+    "@eaDir", "#recycle", "$RECYCLE.BIN", "System Volume Information",
+    "node_modules", "__pycache__", "lost+found", ".Trashes",
+}
+
+# 文件系统事件触发后的静默等待时间：把硬链接工具的批量操作合并成一次读取。
+SCAN_QUIET_SECONDS = 1.5
+# 用于兜底：没有看到 close_write、但看起来已经写入完成的文件，至少安静这么久才读取。
+NEW_FILE_GRACE_SECONDS = 2.0
+# 追踪没有 close_write 的文件时做一次延迟复查。
+PENDING_RETRY_SECONDS = 2.0
+# inotify 不可用时的备用轮询间隔。
+FALLBACK_POLL_SECONDS = 30.0
+
+WATCH_FILE_EXTS = VIDEO_EXTS | IMAGE_EXTS | {".nfo"}
+
+# inotify constants（Linux）。
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_Q_OVERFLOW = 0x00004000
+IN_IGNORED = 0x00008000
+IN_ONLYDIR = 0x01000000
+IN_ISDIR = 0x40000000
+IN_NONBLOCK = 0x00000800
+IN_CLOEXEC = 0x00080000
+INOTIFY_MASK = (
+    IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM
+    | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR
+)
+
+GENERIC_TITLES = {
+    "movie", "video", "film", "main", "index", "title", "playlist",
+    "stream", "bdmv", "m2ts", "clip",
+}
+
+GENERIC_POSTER_KEYS = [
+    "poster", "folder", "cover", "front", "default", "movie", "show",
+    "tvshow", "box", "artwork", "card", "thumb",
+    "海报", "海报图", "影片海报", "封面", "封面图",
+]
+GENERIC_BACKDROP_KEYS = [
+    "fanart", "backdrop", "background", "landscape", "banner", "still",
+    "剧照", "背景图", "横版海报",
+]
+
+CODEC_LABELS = {
+    "h264": "H.264", "hevc": "HEVC", "h265": "HEVC", "av1": "AV1",
+    "vp9": "VP9", "vp8": "VP8", "mpeg4": "MPEG-4", "mpeg2video": "MPEG-2",
+    "vc1": "VC-1", "wmv3": "WMV3", "theora": "Theora", "flv1": "FLV1",
+    "rv40": "RealVideo 4", "mjpeg": "MJPEG", "prores": "ProRes",
+    "dnxhd": "DNxHD", "msmpeg4v3": "MS MPEG-4", "svq3": "Sorenson 3",
+}
+AUDIO_CODEC_LABELS = {
+    "aac": "AAC", "ac3": "AC-3", "eac3": "E-AC-3", "dts": "DTS",
+    "truehd": "Dolby TrueHD", "flac": "FLAC", "mp3": "MP3", "opus": "Opus",
+    "vorbis": "Vorbis", "pcm_s16le": "PCM", "pcm_s24le": "PCM",
+    "pcm_s32le": "PCM", "alac": "ALAC", "wmav2": "WMA", "aac_latm": "AAC",
+}
+
+VIDEO_MIME = {
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".mkv": "video/x-matroska",
+    ".webm": "video/webm", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
+    ".ts": "video/mp2t", ".m2ts": "video/mp2t", ".mts": "video/mp2t",
+    ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".flv": "video/x-flv",
+    ".wmv": "video/x-ms-wmv", ".ogv": "video/ogg",
+}
+
+IMAGE_MIME = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp",
+    ".gif": "image/gif", ".svg": "image/svg+xml",
+}
+
+YEAR_RE = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+TV_SXXEXX_RE = re.compile(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})\s?E(\d{1,3})(?![A-Za-z0-9])")
+TV_X_RE = re.compile(r"(?i)(?<!\d)(\d{1,2})x(\d{2,3})(?!\d)")
+CN_SEASON_RE = re.compile(r"第\s*(\d{1,2})\s*季")
+CN_EPISODE_RE = re.compile(r"第\s*(\d{1,3})\s*集")
+
+# 文件名里的发行信息。命中第一个这样的 token 后，后面的内容一般就不再是片名。
+STRONG_RELEASE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])("
+    r"2160p|1080p|1080i|720p|576p|480p|4k|uhd|"
+    r"bluray|blu-ray|bdrip|brrip|bdremux|remux|"
+    r"webrip|web-dl|webdl|hdtv|dvdrip|dvdscr|hdrip|"
+    r"x264|x265|h 264|h 265|h264|h265|hevc|avc|av1|vp9|vp8|"
+    r"10bit|8bit|hdr10\+?|hdr|hlg|dolbyvision|dolby vision|"
+    r"atmos|truehd|dts(?: hd)?(?: ma)?|dts|aac\d?|ac3|eac3|ddp?\d?|"
+    r"flac|opus|mp3|proper|repack|extended|unrated|imax|multi|dual|"
+    r"chs|cht|subs?|internal|nf|amzn|dsnp|hmax|atvp"
+    r")(?![A-Za-z0-9])"
+)
+
+SEASON_DIR_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(season|saison|specials|series)(?:[^a-z]|$)"
+    r"|第\s*(?:\d+|[一二三四五六七八九十]+)\s*季"
+    r"|(?:^|[^a-z0-9])s\d{1,2}(?:[^a-z0-9]|$)"
+)
+
+ITEM_ID_RE = re.compile(r"^[0-9a-f]{8,32}$")
+HLS_FILE_RE = re.compile(r"^(?:index\.m3u8|seg_\d{5}\.ts)$")
+
+
+class MediaProbeError(RuntimeError):
+    pass
+
+
+class PlaybackError(RuntimeError):
+    pass
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+@dataclass
+class Config:
+    roots: list[Path]
+    cache_dir: Path
+    host: str = "0.0.0.0"
+    port: int = 18888
+    ffmpeg: Optional[str] = None
+    ffprobe: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TranscodeMethod:
+    id: str
+    label: str
+    short: str
+    decoder: str
+    device: Optional[str] = None
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "short": self.short,
+            "decoder": self.decoder,
+        }
+
+
+CPU_METHOD = TranscodeMethod(
+    id="cpu",
+    label="软件转码（libx264）",
+    short="CPU",
+    decoder="软件转码 → H.264",
+)
+
+
+def _log(message: str) -> None:
+    stamp = time.strftime("%H:%M:%S")
+    print(f"[{stamp}] {message}", flush=True)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _clean_ws(value: Any) -> str:
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value).replace("\x00", "")).strip()
+
+
+def _clean_multiline(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _safe_int(value: Any) -> Optional[int]:
+    try:
+        if value is None or value == "":
+            return None
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_float(value: Any) -> Optional[float]:
+    try:
+        if value is None or value == "":
+            return None
+        result = float(str(value).strip())
+        if result != result:  # NaN
+            return None
+        return result
+    except (TypeError, ValueError):
+        return None
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _process_tail(stderr: str, fallback: str = "进程启动失败") -> str:
+    lines = []
+    for raw in (stderr or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = re.sub(r"^\[[^\]]+\]\s*", "", line)
+        lines.append(line)
+    for line in reversed(lines):
+        lowered = line.lower()
+        if any(token in lowered for token in (
+            "error", "failed", "not found", "no such", "invalid", "cannot",
+            "permission denied", "device", "unsupported", "unable",
+        )):
+            return line[:260]
+    if lines:
+        return lines[-1][:260]
+    return fallback
+
+
+def _run_command(cmd: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        return 127, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"命令执行超时（{int(timeout)} 秒）"
+    except OSError as exc:
+        return 126, "", str(exc)
+    return (
+        int(proc.returncode),
+        proc.stdout.decode("utf-8", "replace"),
+        proc.stderr.decode("utf-8", "replace"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 文件名识别
+# ---------------------------------------------------------------------------
+
+def _normalize_name(value: str) -> str:
+    text = value.strip()
+    text = re.sub(r"[\[\]{}【】]", " ", text)
+    text = text.replace("_", " ").replace(".", " ")
+    text = text.replace("·", " ")
+    return re.sub(r"\s+", " ", text).strip(" -")
+
+
+def _clean_title(value: str) -> str:
+    text = re.sub(r"\s+", " ", value or "").strip(" -~")
+    text = re.sub(r"[\(\[]\s*$", "", text).strip(" -~")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _cut_release(text: str) -> str:
+    match = STRONG_RELEASE_RE.search(text)
+    if match:
+        return text[:match.start()]
+    return text
+
+
+def _parse_title_and_year(text: str) -> tuple[str, Optional[int]]:
+    title_text = text
+    year: Optional[int] = None
+    max_year = time.localtime().tm_year + 1
+    for match in reversed(list(YEAR_RE.finditer(text))):
+        candidate = int(match.group(1))
+        if candidate > max_year:
+            continue
+        before = _clean_title(text[:match.start()])
+        if before:
+            year = candidate
+            title_text = before
+            break
+    if year is None:
+        title_text = _clean_title(_cut_release(text))
+    return (title_text or _clean_title(text)), year
+
+
+def parse_video_name(stem: str) -> dict[str, Any]:
+    """从文件名识别片名、年份和剧集信息。识别结果优先被 NFO 覆盖。"""
+    text = _normalize_name(stem)
+    original = text
+    season: Optional[int] = None
+    episode: Optional[int] = None
+    show_part = text
+    episode_part = ""
+    is_tv = False
+
+    match = TV_SXXEXX_RE.search(text) or TV_X_RE.search(text)
+    if match:
+        is_tv = True
+        season = int(match.group(1))
+        episode = int(match.group(2))
+        show_part = text[:match.start()].strip(" -")
+        episode_part = text[match.end():].strip(" -")
+    else:
+        season_match = CN_SEASON_RE.search(text)
+        episode_match = CN_EPISODE_RE.search(text)
+        if episode_match:
+            is_tv = True
+            season = int(season_match.group(1)) if season_match else None
+            episode = int(episode_match.group(1))
+            cut = season_match.start() if season_match else episode_match.start()
+            show_part = text[:cut].strip(" -")
+            episode_part = text[episode_match.end():].strip(" -")
+
+    if is_tv:
+        show_title, year = _parse_title_and_year(show_part)
+        episode_title = _clean_title(_cut_release(episode_part)) or None
+        title = episode_title or show_title or original
+        return {
+            "title": title,
+            "year": year,
+            "season": season,
+            "episode": episode,
+            "show_title": show_title or None,
+            "episode_title": episode_title,
+            "is_tv": True,
+        }
+
+    title, year = _parse_title_and_year(text)
+    return {
+        "title": title or original,
+        "year": year,
+        "season": None,
+        "episode": None,
+        "show_title": None,
+        "episode_title": None,
+        "is_tv": False,
+    }
+
+
+def make_episode_code(season: Optional[int], episode: Optional[int]) -> Optional[str]:
+    if episode is None:
+        return None
+    if season is None:
+        return f"E{episode:02d}"
+    return f"S{season:02d}E{episode:02d}"
+
+
+# ---------------------------------------------------------------------------
+# NFO 与图片辅助
+# ---------------------------------------------------------------------------
+
+class NfoReader:
+    """带 mtime/size 校验的 NFO 解析缓存。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[tuple[int, int], Optional[dict[str, Any]]]] = {}
+
+    def get(self, path: str) -> Optional[dict[str, Any]]:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            hit = self._cache.get(path)
+            if hit and hit[0] == stamp:
+                return hit[1]
+        data = self._parse(path)
+        with self._lock:
+            self._cache[path] = (stamp, data)
+        return data
+
+    @staticmethod
+    def _direct_text(root: ET.Element, names: Iterable[str]) -> str:
+        wanted = set(names)
+        for child in list(root):
+            if _local_name(child.tag) in wanted:
+                text = _clean_ws(child.text)
+                if text:
+                    return text
+        return ""
+
+    @staticmethod
+    def _direct_raw_text(root: ET.Element, names: Iterable[str]) -> str:
+        wanted = set(names)
+        for child in list(root):
+            if _local_name(child.tag) in wanted:
+                text = (child.text or "").replace("\x00", "")
+                if text.strip():
+                    return text
+        return ""
+
+    @classmethod
+    def _parse(cls, path: str) -> Optional[dict[str, Any]]:
+        try:
+            raw = Path(path).read_bytes()
+        except OSError:
+            return None
+        if len(raw) > 2 * 1024 * 1024:
+            return None
+        raw = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", raw)
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            try:
+                text = raw.decode("utf-8", "replace")
+                text = text[text.find("<"):] if "<" in text else text
+                root = ET.fromstring(text)
+            except Exception:
+                return None
+        if root is None:
+            return None
+
+        root_type = _local_name(root.tag)
+        title = cls._direct_text(root, ("title",))
+        original_title = cls._direct_text(root, ("originaltitle", "original_title"))
+        show_title = cls._direct_text(root, ("showtitle", "show_title"))
+        season = _safe_int(cls._direct_text(root, ("season", "seasonnumber")))
+        episode = _safe_int(cls._direct_text(root, ("episode", "episodenumber")))
+        year = _safe_int(cls._direct_text(root, ("year",)))
+        if not year:
+            for tag in ("premiered", "aired", "releasedate"):
+                candidate = cls._direct_text(root, (tag,))
+                match = re.match(r"(\d{4})", candidate)
+                if match:
+                    year = int(match.group(1))
+                    break
+        overview = _clean_multiline(cls._direct_raw_text(root, ("plot", "outline", "overview")))
+
+        rating: Optional[float] = None
+        rating_text = cls._direct_text(root, ("rating",))
+        if rating_text:
+            match = re.search(r"\d+(?:\.\d+)?", rating_text)
+            if match:
+                rating = _safe_float(match.group(0))
+        if rating is None:
+            for elem in root.iter():
+                if _local_name(elem.tag) == "ratings":
+                    for sub in elem.iter():
+                        if _local_name(sub.tag) == "value" and _clean_ws(sub.text):
+                            match = re.search(r"\d+(?:\.\d+)?", sub.text or "")
+                            if match:
+                                rating = _safe_float(match.group(0))
+                                break
+                    if rating is not None:
+                        break
+
+        genres: list[str] = []
+        for elem in root.iter():
+            if _local_name(elem.tag) == "genre":
+                text = _clean_ws(elem.text)
+                if text and text not in genres:
+                    genres.append(text)
+        genres = genres[:8]
+
+        parents = {child: parent for parent in root.iter() for child in parent}
+        poster_values: list[str] = []
+        backdrop_values: list[str] = []
+
+        def add_value(bucket: list[str], value: str) -> None:
+            value = _clean_ws(value)
+            if value and value not in bucket:
+                bucket.append(value)
+
+        ignored_ancestors = {"actor", "cast", "crew", "director", "artist", "set"}
+        for elem in root.iter():
+            tag = _local_name(elem.tag)
+            if tag not in ("poster", "thumb", "fanart"):
+                continue
+            value = _clean_ws(elem.text)
+            if not value:
+                continue
+            ancestors: set[str] = set()
+            parent = parents.get(elem)
+            while parent is not None:
+                ancestors.add(_local_name(parent.tag))
+                parent = parents.get(parent)
+            if ancestors & ignored_ancestors:
+                continue
+            if tag == "poster":
+                add_value(poster_values, value)
+                continue
+            if tag == "fanart":
+                # <fanart><thumb>...</thumb></fanart> 主要由下面的 thumb 分支处理；
+                # 某些 NFO 直接把图片地址写在 <fanart> 里。
+                if "\n" not in value:
+                    add_value(backdrop_values, value)
+                continue
+            aspect = (elem.get("aspect") or "").strip().lower()
+            if "fanart" in ancestors or aspect in (
+                "backdrop", "fanart", "landscape", "banner", "background",
+            ):
+                add_value(backdrop_values, value)
+            else:
+                add_value(poster_values, value)
+
+        return {
+            "root_type": root_type,
+            "title": title,
+            "original_title": original_title,
+            "show_title": show_title,
+            "season": season,
+            "episode": episode,
+            "year": year,
+            "overview": overview,
+            "genres": genres,
+            "rating": rating,
+            "poster_values": poster_values,
+            "backdrop_values": backdrop_values,
+        }
+
+
+def _resolve_nfo_image(value: str, base_dir: str, roots: list[Path]) -> Optional[Path]:
+    if not value:
+        return None
+    raw = value.strip()
+    if re.match(r"(?i)^(?:https?:|ftp:|data:|//)", raw):
+        return None
+    if raw.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(raw)
+        raw = urllib.parse.unquote(parsed.path)
+    raw = raw.replace("\\", "/")
+    base = Path(base_dir)
+    candidates: list[Path] = []
+    if os.path.isabs(raw):
+        candidates.append(Path(raw))
+    else:
+        candidates.append(base / raw)
+        candidates.append(base / urllib.parse.unquote(raw))
+    candidates.append(base / os.path.basename(raw))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        key = str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        if resolved.suffix.lower() not in IMAGE_EXTS:
+            continue
+        if not any(_is_within(resolved, root) for root in roots):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _image_map(images: Iterable[str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    ordered = sorted(
+        images,
+        key=lambda p: (
+            IMAGE_PRIORITY.get(Path(p).suffix.lower(), 99),
+            Path(p).stem.lower(),
+            Path(p).name.lower(),
+        ),
+    )
+    for path in ordered:
+        key = Path(path).stem.lower()
+        result.setdefault(key, path)
+    return result
+
+
+def _lookup_image(image_map: dict[str, str], keys: Iterable[str]) -> Optional[str]:
+    for key in keys:
+        found = image_map.get(key.lower())
+        if found:
+            return found
+    return None
+
+
+def _poster_stem_keys(stem: str) -> list[str]:
+    keys: list[str] = []
+    for suffix in ("poster", "cover", "folder", "thumb", "poster-art", "cover-art"):
+        for separator in ("-", ".", "_"):
+            keys.append(f"{stem}{separator}{suffix}")
+    keys.append(stem)
+    return keys
+
+
+def _backdrop_stem_keys(stem: str) -> list[str]:
+    keys: list[str] = []
+    for suffix in ("fanart", "backdrop", "background", "landscape", "banner", "still"):
+        for separator in ("-", ".", "_"):
+            keys.append(f"{stem}{separator}{suffix}")
+    return keys
+
+
+def _parent_poster_keys(season: Optional[int]) -> list[str]:
+    keys: list[str] = []
+    if season is not None:
+        for core in (
+            f"season{season:02d}", f"season{season}", f"season {season}",
+            f"s{season:02d}", f"第{season}季",
+        ):
+            for separator in ("-", ".", "_"):
+                keys.append(f"{core}{separator}poster")
+            keys.append(core)
+    keys.extend(["tvshow-poster", "show-poster", "series-poster"])
+    keys.extend(GENERIC_POSTER_KEYS)
+    return keys
+
+
+def _parent_backdrop_keys(season: Optional[int]) -> list[str]:
+    keys: list[str] = []
+    if season is not None:
+        for core in (f"season{season:02d}", f"season{season}", f"season {season}"):
+            for separator in ("-", ".", "_"):
+                keys.append(f"{core}{separator}fanart")
+                keys.append(f"{core}{separator}backdrop")
+    keys.extend(["tvshow-fanart", "show-fanart", "tvshow-backdrop", "show-backdrop"])
+    keys.extend(GENERIC_BACKDROP_KEYS)
+    return keys
+
+
+def _nfo_image_value(
+    entries: Iterable[tuple[str, dict[str, Any]]],
+    field_name: str,
+    roots: list[Path],
+) -> Optional[Path]:
+    for nfo_path, info in entries:
+        for value in info.get(field_name, []):
+            resolved = _resolve_nfo_image(value, os.path.dirname(nfo_path), roots)
+            if resolved:
+                return resolved
+    return None
+
+
+# ---------------------------------------------------------------------------
+# FFprobe 识别
+# ---------------------------------------------------------------------------
+
+def _codec_label(name: Optional[str]) -> str:
+    if not name:
+        return "未知"
+    return CODEC_LABELS.get(name.lower(), name.upper())
+
+
+def _audio_codec_label(name: Optional[str]) -> str:
+    if not name:
+        return "未知"
+    return AUDIO_CODEC_LABELS.get(name.lower(), name.upper())
+
+
+def _stream_bit_depth(stream: dict[str, Any]) -> int:
+    raw = _safe_int(stream.get("bits_per_raw_sample"))
+    if raw and raw > 0:
+        return raw
+    pix_fmt = (stream.get("pix_fmt") or "").lower()
+    if any(token in pix_fmt for token in ("p010", "p016", "p210", "10le", "10be", "12le", "12be", "p10", "p12")):
+        return 10 if ("10" in pix_fmt or "p010" in pix_fmt or "p210" in pix_fmt) else 12
+    profile = (stream.get("profile") or "").lower()
+    for bits in (12, 10):
+        if f"{bits}-bit" in profile or f"{bits} bit" in profile or f"{bits}bit" in profile:
+            return bits
+    return 8
+
+
+def _hdr_label(stream: dict[str, Any]) -> Optional[str]:
+    transfer = (stream.get("color_transfer") or "").lower()
+    side_data = stream.get("side_data_list") or []
+    side_types = " ".join(str(item.get("side_data_type", "")).lower() for item in side_data if isinstance(item, dict))
+    codec_tag = (stream.get("codec_tag_string") or "").lower()
+    if "dovi" in side_types or "dolby vision" in side_types or codec_tag in ("dvh1", "dvhe"):
+        return "Dolby Vision"
+    if "hdr10+" in side_types or "hdr10 plus" in side_types:
+        return "HDR10+"
+    if "smpte2084" in transfer or "hdr10" in side_types:
+        return "HDR10"
+    if "arib-std-b67" in transfer or transfer == "hlg":
+        return "HLG"
+    return None
+
+
+def _parse_fps(value: Any) -> Optional[float]:
+    try:
+        text = str(value or "").strip()
+        if not text or text in ("0/0", "N/A"):
+            return None
+        if "/" in text:
+            numerator, denominator = text.split("/", 1)
+            fps = float(numerator) / float(denominator)
+        else:
+            fps = float(text)
+        if 0 < fps < 1000:
+            return round(fps, 3)
+    except (ValueError, ZeroDivisionError):
+        pass
+    return None
+
+
+def _channel_label(channels: Optional[int], layout: Optional[str]) -> str:
+    if channels == 1:
+        return "1.0"
+    if channels == 2:
+        return "2.0"
+    if channels == 6:
+        return "5.1"
+    if channels == 8:
+        return "7.1"
+    if channels:
+        return f"{channels} 声道"
+    return layout or ""
+
+
+def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int) -> dict[str, Any]:
+    cmd = [
+        ffprobe, "-v", "error", "-print_format", "json",
+        "-show_format", "-show_streams", path,
+    ]
+    code, stdout, stderr = _run_command(cmd, timeout=60)
+    if code != 0:
+        raise MediaProbeError(_process_tail(stderr, f"ffprobe 退出码 {code}"))
+    try:
+        data = json.loads(stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise MediaProbeError(f"ffprobe 输出无法解析：{exc}") from exc
+
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+
+    def is_attached_pic(stream: dict[str, Any]) -> bool:
+        disposition = stream.get("disposition") or {}
+        return bool(disposition.get("attached_pic"))
+
+    video_streams = [
+        stream for stream in streams
+        if stream.get("codec_type") == "video" and not is_attached_pic(stream)
+    ]
+    if not video_streams:
+        raise MediaProbeError("文件中没有可播放的视频流")
+    video_stream = video_streams[0]
+    audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    audio_stream = next(
+        (stream for stream in audio_streams if (stream.get("disposition") or {}).get("default")),
+        audio_streams[0] if audio_streams else None,
+    )
+
+    embedded: list[dict[str, Any]] = []
+    for stream in streams:
+        tags = stream.get("tags") or {}
+        if stream.get("codec_type") == "video" and is_attached_pic(stream):
+            embedded.append({
+                "kind": "attached_pic",
+                "index": _safe_int(stream.get("index")),
+                "codec": stream.get("codec_name"),
+                "filename": tags.get("filename") or tags.get("title") or "cover",
+            })
+        elif stream.get("codec_type") == "attachment":
+            filename = tags.get("filename") or ""
+            if Path(filename).suffix.lower() in IMAGE_EXTS:
+                embedded.append({
+                    "kind": "attachment",
+                    "index": _safe_int(stream.get("index")),
+                    "codec": stream.get("codec_name"),
+                    "filename": filename or "cover",
+                })
+    embedded.sort(key=lambda image: (
+        0 if image["kind"] == "attached_pic" else 1,
+        0 if any(word in str(image.get("filename", "")).lower() for word in ("poster", "cover", "folder")) else 1,
+        image.get("index") or 0,
+    ))
+
+    width = _safe_int(video_stream.get("width")) or 0
+    height = _safe_int(video_stream.get("height")) or 0
+    fps = _parse_fps(video_stream.get("avg_frame_rate")) or _parse_fps(video_stream.get("r_frame_rate"))
+    bit_depth = _stream_bit_depth(video_stream)
+    duration = _safe_float(fmt.get("duration"))
+    if duration is None:
+        duration = _safe_float(video_stream.get("duration"))
+
+    video = {
+        "codec": video_stream.get("codec_name"),
+        "codec_long": video_stream.get("codec_long_name"),
+        "profile": video_stream.get("profile"),
+        "width": width,
+        "height": height,
+        "pix_fmt": video_stream.get("pix_fmt"),
+        "bit_depth": bit_depth,
+        "fps": fps,
+        "bit_rate": _safe_int(video_stream.get("bit_rate")),
+        "hdr": _hdr_label(video_stream),
+        "index": _safe_int(video_stream.get("index")),
+    }
+    audio = None
+    if audio_stream is not None:
+        tags = audio_stream.get("tags") or {}
+        audio = {
+            "codec": audio_stream.get("codec_name"),
+            "codec_long": audio_stream.get("codec_long_name"),
+            "channels": _safe_int(audio_stream.get("channels")),
+            "channel_layout": audio_stream.get("channel_layout"),
+            "bit_rate": _safe_int(audio_stream.get("bit_rate")),
+            "language": tags.get("language"),
+            "title": tags.get("title"),
+            "index": _safe_int(audio_stream.get("index")),
+        }
+
+    return {
+        "container": container_hint.upper().lstrip("."),
+        "format_name": fmt.get("format_name"),
+        "duration": duration,
+        "bit_rate": _safe_int(fmt.get("bit_rate")),
+        "size": _safe_int(fmt.get("size")) or fallback_size,
+        "unreadable": False,
+        "error": None,
+        "video": video,
+        "audio": audio,
+        "subtitle_count": sum(1 for stream in streams if stream.get("codec_type") == "subtitle"),
+        "embedded": embedded,
+    }
+
+
+def _unreadable_media(container_hint: str, size: int, error: str) -> dict[str, Any]:
+    return {
+        "container": container_hint.upper().lstrip("."),
+        "format_name": None,
+        "duration": None,
+        "bit_rate": None,
+        "size": size,
+        "unreadable": True,
+        "error": error,
+        "video": None,
+        "audio": None,
+        "subtitle_count": 0,
+        "embedded": [],
+    }
+
+
+def _direct_playable(extension: str, media: dict[str, Any]) -> bool:
+    if media.get("unreadable") or not media.get("video"):
+        return False
+    video = media["video"]
+    audio = media.get("audio")
+    extension = extension.lower()
+    video_codec = (video.get("codec") or "").lower()
+    audio_codec = ((audio or {}).get("codec") or "").lower()
+    bit_depth = _safe_int(video.get("bit_depth")) or 8
+    if bit_depth > 8:
+        return False
+    if extension in (".mp4", ".m4v", ".mov"):
+        return video_codec in ("h264", "avc1") and (not audio or audio_codec in ("aac", "mp2", "mp3"))
+    if extension == ".webm":
+        return video_codec in ("vp8", "vp9", "av1") and (not audio or audio_codec in ("opus", "vorbis"))
+    if extension == ".ogv":
+        return video_codec in ("theora", "vp8", "vp9") and (not audio or audio_codec in ("vorbis", "opus"))
+    return False
+
+
+def _file_version(path: str, stat: os.stat_result, salt: str = "") -> str:
+    raw = f"{path}|{stat.st_mtime_ns}|{stat.st_size}|{salt}".encode("utf-8", "surrogateescape")
+    return hashlib.sha1(raw).hexdigest()[:12]
+
+
+def _file_asset(path: str, source: str, label: str) -> dict[str, Any]:
+    stat = os.stat(path)
+    return {
+        "kind": "file",
+        "path": path,
+        "source": source,
+        "label": label,
+        "version": _file_version(path, stat),
+        "mime": IMAGE_MIME.get(Path(path).suffix.lower(), "application/octet-stream"),
+    }
+
+
+def _video_asset(
+    video_path: str,
+    video_stat: os.stat_result,
+    source: str,
+    label: str,
+    *,
+    embedded: Optional[dict[str, Any]] = None,
+    video_index: Optional[int] = None,
+    duration: Optional[float] = None,
+) -> dict[str, Any]:
+    salt = f"{source}"
+    if embedded:
+        salt += f"|{embedded.get('kind')}|{embedded.get('index')}"
+    asset: dict[str, Any] = {
+        "kind": "embedded" if embedded else "frame",
+        "path": video_path,
+        "source": source,
+        "label": label,
+        "version": _file_version(video_path, video_stat, salt),
+    }
+    if embedded:
+        asset["embedded"] = embedded
+    else:
+        asset["video_index"] = video_index
+        asset["duration"] = duration
+    return asset
+
+
+def inspect_directory(path: str) -> dict[str, Any]:
+    videos: list[dict[str, Any]] = []
+    images: list[str] = []
+    nfos: dict[str, str] = {}
+    try:
+        with os.scandir(path) as iterator:
+            entries = list(iterator)
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith("."):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            stat = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        extension = Path(name).suffix.lower()
+        if extension in VIDEO_EXTS:
+            videos.append({"name": name, "path": entry.path, "stat": stat})
+        elif extension in IMAGE_EXTS:
+            images.append(entry.path)
+        elif extension == ".nfo":
+            nfos[name.lower()] = entry.path
+    videos.sort(key=lambda item: item["name"].lower())
+    images.sort(key=lambda item: (
+        IMAGE_PRIORITY.get(Path(item).suffix.lower(), 99),
+        os.path.basename(item).lower(),
+    ))
+    return {
+        "videos": videos,
+        "images": images,
+        "image_map": _image_map(images),
+        "nfos": nfos,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 硬件检测
+# ---------------------------------------------------------------------------
+
+class HardwareDetector:
+    def __init__(self, ffmpeg: Optional[str], cache_dir: Path):
+        self.ffmpeg = ffmpeg
+        self.cache_dir = cache_dir
+        self.methods: list[TranscodeMethod] = []
+        self.candidates: list[dict[str, Any]] = []
+        self.ffmpeg_version: Optional[str] = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self.methods)
+
+    def public(self) -> dict[str, Any]:
+        primary = self.methods[0] if self.methods else None
+        return {
+            "available": self.available,
+            "label": primary.label if primary else "未检测到可用 GPU",
+            "short": primary.short if primary else "无可用 GPU",
+            "primary": primary.public() if primary else None,
+            "methods": [method.public() for method in self.methods],
+            "candidates": self.candidates,
+        }
+
+    def detect(self) -> "HardwareDetector":
+        if not self.ffmpeg:
+            self.candidates.append({
+                "id": "ffmpeg", "label": "FFmpeg",
+                "ok": False, "error": "未找到 ffmpeg，无法检测或转码",
+            })
+            return self
+        code, stdout, _ = _run_command([self.ffmpeg, "-version"], timeout=10)
+        if code == 0 and stdout:
+            first = stdout.splitlines()[0]
+            match = re.search(r"ffmpeg version\s+(\S+)", first)
+            self.ffmpeg_version = match.group(1) if match else first[:80]
+
+        probe = self._ensure_probe_clip()
+        if not probe:
+            return self
+
+        self._detect_nvidia(probe)
+        self._detect_vaapi(probe)
+        self._detect_qsv(probe)
+        return self
+
+    def _ensure_probe_clip(self) -> Optional[Path]:
+        probe_dir = self.cache_dir / "probe"
+        try:
+            probe_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _log(f"无法创建硬件检测目录：{exc}")
+            return None
+        clip = probe_dir / "h264-320x240.mp4"
+        if clip.is_file() and clip.stat().st_size > 0:
+            return clip
+        cmd = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=0.6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-an", str(clip),
+        ]
+        code, _, stderr = _run_command(cmd, timeout=20)
+        if code != 0 or not clip.is_file() or clip.stat().st_size <= 0:
+            message = _process_tail(stderr, "无法生成硬件检测用测试视频")
+            self.candidates.append({
+                "id": "ffmpeg", "label": "FFmpeg 检测样本",
+                "ok": False, "error": message,
+            })
+            _log(f"硬件检测样本生成失败：{message}")
+            return None
+        return clip
+
+    def _record(self, candidate_id: str, label: str, ok: bool, error: Optional[str], method: Optional[TranscodeMethod] = None) -> None:
+        self.candidates.append({
+            "id": candidate_id, "label": label, "ok": ok, "error": error,
+        })
+        if ok and method is not None:
+            self.methods.append(method)
+        if ok:
+            _log(f"硬件解码可用：{method.label if method else label}")
+        else:
+            _log(f"硬件解码不可用：{label} — {error}")
+
+    def _detect_nvidia(self, probe: Path) -> None:
+        label = "NVIDIA NVDEC / NVENC (CUDA)"
+        if not Path("/dev/nvidia0").exists():
+            self._record("nvidia", label, False, "未发现 NVIDIA 设备（/dev/nvidia0）")
+            return
+        for device in ("/dev/nvidiactl", "/dev/nvidia0"):
+            if not os.access(device, os.R_OK | os.W_OK):
+                self._record("nvidia", label, False, f"无法访问 {device}（需要 NVIDIA 设备权限）")
+                return
+        cap1 = "/dev/nvidia-caps/nvidia-cap1"
+        if Path(cap1).exists() and not os.access(cap1, os.R_OK):
+            self._record("nvidia", label, False, "无法访问 /dev/nvidia-caps（NVIDIA 容器/驱动权限不足）")
+            return
+        cmd = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-hwaccel", "cuda", "-hwaccel_device", "0", "-hwaccel_output_format", "cuda",
+            "-i", str(probe),
+            "-vf", "scale_cuda=w=320:h=240:format=nv12",
+            "-c:v", "h264_nvenc", "-frames:v", "3", "-an", "-f", "null", "-",
+        ]
+        code, _, stderr = _run_command(cmd, timeout=20)
+        if code == 0:
+            self._record(
+                "nvidia", label, True, None,
+                TranscodeMethod(
+                    id="cuda", label="NVIDIA NVDEC + NVENC",
+                    short="NVIDIA NVDEC", decoder="NVIDIA NVDEC → H.264",
+                    device="0",
+                ),
+            )
+        else:
+            self._record("nvidia", label, False, _process_tail(stderr, "CUDA / NVENC 检测失败"))
+
+    @staticmethod
+    def _render_nodes() -> list[str]:
+        try:
+            return sorted(str(path) for path in Path("/dev/dri").glob("renderD*"))
+        except OSError:
+            return []
+
+    @staticmethod
+    def _dri_label(node: str) -> str:
+        name = Path(node).name
+        base = Path("/sys/class/drm") / name / "device"
+        driver = ""
+        try:
+            for line in (base / "uevent").read_text(errors="replace").splitlines():
+                if line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1]
+                    break
+        except OSError:
+            pass
+        try:
+            vendor_id = (base / "vendor").read_text().strip().lower()
+        except OSError:
+            vendor_id = ""
+        vendor = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}.get(vendor_id, "")
+        pieces = [piece for piece in (vendor, driver.upper() if driver else "", name) if piece]
+        return " / ".join(pieces) if pieces else name
+
+    def _detect_vaapi(self, probe: Path) -> None:
+        label = "VAAPI 硬解（Intel / AMD）"
+        nodes = self._render_nodes()
+        if not nodes:
+            self._record("vaapi", label, False, "未发现 /dev/dri/renderD* 设备")
+            return
+        errors = []
+        for node in nodes:
+            if not os.access(node, os.R_OK | os.W_OK):
+                errors.append(f"{node} 权限不足（需要 video/render 组权限）")
+                continue
+            cmd = [
+                self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-vaapi_device", node,
+                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
+                "-i", str(probe),
+                "-vf", "scale_vaapi=w=320:h=240:format=nv12",
+                "-c:v", "h264_vaapi", "-frames:v", "3", "-an", "-f", "null", "-",
+            ]
+            code, _, stderr = _run_command(cmd, timeout=20)
+            if code == 0:
+                label_detail = self._dri_label(node)
+                self._record(
+                    "vaapi", f"VAAPI（{label_detail}）", True, None,
+                    TranscodeMethod(
+                        id="vaapi", label=f"VAAPI 硬解（{label_detail}）",
+                        short="VAAPI 硬解", decoder="VAAPI 硬解 → H.264",
+                        device=node,
+                    ),
+                )
+                return
+            errors.append(f"{node}: {_process_tail(stderr, 'VAAPI 检测失败')}")
+        self._record("vaapi", label, False, errors[-1] if errors else "VAAPI 不可用")
+
+    def _detect_qsv(self, probe: Path) -> None:
+        label = "Intel Quick Sync（QSV）"
+        nodes = self._render_nodes()
+        if not nodes:
+            self._record("qsv", label, False, "未发现 /dev/dri/renderD* 设备")
+            return
+        errors = []
+        for node in nodes:
+            if not os.access(node, os.R_OK | os.W_OK):
+                errors.append(f"{node} 权限不足")
+                continue
+            cmd = [
+                self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-qsv_device", node,
+                "-hwaccel", "qsv", "-hwaccel_output_format", "qsv",
+                "-i", str(probe),
+                "-vf", "scale_qsv=w=320:h=240:format=nv12",
+                "-c:v", "h264_qsv", "-frames:v", "3", "-an", "-f", "null", "-",
+            ]
+            code, _, stderr = _run_command(cmd, timeout=20)
+            if code == 0:
+                self._record(
+                    "qsv", f"Intel QSV（{Path(node).name}）", True, None,
+                    TranscodeMethod(
+                        id="qsv", label="Intel Quick Sync（QSV）",
+                        short="Intel QSV", decoder="Intel QSV 硬解 → H.264",
+                        device=node,
+                    ),
+                )
+                return
+            errors.append(f"{node}: {_process_tail(stderr, 'QSV 检测失败')}")
+        self._record("qsv", label, False, errors[-1] if errors else "QSV 不可用")
+
+
+# ---------------------------------------------------------------------------
+# 转码播放会话
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Session:
+    token: str
+    item_id: str
+    method: TranscodeMethod
+    directory: Path
+    process: subprocess.Popen
+    log_path: Path
+    started_at: float
+    last_access: float
+    quality: str
+    start: float
+    dimensions: str
+    width: int
+    height: int
+
+
+class PlaybackManager:
+    def __init__(self, ffmpeg: Optional[str], cache_dir: Path, hardware: HardwareDetector):
+        self.ffmpeg = ffmpeg
+        self.cache_dir = cache_dir
+        self.hardware = hardware
+        self.sessions: dict[str, Session] = {}
+        self._lock = threading.RLock()
+        self._hls_root = cache_dir / "hls"
+        self._poster_root = cache_dir / "posters"
+        self._shutdown_event = threading.Event()
+        self._cleanup_thread = threading.Thread(target=self._cleanup_loop, name="fnplayer-cleanup", daemon=True)
+        self._cleanup_thread.start()
+        self._clean_hls_root()
+
+    def _clean_hls_root(self) -> None:
+        try:
+            self._hls_root.mkdir(parents=True, exist_ok=True)
+            self._poster_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _log(f"无法创建缓存目录：{exc}")
+            return
+        for child in self._hls_root.iterdir():
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        with self._lock:
+            sessions = list(self.sessions.values())
+            self.sessions.clear()
+        for session in sessions:
+            self._stop_session(session)
+
+    def _cleanup_loop(self) -> None:
+        while not self._shutdown_event.wait(25):
+            now = time.monotonic()
+            stale: list[Session] = []
+            with self._lock:
+                for token, session in list(self.sessions.items()):
+                    if now - session.last_access > 1800:
+                        stale.append(self.sessions.pop(token))
+            for session in stale:
+                _log(f"清理超时播放会话 {session.token[:8]}")
+                self._stop_session(session)
+
+    @staticmethod
+    def _stop_session(session: Session) -> None:
+        proc = session.process
+        try:
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            shutil.rmtree(session.directory, ignore_errors=True)
+
+    def stop(self, token: str) -> None:
+        with self._lock:
+            session = self.sessions.pop(token, None)
+        if session:
+            self._stop_session(session)
+
+    def _tail_log(self, path: Path) -> str:
+        try:
+            return path.read_text(errors="replace")[-2000:]
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _target_dimensions(video: dict[str, Any], quality: str) -> tuple[int, int]:
+        source_width = _safe_int(video.get("width")) or 0
+        source_height = _safe_int(video.get("height")) or 0
+        if source_width <= 0 or source_height <= 0:
+            raise PlaybackError("无法读取视频分辨率")
+        caps = {"auto": 1080, "original": None, "1080": 1080, "720": 720, "480": 480}
+        cap = caps.get(quality, 1080)
+        if cap and source_height > cap:
+            target_height = cap
+            target_width = round(source_width * cap / source_height)
+        else:
+            target_width, target_height = source_width, source_height
+        target_width = max(2, int(target_width) - (int(target_width) % 2))
+        target_height = max(2, int(target_height) - (int(target_height) % 2))
+        return target_width, target_height
+
+    def _build_command(
+        self,
+        item: dict[str, Any],
+        method: TranscodeMethod,
+        quality: str,
+        session_dir: Path,
+        start: float = 0.0,
+    ) -> tuple[list[str], int, int, int, int]:
+        media = item.get("media") or {}
+        video = media.get("video")
+        if not video:
+            raise PlaybackError("无法读取视频流信息")
+        audio = media.get("audio")
+        width, height = self._target_dimensions(video, quality)
+        video_index = _safe_int(video.get("index"))
+        if video_index is None:
+            raise PlaybackError("无法定位视频流")
+
+        cmd: list[str] = [
+            self.ffmpeg or "ffmpeg",
+            "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats", "-y",
+        ]
+        if method.id == "cuda":
+            cmd += [
+                "-hwaccel", "cuda", "-hwaccel_device", method.device or "0",
+                "-hwaccel_output_format", "cuda",
+            ]
+        elif method.id == "vaapi":
+            cmd += [
+                "-vaapi_device", method.device or "",
+                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
+            ]
+        elif method.id == "qsv":
+            cmd += [
+                "-qsv_device", method.device or "",
+                "-hwaccel", "qsv", "-hwaccel_output_format", "qsv",
+            ]
+        if start > 0.001:
+            cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", item["path"]]
+        cmd += ["-map", f"0:{video_index}"]
+        if audio and _safe_int(audio.get("index")) is not None:
+            cmd += ["-map", f"0:{_safe_int(audio.get('index'))}"]
+
+        if method.id == "cuda":
+            filter_expr = f"scale_cuda=w={width}:h={height}:format=nv12"
+        elif method.id == "vaapi":
+            filter_expr = f"scale_vaapi=w={width}:h={height}:format=nv12"
+        elif method.id == "qsv":
+            filter_expr = f"scale_qsv=w={width}:h={height}:format=nv12"
+        else:
+            filter_expr = f"scale={width}:{height}:flags=bicubic,format=yuv420p"
+        cmd += ["-vf", filter_expr]
+
+        fps = _safe_float(video.get("fps")) or 24.0
+        gop = max(24, int(round(fps * 3)))
+        if height >= 2000:
+            bitrate, maxrate, bufsize = 24_000_000, 30_000_000, 48_000_000
+        elif height >= 1000:
+            bitrate, maxrate, bufsize = 8_000_000, 12_000_000, 16_000_000
+        elif height >= 700:
+            bitrate, maxrate, bufsize = 4_500_000, 6_500_000, 9_000_000
+        else:
+            bitrate, maxrate, bufsize = 2_400_000, 3_500_000, 5_000_000
+
+        if method.id == "cuda":
+            cmd += [
+                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
+                "-b:v", str(bitrate), "-maxrate", str(maxrate), "-bufsize", str(bufsize),
+                "-g", str(gop),
+            ]
+        elif method.id == "vaapi":
+            cmd += [
+                "-c:v", "h264_vaapi",
+                "-b:v", str(bitrate), "-maxrate", str(maxrate), "-bufsize", str(bufsize),
+                "-g", str(gop),
+            ]
+        elif method.id == "qsv":
+            cmd += [
+                "-c:v", "h264_qsv", "-preset", "medium",
+                "-b:v", str(bitrate), "-maxrate", str(maxrate), "-bufsize", str(bufsize),
+                "-g", str(gop),
+            ]
+        else:
+            cmd += [
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-maxrate", str(maxrate), "-bufsize", str(bufsize),
+                "-pix_fmt", "yuv420p", "-g", str(gop),
+            ]
+
+        if audio and _safe_int(audio.get("index")) is not None:
+            cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+        else:
+            cmd += ["-an"]
+        cmd += [
+            "-sn", "-dn", "-map_metadata", "-1",
+            "-max_muxing_queue_size", "4096",
+            "-f", "hls",
+            "-hls_time", "3",
+            "-hls_list_size", "0",
+            "-hls_playlist_type", "event",
+            "-hls_segment_type", "mpegts",
+            "-hls_flags", "independent_segments",
+            "-hls_segment_filename", str(session_dir / "seg_%05d.ts"),
+            str(session_dir / "index.m3u8"),
+        ]
+        return cmd, width, height, video_index, (_safe_int(audio.get("index")) if audio else -1) or -1
+
+    @staticmethod
+    def _hls_ready(directory: Path) -> bool:
+        playlist = directory / "index.m3u8"
+        if not playlist.is_file():
+            return False
+        try:
+            text = playlist.read_text(errors="replace")
+        except OSError:
+            return False
+        if "#EXTINF" not in text:
+            return False
+        return any(segment.stat().st_size > 0 for segment in directory.glob("seg_*.ts"))
+
+    def _start_hls(
+        self,
+        item: dict[str, Any],
+        method: TranscodeMethod,
+        quality: str,
+        quality_label: str,
+        start: float = 0.0,
+    ) -> Session:
+        if not self.ffmpeg:
+            raise PlaybackError("未找到 ffmpeg，无法转码")
+        token = secrets.token_urlsafe(18)
+        session_dir = self._hls_root / token
+        session_dir.mkdir(parents=True, exist_ok=False)
+        cmd, width, height, _, _ = self._build_command(item, method, quality, session_dir, start)
+        log_path = session_dir / "ffmpeg.log"
+        try:
+            log_handle = open(log_path, "wb")
+        except OSError as exc:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            raise PlaybackError(f"无法创建转码日志：{exc}") from exc
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            log_handle.close()
+            shutil.rmtree(session_dir, ignore_errors=True)
+            raise PlaybackError(f"无法启动 ffmpeg：{exc}") from exc
+        finally:
+            # Popen 已经复制了文件描述符；父进程可以关闭自己的句柄。
+            try:
+                log_handle.close()
+            except Exception:
+                pass
+
+        timeout = 25.0 if method.id != "cpu" else 180.0
+        deadline = time.monotonic() + timeout
+        ready = False
+        while time.monotonic() < deadline:
+            if self._hls_ready(session_dir):
+                ready = True
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.12)
+        if not ready:
+            log_text = self._tail_log(log_path)
+            self._terminate_process(proc)
+            shutil.rmtree(session_dir, ignore_errors=True)
+            reason = _process_tail(log_text, "未生成 HLS 分片")
+            if proc.poll() is None:
+                reason = "生成首个 HLS 分片超时"
+            raise PlaybackError(f"{method.label} 启动失败：{reason}")
+
+        now = time.monotonic()
+        session = Session(
+            token=token,
+            item_id=item["id"],
+            method=method,
+            directory=session_dir,
+            process=proc,
+            log_path=log_path,
+            started_at=now,
+            last_access=now,
+            quality=quality_label,
+            start=start,
+            dimensions=f"{width}x{height}",
+            width=width,
+            height=height,
+        )
+        with self._lock:
+            self.sessions[token] = session
+        return session
+
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def play(
+        self,
+        item: dict[str, Any],
+        mode: str = "auto",
+        quality: str = "auto",
+        start: float = 0.0,
+    ) -> dict[str, Any]:
+        if mode not in ("auto", "direct", "transcode", "gpu", "software"):
+            raise ApiError(400, f"不支持的播放模式：{mode}")
+        if quality not in ("auto", "original", "1080", "720", "480"):
+            quality = "auto"
+        duration = _safe_float(((item.get("media") or {}).get("duration")))
+        try:
+            start = max(0.0, float(start or 0.0))
+        except (TypeError, ValueError):
+            start = 0.0
+        if duration and duration > 0:
+            start = min(start, max(0.0, duration - 0.5))
+        direct_ok = bool(item.get("direct_playable"))
+        if mode == "direct":
+            # 原画直连是用户的明确选择：即使服务端判断浏览器通常不支持这个封装，
+            # 也把原始文件交给浏览器尝试；失败后页面会提供“改为转码播放”。
+            return self._direct_response(item, start)
+
+        hardware_methods = list(self.hardware.methods)
+        attempts: list[tuple[str, Optional[TranscodeMethod]]] = []
+        if mode == "software":
+            attempts.append(("hls", CPU_METHOD))
+        elif mode == "gpu":
+            if not hardware_methods:
+                raise ApiError(400, "未检测到可用 GPU，无法强制 GPU 硬解")
+            attempts.extend(("hls", method) for method in hardware_methods)
+        elif mode == "transcode":
+            attempts.extend(("hls", method) for method in hardware_methods)
+            attempts.append(("hls", CPU_METHOD))
+        else:
+            if hardware_methods:
+                attempts.extend(("hls", method) for method in hardware_methods)
+                if direct_ok:
+                    attempts.append(("direct", None))
+                attempts.append(("hls", CPU_METHOD))
+            elif direct_ok:
+                attempts.append(("direct", None))
+            else:
+                attempts.append(("hls", CPU_METHOD))
+
+        failures: list[str] = []
+        for kind, method in attempts:
+            if kind == "direct":
+                response = self._direct_response(item, start)
+                if failures:
+                    response["fallback"] = True
+                    response["note"] = "GPU 硬解启动失败，已回退为浏览器直连。"
+                return response
+            assert method is not None
+            try:
+                session = self._start_hls(item, method, quality, quality, start)
+            except PlaybackError as exc:
+                failures.append(str(exc))
+                _log(f"转码尝试失败（{method.id}）：{exc}")
+                continue
+            response = {
+                "kind": "hls",
+                "url": f"/hls/{session.token}/index.m3u8",
+                "session": session.token,
+                "method": method.id,
+                "decoder": method.decoder,
+                "hardware": method.id != "cpu",
+                "quality": session.dimensions,
+                "start": session.start,
+                "fallback": bool(failures),
+                "note": None,
+            }
+            if failures:
+                response["fallback"] = True
+                if method.id == "cpu":
+                    response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
+                else:
+                    response["note"] = "首选 GPU 硬解启动失败，已尝试其他显卡/编码路径。"
+            return response
+        if failures:
+            raise PlaybackError("无法开始播放：" + failures[-1])
+        raise PlaybackError("没有可用的播放方式")
+
+    @staticmethod
+    def _direct_response(item: dict[str, Any], start: float = 0.0) -> dict[str, Any]:
+        video = ((item.get("media") or {}).get("video") or {})
+        codec = _codec_label(video.get("codec"))
+        return {
+            "kind": "direct",
+            "url": f"/api/stream/{item['id']}",
+            "session": None,
+            "method": "browser",
+            "decoder": f"浏览器直连（{codec}）",
+            "hardware": False,
+            "quality": "original",
+            "start": start,
+            "fallback": False,
+            "note": None,
+        }
+
+    def hls_file(self, token: str, filename: str) -> Optional[tuple[Path, str, int]]:
+        if not HLS_FILE_RE.match(filename):
+            return None
+        with self._lock:
+            session = self.sessions.get(token)
+        if not session:
+            return None
+        path = session.directory / filename
+        if not path.is_file():
+            return None
+        with self._lock:
+            if token in self.sessions:
+                self.sessions[token].last_access = time.monotonic()
+        if filename.endswith(".m3u8"):
+            return path, "application/vnd.apple.mpegurl", 0
+        return path, "video/mp2t", 0
+
+
+# ---------------------------------------------------------------------------
+# 媒体库扫描
+# ---------------------------------------------------------------------------
+
+
+class EventBroker:
+    """给浏览器 SSE 连接广播事件；没有订阅者时不做任何序列化。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[Optional[bytes]]] = set()
+
+    def subscribe(self) -> queue.Queue[Optional[bytes]]:
+        channel: queue.Queue[Optional[bytes]] = queue.Queue()
+        with self._lock:
+            self._subscribers.add(channel)
+        return channel
+
+    def unsubscribe(self, channel: queue.Queue[Optional[bytes]]) -> None:
+        with self._lock:
+            self._subscribers.discard(channel)
+
+    def publish(self, event: str, payload: Any) -> None:
+        with self._lock:
+            if not self._subscribers:
+                return
+            subscribers = list(self._subscribers)
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+        message = b"event: " + event.encode("ascii") + b"\ndata: " + data + b"\n\n"
+        for channel in subscribers:
+            channel.put(message)
+
+    def close(self) -> None:
+        with self._lock:
+            subscribers = list(self._subscribers)
+            self._subscribers.clear()
+        for channel in subscribers:
+            channel.put(None)
+
+
+def sse_message(event: str, payload: Any) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    return b"event: " + event.encode("ascii") + b"\ndata: " + data + b"\n\n"
+
+
+class InotifyWatcher:
+    """递归监听目录，用 inotify 告诉 Library 哪里发生了变化。
+
+    关键的完成判定：
+      * copy 过程中的文件会产生 IN_CREATE，但只有在 close_write 后才进入 completed；
+      * 目录内 link / 硬链接没有 close_write，会在 IN_CREATE 时检查 nlink > 1；
+      * 重命名 / 从别处移入使用 IN_MOVED_TO，天然是完整文件；
+      * 新目录会补上递归 watch，目录创建本身也会触发一次静默后的读取。
+    """
+
+    def __init__(
+        self,
+        roots: list[Path],
+        cache_dir: Path,
+        on_activity: Callable[[], None],
+        on_degraded: Callable[[str], None],
+    ) -> None:
+        self.roots = [Path(root).resolve() for root in roots if Path(root).is_dir()]
+        self._root_strings = {str(root) for root in self.roots}
+        self._cache_dir = str(Path(cache_dir).resolve())
+        self._on_activity = on_activity
+        self._on_degraded = on_degraded
+        self._lock = threading.RLock()
+        self._completed: set[str] = set()
+        self._incomplete: set[str] = set()
+        self._wd_paths: dict[int, str] = {}
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._need_rebuild = False
+        self._libc: Optional[ctypes.CDLL] = None
+        self._fd = -1
+        self._wake_r = -1
+        self._wake_w = -1
+        self.healthy = False
+        self.error: Optional[str] = None
+        self._degraded_notified = False
+
+    # ---- 生命周期 ----
+    def start(self) -> None:
+        try:
+            self._setup_fd()
+            self._setup_wakeup_pipe()
+            self._add_initial_roots()
+            self.healthy = True
+        except OSError as exc:
+            self.healthy = False
+            self.error = f"无法使用 inotify 实时监听：{exc}"
+            self._notify_degraded(self.error)
+            self._cleanup_fds()
+            return
+        self._thread = threading.Thread(target=self._run, name="fnplayer-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wakeup.set()
+        self._signal_wake()
+        if self._thread:
+            self._thread.join(timeout=2)
+        self._thread = None
+        self._cleanup_fds()
+
+    def _cleanup_fds(self) -> None:
+        for name in ("_fd", "_wake_r", "_wake_w"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, name, -1)
+
+    def _signal_wake(self) -> None:
+        if self._wake_w >= 0:
+            try:
+                os.write(self._wake_w, b"w")
+            except OSError:
+                pass
+
+    # ---- 事件读取 ----
+    def consume_scan_state(self) -> tuple[set[str], set[str]]:
+        """取走本轮扫描开始前已完成的路径，并返回当前正在写入的路径快照。"""
+        with self._lock:
+            completed = self._completed
+            self._completed = set()
+            incomplete = set(self._incomplete)
+        return completed, incomplete
+
+    def incomplete_count(self) -> int:
+        with self._lock:
+            return len(self._incomplete)
+
+    def _setup_libc(self) -> None:
+        if self._libc is not None:
+            return
+        library_name = ctypes.util.find_library("c") or "libc.so.6"
+        libc = ctypes.CDLL(library_name, use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.inotify_rm_watch.restype = ctypes.c_int
+        self._libc = libc
+
+    def _setup_fd(self) -> None:
+        self._setup_libc()
+        assert self._libc is not None
+        fd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno))
+        self._fd = int(fd)
+
+    def _setup_wakeup_pipe(self) -> None:
+        read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self._wake_r = read_fd
+        self._wake_w = write_fd
+
+    def _add_initial_roots(self) -> None:
+        for root in self.roots:
+            try:
+                self._add_watch_tree(str(root), is_root=True)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                continue
+
+    def _add_watch(self, path: str) -> int:
+        assert self._libc is not None
+        wd = self._libc.inotify_add_watch(self._fd, os.fsencode(path), INOTIFY_MASK)
+        if wd < 0:
+            errno = ctypes.get_errno()
+            raise OSError(errno, os.strerror(errno), path)
+        return int(wd)
+
+    def _should_watch_dir(self, path: str, is_root: bool = False) -> bool:
+        try:
+            if os.path.islink(path) or not os.path.isdir(path):
+                return False
+            if os.path.realpath(path) == self._cache_dir:
+                return False
+            if not is_root:
+                name = os.path.basename(path)
+                if name.startswith(".") or name in EXCLUDED_DIRS:
+                    return False
+            return True
+        except OSError:
+            return False
+
+    def _add_watch_tree(self, root: str, is_root: bool = False) -> None:
+        stack = [(root, is_root)]
+        while stack:
+            path, root_flag = stack.pop()
+            if not self._should_watch_dir(path, root_flag):
+                continue
+            try:
+                wd = self._add_watch(path)
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                # 目录在遍历期间消失，或当前用户无权访问；其余目录继续监听。
+                continue
+            self._wd_paths[wd] = path
+            try:
+                with os.scandir(path) as iterator:
+                    for entry in iterator:
+                        if entry.name.startswith(".") or entry.name in EXCLUDED_DIRS:
+                            continue
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        if entry.is_symlink():
+                            continue
+                        stack.append((entry.path, False))
+            except OSError:
+                continue
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([self._fd, self._wake_r], [], [])
+            except InterruptedError:
+                continue
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self._degrade(f"inotify 监听线程异常：{exc}")
+                break
+            if self._stop.is_set():
+                break
+            if self._wake_r in ready:
+                self._drain_wake_pipe()
+            if self._stop.is_set():
+                break
+            if self._fd in ready:
+                self._drain_events()
+                if self._stop.is_set():
+                    break
+                if self._need_rebuild:
+                    self._need_rebuild = False
+                    self._reset_watches()
+
+    def _drain_wake_pipe(self) -> None:
+        while True:
+            try:
+                os.read(self._wake_r, 1024)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _drain_events(self) -> None:
+        while True:
+            try:
+                buffer = os.read(self._fd, 1024 * 64)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self._degrade(f"读取 inotify 事件失败：{exc}")
+                return
+            if not buffer:
+                break
+            offset = 0
+            while offset + 16 <= len(buffer):
+                wd, mask, _cookie, name_length = struct.unpack_from("iIII", buffer, offset)
+                name_bytes = buffer[offset + 16: offset + 16 + name_length].split(b"\x00", 1)[0]
+                name = name_bytes.decode("utf-8", "surrogateescape")
+                offset += 16 + name_length
+                self._process_event(wd, mask, name)
+
+    def _degrade(self, message: str) -> None:
+        with self._lock:
+            self.healthy = False
+            self.error = message
+        self._notify_degraded(message)
+
+    def _notify_degraded(self, message: str) -> None:
+        if self._degraded_notified:
+            return
+        self._degraded_notified = True
+        try:
+            self._on_degraded(message)
+        except Exception:
+            pass
+
+    def _trigger(self) -> None:
+        try:
+            self._on_activity()
+        except Exception:
+            pass
+
+    def _mark_complete(self, path: str) -> None:
+        with self._lock:
+            self._incomplete.discard(path)
+            self._completed.add(path)
+
+    def _mark_incomplete(self, path: str) -> None:
+        with self._lock:
+            self._completed.discard(path)
+            self._incomplete.add(path)
+
+    def _forget(self, path: str) -> None:
+        with self._lock:
+            self._completed.discard(path)
+            self._incomplete.discard(path)
+
+    def _process_event(self, wd: int, mask: int, name: str) -> None:
+        if mask & IN_Q_OVERFLOW:
+            self._trigger()
+            self._need_rebuild = True
+            return
+        if mask & IN_IGNORED:
+            self._wd_paths.pop(wd, None)
+            return
+        base = self._wd_paths.get(wd)
+        if base is None:
+            return
+        if mask & (IN_DELETE_SELF | IN_MOVE_SELF):
+            self._wd_paths.pop(wd, None)
+            self._need_rebuild = True
+            self._trigger()
+            return
+        if not name or name.startswith("."):
+            return
+        if name in EXCLUDED_DIRS:
+            return
+        path = os.path.join(base, name)
+        is_dir = bool(mask & IN_ISDIR)
+
+        if is_dir:
+            if mask & IN_CREATE:
+                try:
+                    self._add_watch_tree(path)
+                except OSError as exc:
+                    self._degrade(f"无法监听新目录 {path}：{exc}")
+                    return
+                self._trigger()
+            elif mask & IN_MOVED_TO:
+                try:
+                    self._add_watch_tree(path)
+                except OSError as exc:
+                    self._degrade(f"无法监听新目录 {path}：{exc}")
+                    return
+                # 目录在监听树内被改名 / 移动时，旧 watch 的路径映射会过期。
+                self._need_rebuild = True
+                self._trigger()
+            elif mask & (IN_MOVED_FROM | IN_DELETE):
+                if mask & IN_MOVED_FROM:
+                    self._need_rebuild = True
+                self._trigger()
+            return
+
+        extension = os.path.splitext(name)[1].lower()
+        if extension not in WATCH_FILE_EXTS:
+            return
+        if mask & IN_CLOSE_WRITE:
+            self._mark_complete(path)
+            self._trigger()
+        elif mask & IN_MOVED_TO:
+            self._mark_complete(path)
+            self._trigger()
+        elif mask & (IN_MOVED_FROM | IN_DELETE):
+            self._forget(path)
+            self._trigger()
+        elif mask & IN_CREATE:
+            try:
+                stat = os.stat(path, follow_symlinks=False)
+            except OSError:
+                return
+            if stat.st_nlink > 1:
+                # link / ln 创建硬链接不会有 close_write。
+                self._mark_complete(path)
+                self._trigger()
+            else:
+                self._mark_incomplete(path)
+
+    def _reset_watches(self) -> None:
+        if self._stop.is_set():
+            return
+        try:
+            old_fd = self._fd
+            self._setup_fd()
+            if old_fd >= 0:
+                try:
+                    os.close(old_fd)
+                except OSError:
+                    pass
+            self._wd_paths = {}
+            with self._lock:
+                self._completed.clear()
+                self._incomplete.clear()
+            self._add_initial_roots()
+        except OSError as exc:
+            self._degrade(f"重建 inotify watch 失败：{exc}")
+            return
+        self._trigger()
+
+
+class Library:
+    def __init__(
+        self,
+        roots: list[Path],
+        cache_dir: Path,
+        nfo_reader: NfoReader,
+        ffprobe: Optional[str],
+        broker: Optional[EventBroker] = None,
+    ) -> None:
+        self.roots = roots
+        self.cache_dir = cache_dir
+        self.reader = nfo_reader
+        self.ffprobe = ffprobe
+        self._broker = broker
+        self._instance_id = secrets.token_hex(8)
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._items: list[dict[str, Any]] = []
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._assets: dict[str, dict[str, Optional[dict[str, Any]]]] = {}
+        self._probe_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._revision = 0
+        self._signature = ""
+        self._scanning = False
+        self._last_scan = 0.0
+        self._scan_error: Optional[str] = None
+        self._pending_new = 0
+        self._force_scan = False
+        self._scan_completed_count = 0
+        self._followup_deadline: Optional[float] = None
+        self._fallback_deadline: Optional[float] = None
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._watcher: Optional[InotifyWatcher] = None
+        self._watcher_error: Optional[str] = None
+
+    # ---- 生命周期 ----
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._watcher = InotifyWatcher(
+            roots=self.roots,
+            cache_dir=self.cache_dir,
+            on_activity=self._on_watch_activity,
+            on_degraded=self._on_watcher_degraded,
+        )
+        self._watcher.start()
+        if self._watcher.healthy:
+            self._watcher_error = None
+        else:
+            self._watcher_error = self._watcher.error
+            _log(self._watcher_error or "inotify 实时监听不可用，使用备用轮询")
+        self._thread = threading.Thread(target=self._run, name="fnplayer-scanner", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wakeup.set()
+        if self._watcher:
+            self._watcher.stop()
+        if self._thread:
+            self._thread.join(timeout=3)
+
+    def _on_watch_activity(self) -> None:
+        self._wakeup.set()
+
+    def _on_watcher_degraded(self, message: str) -> None:
+        self._watcher_error = message
+        _log(message)
+        self._wakeup.set()
+
+    def _watcher_active(self) -> bool:
+        return bool(self._watcher and self._watcher.healthy)
+
+    def watch_mode(self) -> str:
+        return "inotify" if self._watcher_active() else "polling"
+
+    def scan_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "scanning": self._scanning,
+                "last_scan": self._last_scan,
+                "scan_error": self._scan_error,
+                "watch_mode": self.watch_mode(),
+                "watch_error": self._watcher_error,
+                "settle_seconds": SCAN_QUIET_SECONDS,
+                "pending_new": self._pending_new,
+                "writing": self._writing_count(),
+            }
+
+    def _writing_count(self) -> int:
+        if self._watcher and self._watcher.healthy:
+            return self._watcher.incomplete_count()
+        return 0
+
+    def _publish_scan(self) -> None:
+        if self._broker:
+            self._broker.publish("scan", self.scan_state())
+
+    def _publish_after_scan(self, changed: bool) -> None:
+        if not self._broker:
+            return
+        if changed:
+            self._broker.publish("library", self.snapshot())
+        else:
+            self._publish_scan()
+
+    def _wait_for_quiet(self) -> bool:
+        """等待事件静默；如果期间收到强制刷新则 True 表示立即结束。"""
+        while not self._stop.is_set():
+            with self._cond:
+                if self._force_scan:
+                    return True
+            if self._wakeup.wait(SCAN_QUIET_SECONDS):
+                self._wakeup.clear()
+                continue
+            return False
+        return False
+
+    def _run(self) -> None:
+        # 首次启动：立刻读取已有媒体，然后进入事件驱动模式。
+        self._scan_cycle(followup=False)
+        while not self._stop.is_set():
+            with self._cond:
+                now = time.monotonic()
+                deadlines = [
+                    deadline for deadline in (self._followup_deadline, self._fallback_deadline)
+                    if deadline is not None
+                ]
+                timeout = max(0.05, min(deadlines) - now) if deadlines else None
+            triggered = self._wakeup.wait(timeout)
+            if self._stop.is_set():
+                break
+            is_followup = False
+            if triggered:
+                self._wakeup.clear()
+                with self._cond:
+                    forced = self._force_scan
+                if not forced:
+                    # 合并一批新增/移动/关闭事件，安静下来再读取。
+                    self._wait_for_quiet()
+                    if self._stop.is_set():
+                        break
+            else:
+                with self._cond:
+                    now = time.monotonic()
+                    followup_due = self._followup_deadline is not None and self._followup_deadline <= now
+                    fallback_due = self._fallback_deadline is not None and self._fallback_deadline <= now
+                    if not followup_due and not fallback_due:
+                        continue
+                    is_followup = followup_due
+            with self._cond:
+                if not self._force_scan and self._has_pending_writes():
+                    # 有文件正在写入：先不读取，等 close_write 事件再继续。
+                    self._followup_deadline = None
+                    if self._watcher_active():
+                        self._fallback_deadline = None
+                    continue
+                self._force_scan = False
+            self._scan_cycle(followup=is_followup)
+
+    def _has_pending_writes(self) -> bool:
+        return bool(self._watcher and self._watcher.healthy and self._watcher.incomplete_count() > 0)
+
+    def _scan_cycle(self, followup: bool) -> None:
+        with self._cond:
+            self._scanning = True
+        self._publish_scan()
+        result: Optional[dict[str, Any]] = None
+        try:
+            result = self._scan()
+        except Exception:
+            _log("媒体库读取出现未预期错误：\n" + traceback.format_exc())
+            with self._lock:
+                self._scan_error = "媒体库读取出现内部错误，请查看服务日志"
+                self._pending_new = 0
+        with self._cond:
+            self._scanning = False
+            now = time.monotonic()
+            pending_unknown = int((result or {}).get("pending_unknown") or 0)
+            if pending_unknown > 0 and not followup:
+                self._followup_deadline = now + NEW_FILE_GRACE_SECONDS
+            else:
+                self._followup_deadline = None
+            if self._watcher_active():
+                self._fallback_deadline = None
+            else:
+                self._fallback_deadline = now + FALLBACK_POLL_SECONDS
+            self._scan_completed_count += 1
+            self._cond.notify_all()
+        self._publish_after_scan(bool(result and result.get("changed")))
+
+    def request_scan(self, timeout: float = 300.0) -> dict[str, Any]:
+        if self._thread is None:
+            raise RuntimeError("媒体库监听线程尚未启动")
+        with self._cond:
+            target = self._scan_completed_count + (2 if self._scanning else 1)
+            self._force_scan = True
+            self._wakeup.set()
+            completed = self._cond.wait_for(
+                lambda: self._scan_completed_count >= target or self._stop.is_set(),
+                timeout,
+            )
+        if not completed and not self._stop.is_set():
+            raise TimeoutError("等待媒体库刷新超时")
+        return self.snapshot()
+
+    def roots_public(self) -> list[dict[str, Any]]:
+        payload = []
+        for root in self.roots:
+            payload.append({
+                "path": str(root),
+                "label": root.name or str(root),
+                "exists": root.is_dir(),
+            })
+        return payload
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            items = self._items
+            return {
+                "instance_id": self._instance_id,
+                "items": items,
+                "count": len(items),
+                "revision": self._revision,
+                "scanning": self._scanning,
+                "last_scan": self._last_scan,
+                "scan_error": self._scan_error,
+                "watch_mode": self.watch_mode(),
+                "watch_error": self._watcher_error,
+                "settle_seconds": SCAN_QUIET_SECONDS,
+                "pending_new": self._pending_new,
+                "writing": self._writing_count(),
+                "roots": self.roots_public(),
+            }
+
+    def get_item(self, item_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return self._by_id.get(item_id)
+
+    def get_assets(self, item_id: str) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        with self._lock:
+            item = self._by_id.get(item_id)
+            bundle = self._assets.get(item_id) or {}
+            return item, bundle.get("poster"), bundle.get("backdrop")
+
+    # ---- 扫描实现 ----
+    def _probe(self, path: str, stat: os.stat_result, cache: dict[str, tuple[tuple[int, int], dict[str, Any]]]) -> dict[str, Any]:
+        extension = Path(path).suffix.lower()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        hit = cache.get(path)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        if not self.ffprobe:
+            media = _unreadable_media(extension, stat.st_size, "未找到 ffprobe，无法识别视频格式")
+        else:
+            try:
+                media = probe_media(path, self.ffprobe, extension, stat.st_size)
+            except MediaProbeError as exc:
+                media = _unreadable_media(extension, stat.st_size, str(exc) or "ffprobe 无法识别该文件")
+            except Exception as exc:
+                media = _unreadable_media(extension, stat.st_size, f"识别失败：{exc}")
+        cache[path] = (stamp, media)
+        return media
+
+    def _scan(self) -> dict[str, Any]:
+        started = time.monotonic()
+        started_wall = time.time()
+        with self._lock:
+            previous_paths = {item.get("path") for item in self._items}
+        if self._watcher:
+            completed_now, incomplete_now = self._watcher.consume_scan_state()
+        else:
+            completed_now, incomplete_now = set(), set()
+        watcher_active = self._watcher_active()
+        if not watcher_active:
+            completed_now, incomplete_now = set(), set()
+        pending_unknown = 0
+        errors: list[str] = []
+        items: list[dict[str, Any]] = []
+        assets_by_id: dict[str, dict[str, Optional[dict[str, Any]]]] = {}
+        seen_video_paths: set[str] = set()
+        dir_cache: dict[str, dict[str, Any]] = {}
+        new_probe_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+        def dir_info(dirpath: str) -> dict[str, Any]:
+            cached = dir_cache.get(dirpath)
+            if cached is not None:
+                return cached
+            info = inspect_directory(dirpath)
+            dir_cache[dirpath] = info
+            return info
+
+        try:
+            for root in self.roots:
+                if not root.is_dir():
+                    errors.append(f"媒体目录不存在或无法访问：{root}")
+                    continue
+                root_resolved = root.resolve()
+                onerror = lambda exc: errors.append(f"无法读取目录：{getattr(exc, 'filename', root_resolved)}")
+                for current, dirnames, _filenames in os.walk(root_resolved, topdown=True, followlinks=False, onerror=onerror):
+                    dirnames[:] = sorted(
+                        name for name in dirnames
+                        if not name.startswith(".")
+                        and name not in EXCLUDED_DIRS
+                        and not os.path.islink(os.path.join(current, name))
+                        and Path(current, name).resolve() != self.cache_dir.resolve()
+                    )
+                    listing = dir_info(current)
+                    videos = listing["videos"]
+                    if not videos:
+                        continue
+                    for entry in videos:
+                        video_path = entry["path"]
+                        if video_path in seen_video_paths:
+                            continue
+                        seen_video_paths.add(video_path)
+                        stat = entry["stat"]
+                        extension = Path(entry["name"]).suffix.lower()
+                        if video_path not in previous_paths:
+                            # 新文件必须确认已经完整写入：
+                            #   - 监听到 close_write / moved_to，或
+                            #   - 是硬链接（nlink > 1，创建即完整），或
+                            #   - 没有看到 close_write，但已经足够长时间没有变化（兜底）。
+                            if watcher_active and video_path in completed_now:
+                                ready = True
+                            elif watcher_active and video_path in incomplete_now:
+                                ready = False
+                            elif stat.st_nlink > 1 or (started_wall - stat.st_ctime) > NEW_FILE_GRACE_SECONDS:
+                                ready = True
+                            else:
+                                ready = False
+                            if not ready:
+                                if not (watcher_active and video_path in incomplete_now):
+                                    pending_unknown += 1
+                                continue
+                        try:
+                            media = self._probe(video_path, stat, self._probe_cache)
+                            new_probe_cache[video_path] = ((stat.st_mtime_ns, stat.st_size), media)
+                            item, poster_asset, backdrop_asset = self._build_item(
+                                video_path=video_path,
+                                root=root_resolved,
+                                current=current,
+                                listing=listing,
+                                media=media,
+                                stat=stat,
+                                dir_info=dir_info,
+                            )
+                        except Exception:
+                            _log(f"识别视频失败：{video_path}\n{traceback.format_exc()}")
+                            parsed = parse_video_name(Path(video_path).stem)
+                            media = _unreadable_media(extension, stat.st_size, "媒体信息解析出现内部错误")
+                            item = self._fallback_item(video_path, root_resolved, entry["name"], stat, parsed, media)
+                            poster_asset, backdrop_asset = None, None
+                        items.append(item)
+                        assets_by_id[item["id"]] = {"poster": poster_asset, "backdrop": backdrop_asset}
+        except Exception:
+            errors.append("扫描过程中出现内部错误")
+            _log("扫描失败：\n" + traceback.format_exc())
+
+        items.sort(key=lambda item: (-(item.get("added_at") or 0.0), (item.get("title") or "").lower(), item["id"]))
+        signature = hashlib.sha256(
+            json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8", "replace")
+        ).hexdigest()
+        changed = signature != self._signature
+        error_text = "; ".join(errors) if errors else None
+        with self._lock:
+            previous_error = self._scan_error
+            self._items = items
+            self._by_id = {item["id"]: item for item in items}
+            self._assets = assets_by_id
+            self._probe_cache = new_probe_cache
+            if changed:
+                self._revision += 1
+                self._signature = signature
+            self._last_scan = _now()
+            self._scan_error = error_text
+            self._pending_new = pending_unknown
+        elapsed = time.monotonic() - started
+        # 只有目录内容或错误状态变化时才写日志，避免刷屏。
+        if changed or error_text != previous_error:
+            _log(
+                f"媒体库已更新，共 {len(items)} 个视频（{elapsed:.1f}s）"
+                + (f"；{len(errors)} 个目录异常" if errors else "")
+            )
+        return {
+            "changed": changed,
+            "count": len(items),
+            "elapsed": elapsed,
+            "pending_unknown": pending_unknown,
+        }
+
+    def _fallback_item(
+        self,
+        video_path: str,
+        root: Path,
+        filename: str,
+        stat: os.stat_result,
+        parsed: dict[str, Any],
+        media: dict[str, Any],
+    ) -> dict[str, Any]:
+        item_id = hashlib.sha1(video_path.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        return {
+            "id": item_id,
+            "filename": filename,
+            "path": video_path,
+            "relative_path": os.path.relpath(video_path, str(root)),
+            "root": str(root),
+            "title": parsed.get("title") or Path(filename).stem,
+            "original_title": None,
+            "series_title": parsed.get("show_title"),
+            "season": parsed.get("season"),
+            "episode": parsed.get("episode"),
+            "episode_code": make_episode_code(parsed.get("season"), parsed.get("episode")),
+            "year": parsed.get("year"),
+            "overview": "",
+            "genres": [],
+            "rating": None,
+            "poster_url": None,
+            "poster_source": None,
+            "poster_label": None,
+            "backdrop_url": None,
+            "nfo_files": [],
+            "metadata_source": "filename",
+            "hardlinked": stat.st_nlink > 1,
+            "link_count": stat.st_nlink,
+            "added_at": stat.st_ctime,
+            "modified_at": stat.st_mtime,
+            "direct_playable": False,
+            "playable": False,
+            "media": media,
+        }
+
+    def _build_item(
+        self,
+        video_path: str,
+        root: Path,
+        current: str,
+        listing: dict[str, Any],
+        media: dict[str, Any],
+        stat: os.stat_result,
+        dir_info: Callable[[str], dict[str, Any]],
+    ) -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        filename = os.path.basename(video_path)
+        extension = Path(filename).suffix.lower()
+        stem = Path(filename).stem
+        parsed = parse_video_name(stem)
+        item_id = hashlib.sha1(video_path.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+        nfos = listing["nfos"]
+        nfo_entries: list[tuple[str, dict[str, Any]]] = []
+        nfo_names: list[str] = []
+        metadata_nfo_used = False
+
+        nfo_path: Optional[str] = None
+        nfo: Optional[dict[str, Any]] = None
+        stem_nfo = nfos.get(stem.lower() + ".nfo")
+        if stem_nfo:
+            parsed_nfo = self.reader.get(stem_nfo)
+            if parsed_nfo:
+                nfo_path, nfo = stem_nfo, parsed_nfo
+        if nfo is None and not parsed["is_tv"] and len(listing["videos"]) == 1:
+            movie_nfo = nfos.get("movie.nfo")
+            if movie_nfo:
+                parsed_nfo = self.reader.get(movie_nfo)
+                if parsed_nfo:
+                    nfo_path, nfo = movie_nfo, parsed_nfo
+        if nfo:
+            nfo_entries.append((nfo_path, nfo))  # type: ignore[arg-type]
+            nfo_names.append(Path(nfo_path).name)  # type: ignore[arg-type]
+
+        is_tv = bool(parsed["is_tv"])
+        if nfo:
+            if nfo.get("root_type") == "episodedetails" or nfo.get("season") is not None or nfo.get("episode") is not None:
+                is_tv = True
+
+        # 剧集海报 / 剧集 NFO 通常位于上一级（Show Name/Season 01/...）。
+        parent_dir = os.path.dirname(current)
+        parent_listing: Optional[dict[str, Any]] = None
+        parent_allowed = False
+        show_entries: list[tuple[str, dict[str, Any]]] = []
+        if is_tv:
+            for candidate in (nfos.get("tvshow.nfo"),):
+                if candidate:
+                    info = self.reader.get(candidate)
+                    if info:
+                        show_entries.append((candidate, info))
+                        nfo_names.append(Path(candidate).name)
+                        metadata_nfo_used = True
+            parent_is_inside = parent_dir != current and _is_within(Path(parent_dir).resolve(), root)
+            if parent_is_inside:
+                parent_listing = dir_info(parent_dir)
+                parent_nfo = parent_listing["nfos"].get("tvshow.nfo")
+                if parent_nfo:
+                    info = self.reader.get(parent_nfo)
+                    if info:
+                        show_entries.append((parent_nfo, info))
+                        nfo_names.append(Path(parent_nfo).name)
+                        metadata_nfo_used = True
+                        parent_allowed = True
+                season_dir = bool(SEASON_DIR_RE.search(os.path.basename(current)))
+                if season_dir:
+                    parent_allowed = True
+
+        if nfo and any(nfo.get(key) for key in ("title", "year", "overview", "genres", "episode", "season", "show_title")):
+            metadata_nfo_used = True
+        show_info = show_entries[0][1] if show_entries else None
+
+        # 标题、年份、简介等元数据：NFO 优先，文件名兜底。
+        title = (nfo or {}).get("title") or ""
+        if not title and parsed["is_tv"]:
+            title = parsed.get("episode_title") or ""
+        if not title:
+            title = parsed.get("title") or stem
+        series_title: Optional[str] = None
+        season = parsed.get("season")
+        episode = parsed.get("episode")
+        if is_tv:
+            series_title = (
+                (nfo or {}).get("show_title")
+                or (show_info or {}).get("title")
+                or parsed.get("show_title")
+                or None
+            )
+            if nfo:
+                if nfo.get("season") is not None:
+                    season = nfo.get("season")
+                if nfo.get("episode") is not None:
+                    episode = nfo.get("episode")
+            if not title:
+                title = parsed.get("episode_title") or series_title or parsed.get("title") or stem
+        year = (nfo or {}).get("year") or parsed.get("year") or (show_info or {}).get("year")
+        original_title = (nfo or {}).get("original_title") or (show_info or {}).get("original_title") or None
+        overview = (nfo or {}).get("overview") or (show_info or {}).get("overview") or ""
+        genres: list[str] = []
+        for source in (nfo, show_info):
+            if source and source.get("genres"):
+                genres = list(source.get("genres") or [])
+                break
+        rating = None
+        if nfo and nfo.get("rating") is not None:
+            rating = nfo.get("rating")
+        elif show_info and show_info.get("rating") is not None:
+            rating = show_info.get("rating")
+        episode_code = make_episode_code(season, episode) if is_tv else None
+        if not title:
+            title = stem
+
+        # 海报候选：同名图片 > NFO 引用 > 目录海报 > 剧集上级目录 > 背景图 > 内嵌封面 > 视频截帧。
+        poster_path: Optional[str] = None
+        poster_source: Optional[str] = None
+        poster_label: Optional[str] = None
+        backdrop_path: Optional[str] = None
+        backdrop_source: Optional[str] = None
+        backdrop_label: Optional[str] = None
+
+        image_map = listing["image_map"]
+        found = _lookup_image(image_map, _poster_stem_keys(stem))
+        if found:
+            poster_path, poster_source, poster_label = found, "sidecar", "同名海报"
+
+        # 剧集海报既可能写在单集 NFO 里，也可能写在 tvshow.nfo 里。
+        nfo_image_entries = nfo_entries + show_entries
+        if not poster_path and nfo_image_entries:
+            found_path = _nfo_image_value(nfo_image_entries, "poster_values", self.roots)
+            if found_path:
+                poster_path, poster_source, poster_label = str(found_path), "nfo", "NFO 海报"
+
+        if not poster_path:
+            found = _lookup_image(image_map, GENERIC_POSTER_KEYS)
+            if found:
+                poster_path, poster_source, poster_label = found, "folder", "目录海报"
+
+        if not poster_path and is_tv and parent_allowed and parent_listing is not None:
+            found = _lookup_image(parent_listing["image_map"], _parent_poster_keys(season))
+            if found:
+                poster_path, poster_source, poster_label = found, "parent", "剧集海报"
+
+        if not poster_path:
+            found = _lookup_image(image_map, _backdrop_stem_keys(stem) + GENERIC_BACKDROP_KEYS)
+            if found:
+                poster_path, poster_source, poster_label = found, "backdrop", "背景图"
+
+        # 目录里只有一张图片、又没有符合常见命名的海报时，把它当作目录图片。
+        # 这对用户手动丢进来的 poster / 封面图片很友好。
+        if not poster_path and len(listing["images"]) == 1:
+            only_image = listing["images"][0]
+            only_stem = Path(only_image).stem.lower()
+            if not any(word in only_stem for word in ("logo", "clearart", "clearlogo", "disc", "cdart", "banner")):
+                poster_path, poster_source, poster_label = only_image, "folder", "目录图片"
+
+        embedded = (media.get("embedded") or [None])[0] if not media.get("unreadable") else None
+        video_index = _safe_int(((media.get("video") or {}).get("index")))
+        embedded_asset: Optional[dict[str, Any]] = None
+        if not poster_path and embedded:
+            embedded_asset = _video_asset(
+                video_path, stat, "embedded", "内嵌封面", embedded=embedded,
+            )
+        elif not poster_path and video_index is not None and not media.get("unreadable"):
+            embedded_asset = _video_asset(
+                video_path, stat, "frame", "视频截帧",
+                video_index=video_index, duration=media.get("duration"),
+            )
+
+        # 背景图候选（详情页氛围背景）；没有独立背景时直接复用海报。
+        found = _lookup_image(image_map, _backdrop_stem_keys(stem))
+        if found:
+            backdrop_path, backdrop_source, backdrop_label = found, "sidecar", "同名背景"
+        if not backdrop_path and nfo_image_entries:
+            found_path = _nfo_image_value(nfo_image_entries, "backdrop_values", self.roots)
+            if found_path:
+                backdrop_path, backdrop_source, backdrop_label = str(found_path), "nfo", "NFO 背景"
+        if not backdrop_path:
+            found = _lookup_image(image_map, GENERIC_BACKDROP_KEYS)
+            if found:
+                backdrop_path, backdrop_source, backdrop_label = found, "folder", "目录背景"
+        if not backdrop_path and is_tv and parent_allowed and parent_listing is not None:
+            found = _lookup_image(parent_listing["image_map"], _parent_backdrop_keys(season))
+            if found:
+                backdrop_path, backdrop_source, backdrop_label = found, "parent", "剧集背景"
+
+        if show_entries:
+            for _, info in show_entries:
+                if info.get("title") or info.get("overview") or info.get("genres") or info.get("poster_values"):
+                    metadata_nfo_used = True
+                    break
+
+        poster_asset: Optional[dict[str, Any]] = None
+        if poster_path:
+            poster_asset = _file_asset(poster_path, poster_source or "sidecar", poster_label or "海报")
+        elif embedded_asset:
+            poster_asset = embedded_asset
+
+        backdrop_asset: Optional[dict[str, Any]] = None
+        if backdrop_path:
+            backdrop_asset = _file_asset(backdrop_path, backdrop_source or "sidecar", backdrop_label or "背景图")
+        if poster_asset is None and backdrop_asset is not None:
+            poster_asset = backdrop_asset
+            backdrop_asset = None
+
+        poster_url = f"/api/poster/{item_id}?v={poster_asset['version']}" if poster_asset else None
+        if poster_asset is None:
+            backdrop_url = None
+        elif backdrop_asset is not None:
+            backdrop_url = f"/api/backdrop/{item_id}?v={backdrop_asset['version']}"
+        else:
+            backdrop_url = poster_url
+            backdrop_asset = None
+
+        direct_playable = _direct_playable(extension, media)
+        playable = bool(not media.get("unreadable") and media.get("video"))
+        unique_nfo_names: list[str] = []
+        for name in nfo_names:
+            if name not in unique_nfo_names:
+                unique_nfo_names.append(name)
+        item = {
+            "id": item_id,
+            "filename": filename,
+            "path": video_path,
+            "relative_path": os.path.relpath(video_path, str(root)),
+            "root": str(root),
+            "title": title,
+            "original_title": original_title,
+            "series_title": series_title,
+            "season": season,
+            "episode": episode,
+            "episode_code": episode_code,
+            "year": year,
+            "overview": overview,
+            "genres": genres,
+            "rating": rating,
+            "poster_url": poster_url,
+            "poster_source": poster_asset.get("source") if poster_asset else None,
+            "poster_label": poster_asset.get("label") if poster_asset else None,
+            "backdrop_url": backdrop_url,
+            "nfo_files": unique_nfo_names,
+            "metadata_source": "nfo" if metadata_nfo_used else "filename",
+            "hardlinked": stat.st_nlink > 1,
+            "link_count": stat.st_nlink,
+            "added_at": stat.st_ctime,
+            "modified_at": stat.st_mtime,
+            "direct_playable": direct_playable,
+            "playable": playable,
+            "media": media,
+        }
+        return item, poster_asset, backdrop_asset
+
+
+# ---------------------------------------------------------------------------
+# 应用与 HTTP 服务
+# ---------------------------------------------------------------------------
+
+class App:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.cache_dir = config.cache_dir
+        self.ffmpeg = config.ffmpeg
+        self.ffprobe = config.ffprobe
+        self.reader = NfoReader()
+        self.hardware = HardwareDetector(self.ffmpeg, self.cache_dir)
+        self.hardware.detect()
+        self.broker = EventBroker()
+        self.library = Library(
+            roots=config.roots,
+            cache_dir=self.cache_dir,
+            nfo_reader=self.reader,
+            ffprobe=self.ffprobe,
+            broker=self.broker,
+        )
+        self.playback = PlaybackManager(self.ffmpeg, self.cache_dir, self.hardware)
+        self.started_at = _now()
+        self._poster_locks: dict[str, threading.Lock] = {}
+        self._poster_locks_guard = threading.Lock()
+
+    def start(self) -> None:
+        self.library.start()
+
+    def shutdown(self) -> None:
+        self.library.stop()
+        self.playback.shutdown()
+        self.broker.close()
+
+    def status(self) -> dict[str, Any]:
+        snap = self.library.snapshot()
+        return {
+            "name": APP_NAME,
+            "version": APP_VERSION,
+            "roots": snap["roots"],
+            "scan": self.library.scan_state(),
+            "gpu": self.hardware.public(),
+            "ffmpeg": {
+                "available": bool(self.ffmpeg),
+                "path": self.ffmpeg,
+                "version": self.hardware.ffmpeg_version,
+            },
+            "ffprobe": {
+                "available": bool(self.ffprobe),
+                "path": self.ffprobe,
+            },
+            "started_at": self.started_at,
+        }
+
+    def library_payload(self) -> dict[str, Any]:
+        return self.library.snapshot()
+
+    def poster_path_for(self, item: dict[str, Any], asset: dict[str, Any], variant: str) -> Optional[Path]:
+        kind = asset.get("kind")
+        if kind == "file":
+            path = Path(asset["path"])
+            return path if path.is_file() else None
+        cache_name = f"{item['id']}-{variant}-{asset.get('version', '0')}.jpg"
+        target = self.cache_dir / "posters" / cache_name
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        lock_key = cache_name
+        with self._poster_locks_guard:
+            lock = self._poster_locks.setdefault(lock_key, threading.Lock())
+        with lock:
+            if target.is_file() and target.stat().st_size > 0:
+                return target
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = target.parent / f".tmp-{secrets.token_hex(8)}.jpg"
+            try:
+                generated = self._generate_image(item, asset, temp)
+                if generated and temp.is_file() and temp.stat().st_size > 0:
+                    os.replace(temp, target)
+                    return target
+            finally:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return None
+
+    def _generate_image(self, item: dict[str, Any], asset: dict[str, Any], target: Path) -> bool:
+        if not self.ffmpeg:
+            return False
+        kind = asset.get("kind")
+        base = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        ]
+        if kind == "embedded":
+            embedded = asset.get("embedded") or {}
+            index = _safe_int(embedded.get("index"))
+            if index is None:
+                return False
+            if embedded.get("kind") == "attachment":
+                cmd = base + [
+                    "-i", asset["path"],
+                    "-map", f"0:{index}",
+                    "-frames:v", "1",
+                    "-c:v", "mjpeg", "-q:v", "2",
+                    "-f", "image2", str(target),
+                ]
+            else:
+                cmd = base + [
+                    "-i", asset["path"],
+                    "-map", f"0:{index}",
+                    "-frames:v", "1",
+                    "-vf", "scale=1280:-2",
+                    "-q:v", "2", "-f", "image2", str(target),
+                ]
+            code, _, stderr = _run_command(cmd, timeout=40)
+            if code != 0:
+                _log(f"提取内嵌海报失败：{item['path']} — {_process_tail(stderr)}")
+                return False
+            return True
+        if kind == "frame":
+            video_index = _safe_int(asset.get("video_index"))
+            if video_index is None:
+                return False
+            duration = _safe_float(asset.get("duration")) or 0.0
+            if duration > 2:
+                timestamp = min(max(duration * 0.12, 1.0), 120.0)
+            else:
+                timestamp = 0.0
+            attempts = [timestamp]
+            if timestamp > 0:
+                attempts.append(0.0)
+            for seek in attempts:
+                cmd = base + [
+                    "-ss", f"{seek:.3f}",
+                    "-i", asset["path"],
+                    "-map", f"0:{video_index}",
+                    "-frames:v", "1",
+                    "-vf", "scale=1280:-2",
+                    "-q:v", "3", "-f", "image2", str(target),
+                ]
+                code, _, stderr = _run_command(cmd, timeout=50)
+                if code == 0 and target.is_file() and target.stat().st_size > 0:
+                    return True
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _log(f"视频截帧失败：{item['path']} — {_process_stderr_last(stderr)}")
+            return False
+        return False
+
+
+def _process_stderr_last(stderr: str) -> str:
+    return _process_tail(stderr, "截图失败")
+
+
+def _range_header(value: Optional[str], size: int) -> Any:
+    """返回 None（无 Range）、(start, end) 或字符串 'invalid'。"""
+    if not value:
+        return None
+    text = value.strip()
+    if not text.lower().startswith("bytes="):
+        return None
+    spec = text[6:].strip()
+    if not spec or "," in spec:
+        return None
+    if "-" not in spec:
+        return "invalid"
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if start_text == "":
+            suffix_length = int(end_text)
+            if suffix_length <= 0 or size <= 0:
+                return "invalid"
+            start = max(0, size - suffix_length)
+            return start, size - 1
+        start = int(start_text)
+        end = int(end_text) if end_text else size - 1
+    except ValueError:
+        return "invalid"
+    if start < 0 or start >= size or end < start:
+        return "invalid"
+    return start, min(end, size - 1)
+
+
+class Handler(BaseHTTPRequestHandler):
+    app: App
+    server_version = f"L-VIDEO/{APP_VERSION}"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    # ---- 基础响应 ----
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # 对于每 4 秒轮询的媒体库请求保持安静；错误由调用方显式记录。
+        return
+
+    def _common_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+
+    def _send_json(self, status: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._common_headers()
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_error_json(self, status: int, message: str) -> None:
+        self._send_json(status, {"error": message})
+
+    def _serve_file(
+        self,
+        path: Path,
+        content_type: str,
+        cache_control: str,
+        *,
+        support_ranges: bool = True,
+        etag: bool = True,
+    ) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            self._send_error_json(404, "文件不存在")
+            return
+        if not path.is_file():
+            self._send_error_json(404, "文件不存在")
+            return
+        size = stat.st_size
+        etag_value = f'"{stat.st_mtime_ns:x}-{size:x}"'
+        if etag:
+            if_none_match = self.headers.get("If-None-Match") or ""
+            tags = [part.strip() for part in if_none_match.split(",") if part.strip()]
+            if "*" in tags or etag_value in tags:
+                self.send_response(304)
+                self.send_header("ETag", etag_value)
+                self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
+                self.send_header("Cache-Control", cache_control)
+                self._common_headers()
+                self.end_headers()
+                return
+
+        byte_range = _range_header(self.headers.get("Range"), size) if support_ranges else None
+        if byte_range == "invalid":
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self._common_headers()
+            self.end_headers()
+            return
+
+        if byte_range is None:
+            start, end = 0, max(0, size - 1)
+            status = 200
+            content_length = size
+        else:
+            start, end = byte_range
+            status = 206
+            content_length = end - start + 1
+
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(content_length))
+        self.send_header("Accept-Ranges", "bytes" if support_ranges else "none")
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
+        if etag:
+            self.send_header("ETag", etag_value)
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self._common_headers()
+        self.end_headers()
+        if self.command == "HEAD" or content_length <= 0:
+            return
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                remaining = content_length
+                while remaining > 0:
+                    chunk = handle.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _serve_static(self, relative: str) -> None:
+        relative = urllib.parse.unquote(relative)
+        if not relative or relative.startswith("/") or "\x00" in relative:
+            self._send_error_json(404, "资源不存在")
+            return
+        static_root = STATIC_DIR.resolve()
+        try:
+            target = (static_root / relative).resolve()
+        except OSError:
+            self._send_error_json(404, "资源不存在")
+            return
+        if static_root not in target.parents or not target.is_file():
+            self._send_error_json(404, "资源不存在")
+            return
+        suffix = target.suffix.lower()
+        if suffix == ".html":
+            content_type = "text/html; charset=utf-8"
+        elif suffix == ".css":
+            content_type = "text/css; charset=utf-8"
+        elif suffix == ".js":
+            content_type = "text/javascript; charset=utf-8"
+        elif suffix == ".svg":
+            content_type = "image/svg+xml; charset=utf-8"
+        elif suffix == ".mobileconfig":
+            content_type = "application/x-apple-aspen-config"
+        elif suffix in IMAGE_MIME:
+            content_type = IMAGE_MIME[suffix]
+        else:
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        cache_control = (
+            "public, max-age=31536000, immutable"
+            if relative.startswith("vendor/")
+            else "no-cache"
+        )
+        self._serve_file(target, content_type, cache_control, support_ranges=False, etag=True)
+
+    # ---- 请求分发 ----
+    def do_GET(self) -> None:
+        self._handle("GET")
+
+    def do_HEAD(self) -> None:
+        self._handle("HEAD")
+
+    def do_POST(self) -> None:
+        self._handle("POST")
+
+    def _handle(self, method: str) -> None:
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = urllib.parse.unquote(parsed.path)
+            if method == "POST":
+                self._handle_post(path)
+                return
+            self._handle_get(path)
+        except ApiError as exc:
+            self._safe_error(exc.status, exc.message)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            _log("HTTP 请求处理异常：\n" + traceback.format_exc())
+            self._safe_error(500, "服务器内部错误")
+
+    def _safe_error(self, status: int, message: str) -> None:
+        try:
+            self._send_error_json(status, message)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _handle_get(self, path: str) -> None:
+        app = self.app
+        if path == "/":
+            self._serve_static("index.html")
+            return
+        if path == "/favicon.ico":
+            self._serve_static("favicon.svg")
+            return
+        if path.startswith("/static/"):
+            self._serve_static(path[len("/static/"):])
+            return
+        if path == "/api/health":
+            self._send_json(200, {"ok": True, "name": APP_NAME, "version": APP_VERSION})
+            return
+        if path == "/api/events":
+            self._serve_events()
+            return
+        if path == "/api/status":
+            self._send_json(200, app.status())
+            return
+        if path == "/api/library":
+            self._send_json(200, app.library_payload())
+            return
+        match = re.fullmatch(r"/api/item/([0-9a-f]{8,32})", path)
+        if match:
+            item = app.library.get_item(match.group(1))
+            if not item:
+                raise ApiError(404, "媒体项不存在")
+            self._send_json(200, item)
+            return
+        match = re.fullmatch(r"/api/(poster|backdrop)/([0-9a-f]{8,32})", path)
+        if match:
+            self._serve_poster(match.group(1), match.group(2))
+            return
+        match = re.fullmatch(r"/api/stream/([0-9a-f]{8,32})", path)
+        if match:
+            self._serve_stream(match.group(1))
+            return
+        match = re.fullmatch(r"/hls/([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+)", path)
+        if match:
+            session_file = app.playback.hls_file(match.group(1), match.group(2))
+            if not session_file:
+                raise ApiError(404, "播放会话不存在或已过期")
+            file_path, content_type, _ = session_file
+            cache_control = "no-store" if file_path.name.endswith(".m3u8") else "public, max-age=3600, immutable"
+            self._serve_file(file_path, content_type, cache_control, support_ranges=True, etag=False)
+            return
+        if path.startswith("/api/"):
+            raise ApiError(404, "接口不存在")
+        raise ApiError(404, "页面不存在")
+
+    def _read_body(self) -> bytes:
+        length_text = self.headers.get("Content-Length")
+        if not length_text:
+            return b""
+        try:
+            length = int(length_text)
+        except ValueError:
+            raise ApiError(400, "无效的请求长度")
+        if length < 0 or length > 1024 * 1024:
+            raise ApiError(413, "请求体过大")
+        if length == 0:
+            return b""
+        return self.rfile.read(length)
+
+    def _handle_post(self, path: str) -> None:
+        app = self.app
+        body = self._read_body()
+        if path == "/api/scan":
+            try:
+                snapshot = app.library.request_scan()
+            except TimeoutError as exc:
+                raise ApiError(504, str(exc))
+            except RuntimeError as exc:
+                raise ApiError(503, str(exc))
+            self._send_json(200, snapshot)
+            return
+        match = re.fullmatch(r"/api/play/([0-9a-f]{8,32})", path)
+        if match:
+            item_id = match.group(1)
+            if body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    raise ApiError(400, "请求内容不是有效的 JSON")
+                if not isinstance(payload, dict):
+                    raise ApiError(400, "请求内容格式错误")
+            else:
+                payload = {}
+            mode = str(payload.get("mode") or "auto")
+            quality = str(payload.get("quality") or "auto")
+            start = _safe_float(payload.get("start")) or 0.0
+            item = app.library.get_item(item_id)
+            if not item:
+                raise ApiError(404, "媒体项不存在")
+            if not item.get("playable"):
+                raise ApiError(400, "该文件无法读取视频流：" + str(((item.get("media") or {}).get("error")) or "未知错误"))
+            try:
+                result = app.playback.play(item, mode, quality, start)
+            except PlaybackError as exc:
+                _log(f"播放创建失败：{item.get('title')} — {exc}")
+                raise ApiError(500, str(exc))
+            _log(f"开始播放：{item.get('title')} → {result.get('kind')} / {result.get('method')} / {result.get('quality')}")
+            self._send_json(200, result)
+            return
+        match = re.fullmatch(r"/api/session/([A-Za-z0-9_-]+)/stop", path)
+        if match:
+            app.playback.stop(match.group(1))
+            self._send_json(200, {"ok": True})
+            return
+        raise ApiError(404, "接口不存在")
+
+    def _serve_events(self) -> None:
+        """SSE：只在媒体库变化时推送，不轮询。"""
+        self.close_connection = True
+        channel: Optional[queue.Queue[Optional[bytes]]] = None
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "keep-alive")
+            self._common_headers()
+            self.end_headers()
+            self.wfile.write(b"retry: 3000\n\n")
+            channel = self.app.broker.subscribe()
+            self.wfile.write(sse_message("library", self.app.library_payload()))
+            self.wfile.flush()
+            while True:
+                try:
+                    message = channel.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                if message is None:
+                    break
+                self.wfile.write(message)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            if channel is not None:
+                self.app.broker.unsubscribe(channel)
+
+    def _serve_poster(self, variant: str, item_id: str) -> None:
+        item, poster_asset, backdrop_asset = self.app.library.get_assets(item_id)
+        if not item:
+            raise ApiError(404, "媒体项不存在")
+        asset = poster_asset if variant == "poster" else (backdrop_asset or poster_asset)
+        if not asset:
+            raise ApiError(404, "没有可用海报")
+        path = self.app.poster_path_for(item, asset, variant)
+        if not path or not path.is_file():
+            raise ApiError(404, "海报生成失败")
+        content_type = asset.get("mime") if asset.get("kind") == "file" else "image/jpeg"
+        if not content_type:
+            content_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+        # 版本已包含在 URL 中；仍带 ETag 做条件请求，保证海报替换后能刷新。
+        self._serve_file(path, content_type, "no-cache", support_ranges=False, etag=True)
+
+    def _serve_stream(self, item_id: str) -> None:
+        item = self.app.library.get_item(item_id)
+        if not item:
+            raise ApiError(404, "媒体项不存在")
+        path = Path(item["path"])
+        if not path.is_file():
+            raise ApiError(404, "视频文件不存在")
+        content_type = VIDEO_MIME.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        self._serve_file(path, content_type, "no-store", support_ranges=True, etag=False)
+
+
+class ThreadingServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+
+def _resolve_tool(name: Optional[str]) -> Optional[str]:
+    if not name:
+        return None
+    if os.path.sep in name:
+        return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+    return shutil.which(name)
+
+
+def _local_addresses() -> list[str]:
+    addresses: set[str] = set()
+    try:
+        _, _, ips = socket.gethostbyname_ex(socket.gethostname())
+        addresses.update(ip for ip in ips if not ip.startswith("127."))
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.settimeout(0.2)
+        probe.connect(("8.8.8.8", 80))
+        ip = probe.getsockname()[0]
+        probe.close()
+        if ip and not ip.startswith("127."):
+            addresses.add(ip)
+    except OSError:
+        pass
+    # 把常见局域网私有地址排在 Docker 网桥地址前面。
+    return sorted(addresses, key=lambda ip: (
+        0 if ip.startswith(("192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.3")) else 1,
+        ip,
+    ))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="L-VIDEO：只读监听本地媒体库，并通过浏览器播放（优先使用 GPU 硬件解码）。",
+    )
+    parser.add_argument(
+        "--root", action="append", default=[],
+        help="媒体目录，可重复指定。默认读取环境变量 FNPLAYER_ROOTS（冒号分隔），否则使用当前目录。",
+    )
+    parser.add_argument("--host", default=os.environ.get("FNPLAYER_HOST", "0.0.0.0"), help="监听地址，默认 0.0.0.0")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("FNPLAYER_PORT", "18888")), help="监听端口，默认 18888")
+    parser.add_argument("--cache-dir", default=os.environ.get("FNPLAYER_CACHE_DIR"), help="缓存目录，默认 .fnplayer")
+    parser.add_argument("--ffmpeg", default=os.environ.get("FNPLAYER_FFMPEG", "ffmpeg"), help="ffmpeg 可执行文件")
+    parser.add_argument("--ffprobe", default=os.environ.get("FNPLAYER_FFPROBE", "ffprobe"), help="ffprobe 可执行文件")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.root:
+        root_values = args.root
+    elif os.environ.get("FNPLAYER_ROOTS"):
+        root_values = [part for part in os.environ["FNPLAYER_ROOTS"].split(os.pathsep) if part]
+    else:
+        root_values = [os.getcwd()]
+
+    roots: list[Path] = []
+    for value in root_values:
+        path = Path(os.path.realpath(os.path.expanduser(value)))
+        if path not in roots:
+            roots.append(path)
+    if not roots:
+        roots = [Path(os.path.realpath(os.getcwd()))]
+
+    cache_dir = Path(os.path.realpath(os.path.expanduser(args.cache_dir or os.path.join(os.getcwd(), ".fnplayer"))))
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"无法创建缓存目录 {cache_dir}：{exc}", file=sys.stderr)
+        return 1
+
+    ffmpeg = _resolve_tool(args.ffmpeg)
+    ffprobe = _resolve_tool(args.ffprobe)
+    config = Config(
+        roots=roots,
+        cache_dir=cache_dir,
+        host=args.host,
+        port=args.port,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+    )
+
+    _log(f"{APP_NAME} v{APP_VERSION}")
+    _log(f"媒体目录：{', '.join(str(root) for root in roots)}")
+    _log(f"缓存目录：{cache_dir}")
+    if not ffmpeg:
+        _log("警告：未找到 ffmpeg，转码和视频截帧功能不可用")
+    if not ffprobe:
+        _log("警告：未找到 ffprobe，无法读取视频格式")
+
+    try:
+        app = App(config)
+    except Exception:
+        print("初始化失败：\n" + traceback.format_exc(), file=sys.stderr)
+        return 1
+
+    for candidate in app.hardware.candidates:
+        state = "可用" if candidate["ok"] else "不可用"
+        suffix = f"：{candidate['error']}" if candidate.get("error") else ""
+        _log(f"  GPU {candidate['label']} — {state}{suffix}")
+
+    class BoundHandler(Handler):
+        pass
+
+    BoundHandler.app = app
+    try:
+        server = ThreadingServer((config.host, config.port), BoundHandler)
+    except OSError as exc:
+        print(f"无法监听 {config.host}:{config.port}：{exc}", file=sys.stderr)
+        app.shutdown()
+        return 1
+
+    app.start()
+    _log(f"Web 界面：http://{config.host}:{config.port}/")
+    for address in _local_addresses():
+        _log(f"  LAN 访问：http://{address}:{config.port}/")
+    _log("只读模式，不会修改媒体文件。按 Ctrl+C 停止。")
+
+    stopping = threading.Event()
+
+    def request_shutdown(signum: int, frame: Any) -> None:
+        if stopping.is_set():
+            return
+        stopping.set()
+        _log(f"收到退出信号 {signum}，正在停止…")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
+
+    try:
+        server.serve_forever(poll_interval=0.3)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        app.shutdown()
+        _log("已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

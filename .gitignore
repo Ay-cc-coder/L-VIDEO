@@ -1,0 +1,22 @@
+.fnplayer/
+__pycache__/
+*.pyc
+*.log
+*.pid
+
+# 本地媒体库内容只读保存，不随程序源码上传
+MIMK-136/
+DASS-539/
+*.mp4
+*.m4v
+*.mkv
+*.avi
+*.mov
+*.wmv
+*.flv
+*.webm
+*.ts
+*.m2ts
+*.rmvb
+*.iso
+*.nfo
