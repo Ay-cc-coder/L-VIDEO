@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import pathlib
 import shutil
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -59,6 +61,24 @@ class NameAndRangeTests(unittest.TestCase):
         self.assertEqual(server._range_header("bytes=100-", 100), "invalid")
         self.assertEqual(server._range_header("bytes=9-2", 100), "invalid")
         self.assertIsNone(server._range_header("bytes=0-1,3-4", 100))
+
+    def test_rotation_metadata(self) -> None:
+        self.assertEqual(server._normalize_rotation("90"), 90)
+        self.assertEqual(server._normalize_rotation(-90), 270)
+        self.assertEqual(server._normalize_rotation(540), 180)
+        self.assertEqual(server._normalize_rotation(None), 0)
+        self.assertEqual(
+            server._stream_rotation({
+                "side_data_list": [{"side_data_type": "Display Matrix", "rotation": 270}],
+            }),
+            270,
+        )
+        self.assertEqual(
+            server._stream_rotation({"side_data_list": [{"side_data_type": "Display Matrix", "rotation": 90}], "tags": {"rotate": "270"}}),
+            90,
+        )
+        self.assertEqual(server._stream_rotation({"tags": {"rotate": "90"}}), 90)
+        self.assertEqual(server._stream_rotation({}), 0)
 
 
 class NfoTests(unittest.TestCase):
@@ -362,6 +382,226 @@ class CommandBuilderTests(unittest.TestCase):
                 self.assertEqual(direct["kind"], "direct")
                 self.assertEqual(direct["start"], 30.0)
                 self.assertEqual(direct["url"], "/api/stream/test-item")
+
+                # 手机竖拍常见：编码分辨率 640×360，显示矩阵旋转 90°。
+                rotated_item = {
+                    "path": str(cache / "portrait.mp4"),
+                    "media": {
+                        "video": {
+                            "width": 640,
+                            "height": 360,
+                            "display_width": 360,
+                            "display_height": 640,
+                            "rotation": 90,
+                            "fps": 24.0,
+                            "index": 0,
+                        },
+                        "audio": {"index": 1},
+                    },
+                }
+                self.assertEqual(server.PlaybackManager._target_dimensions(rotated_item["media"]["video"], "auto"), (360, 640))
+                self.assertEqual(server.PlaybackManager._target_dimensions(rotated_item["media"]["video"], "480"), (270, 480))
+                portrait_cmd, width, height, _, _ = manager._build_command(
+                    rotated_item, server.CPU_METHOD, "auto", cache / "portrait-out"
+                )
+                self.assertEqual((width, height), (360, 640))
+                self.assertIn("scale=360:640:flags=bicubic,format=yuv420p", portrait_cmd)
+            finally:
+                manager.shutdown()
+
+
+class CodeUpdaterTests(unittest.TestCase):
+    def _zip(self, server_source: str, static: dict[str, str], extra: dict[str, str] | None = None) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            root = "L-VIDEO-test/"
+            zf.writestr(root + "server.py", server_source)
+            for path, content in static.items():
+                zf.writestr(root + "static/" + path, content)
+            for path, content in (extra or {}).items():
+                zf.writestr(root + path, content)
+        return buffer.getvalue()
+
+    def _app(self, base: pathlib.Path) -> pathlib.Path:
+        app = base / "app"
+        (app / "static").mkdir(parents=True)
+        (app / "server.py").write_text("APP_VERSION = 'old'\n", encoding="utf-8")
+        (app / "static" / "index.html").write_text("old index", encoding="utf-8")
+        (app / "static" / "app.js").write_text("old app", encoding="utf-8")
+        (app / "static" / "style.css").write_text("old style", encoding="utf-8")
+        (app / "static" / "old-only.txt").write_text("old extra", encoding="utf-8")
+        return app
+
+    def test_managed_path_filter(self) -> None:
+        self.assertTrue(server.CodeUpdater._is_managed("server.py"))
+        self.assertTrue(server.CodeUpdater._is_managed("package/module.py"))
+        self.assertTrue(server.CodeUpdater._is_managed("static/index.html"))
+        self.assertTrue(server.CodeUpdater._is_managed("static/vendor/hls.min.js"))
+        self.assertFalse(server.CodeUpdater._is_managed("tests/test_core.py"))
+        self.assertFalse(server.CodeUpdater._is_managed("docs/readme.md"))
+        self.assertFalse(server.CodeUpdater._is_managed("../evil.py"))
+        self.assertFalse(server.CodeUpdater._is_managed("static/../evil.py"))
+        self.assertFalse(server.CodeUpdater._is_managed("/evil.py"))
+        self.assertFalse(server.CodeUpdater._is_managed("README.md"))
+        self.assertFalse(server.CodeUpdater._is_managed("static/__pycache__/x.pyc"))
+
+    def test_apply_archive_updates_code_and_static(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(pathlib.Path(td))
+            updater = server.CodeUpdater(app, "owner/repo", "main", None, "http://127.0.0.1:1")
+            archive = self._zip(
+                "APP_VERSION = 'new'\n",
+                {
+                    "index.html": "new index",
+                    "app.js": "new app",
+                    "style.css": "new style",
+                    "vendor/hls.min.js": "new vendor",
+                },
+                {
+                    "helper.py": "VALUE = 1\n",
+                    "README.md": "ignored",
+                    "docs/guide.md": "ignored",
+                    "tests/test_core.py": "ignored",
+                },
+            )
+            result = updater._apply_archive(archive, "abc123")
+            self.assertTrue(result.updated)
+            self.assertFalse(result.up_to_date)
+            self.assertEqual(result.revision, "abc123")
+            self.assertIn("server.py", result.changed)
+            self.assertIn("static", result.changed)
+            self.assertEqual((app / "server.py").read_text(), "APP_VERSION = 'new'\n")
+            self.assertEqual((app / "helper.py").read_text(), "VALUE = 1\n")
+            self.assertEqual((app / "static" / "index.html").read_text(), "new index")
+            self.assertEqual((app / "static" / "vendor" / "hls.min.js").read_text(), "new vendor")
+            self.assertFalse((app / "static" / "old-only.txt").exists())
+            self.assertFalse((app / "README.md").exists())
+            self.assertFalse((app / "tests").exists())
+            self.assertEqual(list(app.glob(".lvideo-update-*")), [])
+
+            again = updater._apply_archive(archive, "abc123")
+            self.assertFalse(again.updated)
+            self.assertTrue(again.up_to_date)
+            self.assertEqual(again.changed, [])
+
+    def test_invalid_python_does_not_modify_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(pathlib.Path(td))
+            updater = server.CodeUpdater(app, "owner/repo", "main", None, "http://127.0.0.1:1")
+            archive = self._zip(
+                "def broken(:\n",
+                {
+                    "index.html": "new",
+                    "app.js": "new",
+                    "style.css": "new",
+                },
+            )
+            with self.assertRaises(server.UpdateError):
+                updater._apply_archive(archive, "bad")
+            self.assertEqual((app / "server.py").read_text(), "APP_VERSION = 'old'\n")
+            self.assertEqual((app / "static" / "index.html").read_text(), "old index")
+            self.assertTrue((app / "static" / "old-only.txt").exists())
+            self.assertEqual(list(app.glob(".lvideo-update-*")), [])
+
+    def test_path_traversal_entry_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = self._app(pathlib.Path(td))
+            updater = server.CodeUpdater(app, "owner/repo", "main", None, "http://127.0.0.1:1")
+            archive = self._zip(
+                "APP_VERSION = 'new'\n",
+                {
+                    "index.html": "new",
+                    "app.js": "new",
+                    "style.css": "new",
+                },
+                {"static/../evil.py": "EVIL = True\n"},
+            )
+            result = updater._apply_archive(archive, "abc")
+            self.assertTrue(result.updated)
+            self.assertFalse((app / "evil.py").exists())
+            self.assertFalse((app.parent / "evil.py").exists())
+
+
+class RotatedPlaybackTests(unittest.TestCase):
+    class FakeHardware:
+        def __init__(self) -> None:
+            self.methods = [
+                server.TranscodeMethod("cuda", "CUDA", "CUDA", "CUDA", "0"),
+            ]
+
+    def _manager(self, cache: pathlib.Path):
+        manager = server.PlaybackManager(None, cache, self.FakeHardware())
+        attempts: list[str] = []
+
+        def fake_start_hls(item, method, quality, quality_label, start=0.0):
+            attempts.append(method.id)
+            return server.Session(
+                token="test",
+                item_id=item["id"],
+                method=method,
+                directory=cache / "hls" / "test",
+                process=None,  # type: ignore[arg-type]
+                log_path=cache / "hls" / "test" / "ffmpeg.log",
+                started_at=0.0,
+                last_access=0.0,
+                quality=quality_label,
+                start=start,
+                dimensions="360x640",
+                width=360,
+                height=640,
+            )
+
+        manager._start_hls = fake_start_hls  # type: ignore[method-assign]
+        return manager, attempts
+
+    def test_rotated_source_uses_software_transcode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager, attempts = self._manager(cache)
+            try:
+                item = {
+                    "id": "rotated",
+                    "title": "Rotated",
+                    "direct_playable": False,
+                    "media": {
+                        "video": {
+                            "width": 640,
+                            "height": 360,
+                            "display_width": 360,
+                            "display_height": 640,
+                            "rotation": 90,
+                            "index": 0,
+                        },
+                        "duration": 60,
+                    },
+                }
+                result = manager.play(item, mode="transcode", quality="720")
+                self.assertEqual(attempts, ["cpu"])
+                self.assertEqual(result["method"], "cpu")
+                with self.assertRaises(server.ApiError):
+                    manager.play(item, mode="gpu", quality="720")
+            finally:
+                manager.shutdown()
+
+            manager, attempts = self._manager(cache)
+            try:
+                upright = {
+                    "id": "upright",
+                    "title": "Upright",
+                    "direct_playable": False,
+                    "media": {
+                        "video": {
+                            "width": 640,
+                            "height": 360,
+                            "rotation": 0,
+                            "index": 0,
+                        },
+                        "duration": 60,
+                    },
+                }
+                result = manager.play(upright, mode="transcode", quality="720")
+                self.assertEqual(attempts, ["cuda"])
+                self.assertEqual(result["method"], "cuda")
             finally:
                 manager.shutdown()
 

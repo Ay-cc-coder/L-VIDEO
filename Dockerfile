@@ -12,6 +12,7 @@ ENV PYTHONUNBUFFERED=1 \
 # h264_nvenc / h264_vaapi / h264_qsv，具体可用性由设备权限决定。
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
         ffmpeg \
         gosu \
         i965-va-driver \

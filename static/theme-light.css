@@ -109,6 +109,17 @@ html {
   box-shadow: 0 0 0 4px rgba(28, 24, 16, 0.06);
 }
 
+.update-button {
+  border-color: rgba(169, 122, 0, 0.28);
+  background: rgba(255, 212, 59, 0.14);
+  color: var(--accent-deep);
+}
+
+.update-button:hover {
+  border-color: rgba(169, 122, 0, 0.45);
+  background: rgba(255, 212, 59, 0.25);
+}
+
 .icon-btn:hover {
   border-color: rgba(169, 122, 0, 0.36);
   background: rgba(28, 24, 16, 0.06);

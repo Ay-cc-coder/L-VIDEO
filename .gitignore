@@ -1,4 +1,5 @@
 .fnplayer/
+.lvideo-update*/
 __pycache__/
 *.pyc
 *.log

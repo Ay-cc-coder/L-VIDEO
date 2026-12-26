@@ -8,10 +8,12 @@
 - 自动寻找本地海报：同名图片、`poster.jpg` / `cover.jpg`、NFO 引用、剧集上级目录海报、内嵌封面；都没有时从视频截帧；
 - 分辨率选择即播放方式：选择“原画”时把原始文件直接交给浏览器解码（H.264/AAC 支持稳定，部分浏览器也支持 MKV / HEVC）；选择 1080P / 720P / 480P 时由 FFmpeg 转码播放；
 - 播放器显示完整总时长，支持任意位置拖动；转码播放时跳到尚未生成的位置会自动从目标时间重新开始转码；
+- 读取显示矩阵/旋转元数据；竖屏视频在宽屏窗口中自动切换为竖向播放器，HLS 转码目标尺寸也按旋转后的显示尺寸计算；带旋转元数据的视频使用 CPU 转码以避免硬件帧跳过旋转，原画直连仍由浏览器处理旋转；
+- Docker 部署配置好更新口令后，页面顶部提供远程更新按钮，可从 GitHub 拉取最新应用代码，不需要每次手动拉取仓库；
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 
-版本：`0.4.0`
+版本：`0.5.0`
 
 ## 界面预览
 
@@ -117,7 +119,7 @@ MDC 必须挂载整个父目录，不能把源目录和目标目录分别挂成�
 git clone git@github.com:Ay-cc-coder/L-VIDEO.git
 cd L-VIDEO
 cp .env.example .env
-# 编辑 .env：媒体路径、端口、PUID/PGID、MDC 密码
+# 编辑 .env：媒体路径、端口、PUID/PGID、MDC 密码、远程更新口令/token
 docker compose up -d --build
 ```
 
@@ -126,6 +128,24 @@ docker compose up -d --build
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
 - 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。`VIDEO_GID` / `RENDER_GID` 需要与宿主机 `getent group video render` 的输出一致。NVIDIA 硬解还需要 `nvidia-container-toolkit`，并启用 compose 里的 `runtime: nvidia` 注释。
+
+### 远程更新
+
+compose 把 `/app` 挂载到命名卷 `lvideo_app`，首次启动时从镜像复制代码。之后点击页面右上角的“更新”按钮，程序会从 GitHub 下载当前分支、比较并替换 `server.py` 与 `static/`，然后自动重启进程；不需要重新拉取仓库或重建镜像。
+
+1. 在 `.env` 里设置更新口令，例如 `LVIDEO_UPDATE_TOKEN=一个长的随机字符串`。只有设置后顶部才会出现“更新”按钮；首次点击会询问这个口令。
+2. 仓库目前是私有仓库，需要设置 `LVIDEO_GITHUB_TOKEN`：
+   - GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens
+   - 仓库选择 `Ay-cc-coder/L-VIDEO`，Repository permissions → Contents 设为 Read-only
+   - 把 token 填进 `.env` 的 `LVIDEO_GITHUB_TOKEN`。以后如果把仓库改成公开，可以留空。
+3. 执行一次 `docker compose up -d --build`，让镜像带上更新功能和 `/app` 代码卷。
+4. 点击“更新”：有变化时替换代码并重启，没有变化时提示“已是最新代码”。
+
+注意：
+
+- 更新范围是 `server.py`（以及后续新增的 Python 模块）和 `static/`；`Dockerfile`、FFmpeg、系统依赖等镜像内容仍需重新构建镜像。
+- `lvideo_app` 卷会保留通过按钮更新的代码。若要恢复镜像内置代码，停止容器后删除这个卷再启动。
+- 更新接口需要更新口令；如果从公网访问，请放在 HTTPS 反向代理后面，不要直接暴露 HTTP。
 
 ## 识别规则
 
@@ -285,7 +305,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）以及各显卡/CPU 转码命令、目标时间跳转和显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -304,6 +324,7 @@ python3 -m unittest discover -s tests -v
 | POST | `/api/play/<id>` | 创建播放：`{"mode":"auto|direct|transcode|gpu|software","quality":"auto|original|1080|720|480","start":秒数}`；`start` 仅用于转码 HLS，原画直连由浏览器自行跳转 |
 | POST | `/api/session/<session>/stop` | 停止一个 HLS 转码会话 |
 | GET | `/hls/<session>/<file>` | HLS 播放列表 / 分片 |
+| POST | `/api/update` | 检查并应用 GitHub 上的最新代码；请求头 `X-Update-Token` 必须匹配 `LVIDEO_UPDATE_TOKEN` |
 
 ## 已知限制
 

@@ -33,6 +33,6 @@ for gid in "$VIDEO_GID" "$RENDER_GID"; do
 done
 
 mkdir -p /config
-chown -R "$PUID:$PGID" /config
+chown -R "$PUID:$PGID" /config /app
 
 exec gosu "$PUID:$PGID" "$@"

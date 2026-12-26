@@ -30,6 +30,9 @@ services:
       # 或者先停掉旧实例。改成 9734 后浏览器/WebClip 地址也要改到 :9734。
       - "${LVIDEO_PORT:-18888}:18888"
     volumes:
+      # 代码卷：首次从镜像复制；之后“更新”按钮写入这里，容器重建后仍保留。
+      # 如果想让镜像里的新代码重新生效，可以删除这个卷后重建。
+      - "lvideo_app:/app"
       # 只存海报缓存和 HLS 临时分片，不是媒体库，可以删除后重建。
       - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
       # 只读挂载 MDC 的硬链接输出目录。
@@ -42,6 +45,12 @@ services:
       # /dev/dri 的组 GID；用 `getent group video render` 在宿主机确认。
       VIDEO_GID: "${VIDEO_GID:-44}"
       RENDER_GID: "${RENDER_GID:-105}"
+      # 远程更新按钮：设置了口令后顶部会出现“更新”按钮；口令在浏览器中只输入一次。
+      LVIDEO_UPDATE_TOKEN: "${LVIDEO_UPDATE_TOKEN:-}"
+      # 私有仓库读取 token（fine-grained PAT，Contents: Read）；公开仓库可留空。
+      LVIDEO_GITHUB_TOKEN: "${LVIDEO_GITHUB_TOKEN:-}"
+      LVIDEO_UPDATE_REPO: "${LVIDEO_UPDATE_REPO:-Ay-cc-coder/L-VIDEO}"
+      LVIDEO_UPDATE_REF: "${LVIDEO_UPDATE_REF:-main}"
     devices:
       # Intel/AMD 的 VAAPI / QSV 硬解；如果宿主机没有 /dev/dri，可以删除这一项。
       - /dev/dri:/dev/dri
@@ -79,3 +88,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  lvideo_app:

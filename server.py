@@ -17,6 +17,7 @@ import argparse
 import ctypes
 import ctypes.util
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -30,19 +31,23 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -186,6 +191,11 @@ class Config:
     port: int = 18888
     ffmpeg: Optional[str] = None
     ffprobe: Optional[str] = None
+    update_token: Optional[str] = None
+    github_token: Optional[str] = None
+    update_repo: str = "Ay-cc-coder/L-VIDEO"
+    update_ref: str = "main"
+    update_api: str = "https://api.github.com"
 
 
 @dataclass(frozen=True)
@@ -765,6 +775,32 @@ def _parse_fps(value: Any) -> Optional[float]:
     return None
 
 
+def _normalize_rotation(value: Any) -> int:
+    try:
+        degrees = float(value)
+    except (TypeError, ValueError):
+        return 0
+    return int(round(degrees / 90.0) * 90) % 360
+
+
+def _stream_rotation(stream: dict[str, Any]) -> int:
+    """读取显示矩阵 / rotate 标签，返回 0/90/180/270 的旋转角。"""
+    for item in stream.get("side_data_list") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("side_data_type") or "").lower()
+        if "display matrix" in kind or "displaymatrix" in kind:
+            rotation = _normalize_rotation(item.get("rotation"))
+            if rotation:
+                return rotation
+    tags = stream.get("tags") or {}
+    for key in ("rotate", "rotation"):
+        rotation = _normalize_rotation(tags.get(key))
+        if rotation:
+            return rotation
+    return 0
+
+
 def _channel_label(channels: Optional[int], layout: Optional[str]) -> str:
     if channels == 1:
         return "1.0"
@@ -839,6 +875,10 @@ def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int
 
     width = _safe_int(video_stream.get("width")) or 0
     height = _safe_int(video_stream.get("height")) or 0
+    rotation = _stream_rotation(video_stream)
+    display_width, display_height = width, height
+    if rotation in (90, 270):
+        display_width, display_height = height, width
     fps = _parse_fps(video_stream.get("avg_frame_rate")) or _parse_fps(video_stream.get("r_frame_rate"))
     bit_depth = _stream_bit_depth(video_stream)
     duration = _safe_float(fmt.get("duration"))
@@ -851,6 +891,11 @@ def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int
         "profile": video_stream.get("profile"),
         "width": width,
         "height": height,
+        # 部分手机视频以横向分辨率编码，再通过显示矩阵旋转。UI 与转码应以
+        # 旋转后的显示尺寸为准，width/height 仍保留编码尺寸。
+        "display_width": display_width,
+        "display_height": display_height,
+        "rotation": rotation,
         "pix_fmt": video_stream.get("pix_fmt"),
         "bit_depth": bit_depth,
         "fps": fps,
@@ -1336,8 +1381,8 @@ class PlaybackManager:
 
     @staticmethod
     def _target_dimensions(video: dict[str, Any], quality: str) -> tuple[int, int]:
-        source_width = _safe_int(video.get("width")) or 0
-        source_height = _safe_int(video.get("height")) or 0
+        source_width = _safe_int(video.get("display_width")) or _safe_int(video.get("width")) or 0
+        source_height = _safe_int(video.get("display_height")) or _safe_int(video.get("height")) or 0
         if source_width <= 0 or source_height <= 0:
             raise PlaybackError("无法读取视频分辨率")
         caps = {"auto": 1080, "original": None, "1080": 1080, "720": 720, "480": 480}
@@ -1601,12 +1646,20 @@ class PlaybackManager:
             # 也把原始文件交给浏览器尝试；失败后页面会提供“改为转码播放”。
             return self._direct_response(item, start)
 
-        hardware_methods = list(self.hardware.methods)
+        video_info = (item.get("media") or {}).get("video") or {}
+        rotation = _safe_int(video_info.get("rotation")) or 0
+        # FFmpeg 的硬件帧不会自动应用显示矩阵（手机竖拍常见）。为保证转码
+        # 后方向正确，带旋转元数据的文件使用软件转码；原画直连仍由浏览器旋转。
+        hardware_methods = [] if rotation else list(self.hardware.methods)
+        if rotation and self.hardware.methods:
+            _log(f"视频带旋转元数据，转码使用 CPU 以保持方向：{item.get('title')}")
         attempts: list[tuple[str, Optional[TranscodeMethod]]] = []
         if mode == "software":
             attempts.append(("hls", CPU_METHOD))
         elif mode == "gpu":
             if not hardware_methods:
+                if rotation:
+                    raise ApiError(400, "带旋转元数据的视频暂不支持 GPU 硬解，请使用原画或普通转码")
                 raise ApiError(400, "未检测到可用 GPU，无法强制 GPU 硬解")
             attempts.extend(("hls", method) for method in hardware_methods)
         elif mode == "transcode":
@@ -2793,6 +2846,389 @@ class Library:
 # 应用与 HTTP 服务
 # ---------------------------------------------------------------------------
 
+class UpdateError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+@dataclass
+class UpdateResult:
+    updated: bool
+    up_to_date: bool
+    revision: str
+    changed: list[str] = field(default_factory=list)
+    message: str = ""
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "updated": self.updated,
+            "up_to_date": self.up_to_date,
+            "revision": self.revision,
+            "changed": list(self.changed),
+            "message": self.message,
+        }
+
+
+class CodeUpdater:
+    """从 GitHub 拉取代码并替换运行中的 server.py / static。
+
+    只更新代码文件；Dockerfile、镜像内的系统依赖和 ffmpeg 仍需通过
+    `docker compose up -d --build` 重建。
+    """
+
+    MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
+    MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+
+    def __init__(
+        self,
+        app_dir: Path,
+        repo: str,
+        ref: str,
+        github_token: Optional[str],
+        api_base: str,
+    ) -> None:
+        self.app_dir = Path(app_dir).resolve()
+        self.repo = (repo or "").strip().strip("/")
+        self.ref = (ref or "main").strip() or "main"
+        self.github_token = (github_token or "").strip()
+        self.api_base = (api_base or "https://api.github.com").rstrip("/")
+        self._lock = threading.Lock()
+
+    def public(self, enabled: bool) -> dict[str, Any]:
+        return {
+            "enabled": bool(enabled),
+            "repo": self.repo,
+            "ref": self.ref,
+            "writable": os.access(self.app_dir, os.W_OK),
+            "github_token_configured": bool(self.github_token),
+        }
+
+    def update(self) -> UpdateResult:
+        if not self._lock.acquire(blocking=False):
+            raise UpdateError(409, "正在更新，请稍候")
+        try:
+            revision, archive_url = self._latest_commit()
+            archive = self._request(archive_url, self.MAX_ARCHIVE_BYTES)
+            return self._apply_archive(archive, revision)
+        finally:
+            self._lock.release()
+
+    def _request(self, url: str, limit: int) -> bytes:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"L-VIDEO/{APP_VERSION}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if self.github_token:
+            headers["Authorization"] = f"Bearer {self.github_token}"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                declared = _safe_int(response.headers.get("Content-Length")) or 0
+                if declared > limit:
+                    raise UpdateError(413, "更新数据过大")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        raise UpdateError(413, "更新数据过大")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except UpdateError:
+            raise
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(4096).decode("utf-8", "replace")
+                parsed = json.loads(detail)
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("message") or detail)
+            except Exception:
+                pass
+            message = f"GitHub 返回 HTTP {exc.code}"
+            if detail:
+                message += f"：{detail[:180]}"
+            if exc.code in (401, 403):
+                message += "（请检查 LVIDEO_GITHUB_TOKEN 权限）"
+            elif exc.code == 404:
+                message += "（请确认仓库/分支名；私有仓库还需只读 token）"
+            elif exc.code == 429:
+                message += "（请求过于频繁，请稍后再试）"
+            raise UpdateError(502, message) from exc
+        except urllib.error.URLError as exc:
+            raise UpdateError(502, f"无法连接 GitHub：{exc.reason}") from exc
+        except (TimeoutError, OSError) as exc:
+            raise UpdateError(502, f"无法连接 GitHub：{exc}") from exc
+        except Exception as exc:
+            raise UpdateError(502, f"下载更新失败：{exc}") from exc
+
+    def _latest_commit(self) -> tuple[str, str]:
+        repo = urllib.parse.quote(self.repo, safe="/")
+        ref = urllib.parse.quote(self.ref, safe="")
+        url = f"{self.api_base}/repos/{repo}/commits/{ref}"
+        raw = self._request(url, 4 * 1024 * 1024)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpdateError(502, "GitHub 返回的版本信息无法解析") from exc
+        if not isinstance(payload, dict):
+            raise UpdateError(502, "GitHub 返回的版本信息无法解析")
+        revision = str(payload.get("sha") or "").strip()
+        if not revision:
+            raise UpdateError(502, "GitHub 未返回提交版本")
+        archive_url = str(payload.get("zipball_url") or "").strip()
+        if not archive_url:
+            archive_url = (
+                f"{self.api_base}/repos/{repo}/zipball/"
+                f"{urllib.parse.quote(revision, safe='')}"
+            )
+        if not archive_url.startswith(("http://", "https://")):
+            raise UpdateError(502, "GitHub 返回的下载地址无效")
+        return revision, archive_url
+
+    @staticmethod
+    def _is_managed(rel: str) -> bool:
+        if not rel or rel.startswith("/") or "\\" in rel:
+            return False
+        pure = PurePosixPath(rel)
+        parts = pure.parts
+        if not parts:
+            return False
+        if any(
+            part in ("", ".", "..", "__pycache__") or part.startswith(".lvideo-update")
+            for part in parts
+        ):
+            return False
+        if parts[0] in ("tests", "docs", ".git", ".github"):
+            return False
+        if parts[0] == "static":
+            return True
+        return pure.suffix == ".py" and not any(part.startswith(".") for part in parts)
+
+    @staticmethod
+    def _collect_managed(root: Path) -> dict[str, Path]:
+        files: dict[str, Path] = {}
+        if not root.is_dir():
+            return files
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if not CodeUpdater._is_managed(rel):
+                continue
+            files[rel] = path
+        return files
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(128 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @classmethod
+    def _same_file(cls, left: Path, right: Path) -> bool:
+        try:
+            if left.stat().st_size != right.stat().st_size:
+                return False
+            return cls._file_digest(left) == cls._file_digest(right)
+        except OSError:
+            return False
+
+    def _extract_archive(self, archive: bytes, staging: Path) -> None:
+        try:
+            zipped = zipfile.ZipFile(io.BytesIO(archive))
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise UpdateError(502, "更新包无法解析") from exc
+        with zipped:
+            files = [info for info in zipped.infolist() if not info.is_dir()]
+            if not files:
+                raise UpdateError(502, "更新包为空")
+            roots = set()
+            for info in files:
+                name = info.filename
+                if "\\" in name or "/" not in name:
+                    raise UpdateError(502, "更新包路径结构异常")
+                roots.add(name.split("/", 1)[0])
+            if len(roots) != 1:
+                raise UpdateError(502, "更新包目录结构异常")
+            prefix = next(iter(roots)) + "/"
+            total = 0
+            for info in files:
+                name = info.filename
+                if not name.startswith(prefix):
+                    continue
+                rel = name[len(prefix):]
+                if not self._is_managed(rel):
+                    continue
+                pure = PurePosixPath(rel)
+                target = staging.joinpath(*pure.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    with zipped.open(info) as reader, open(target, "wb") as writer:
+                        while True:
+                            chunk = reader.read(64 * 1024)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > self.MAX_UNCOMPRESSED_BYTES:
+                                raise UpdateError(413, "更新包解压后过大")
+                            writer.write(chunk)
+                except UpdateError:
+                    raise
+                except (OSError, RuntimeError, EOFError, NotImplementedError, zipfile.BadZipFile) as exc:
+                    raise UpdateError(502, "更新包解压失败") from exc
+
+    def _validate_candidate(self, candidate: dict[str, Path]) -> None:
+        required = ("server.py", "static/index.html", "static/app.js", "static/style.css")
+        missing = [name for name in required if name not in candidate]
+        if missing:
+            raise UpdateError(502, "更新包缺少运行文件：" + ", ".join(missing))
+        for rel, path in candidate.items():
+            if not rel.endswith(".py"):
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                compile(source, rel, "exec")
+            except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+                raise UpdateError(502, f"更新包中的 {rel} 校验失败：{exc}") from exc
+
+    @staticmethod
+    def _atomic_write(target: Path, source: Path) -> None:
+        temp = target.with_name(target.name + f".lvideo-update-{secrets.token_hex(4)}")
+        try:
+            with open(source, "rb") as reader, open(temp, "wb") as writer:
+                shutil.copyfileobj(reader, writer)
+            os.chmod(temp, 0o644)
+            os.replace(temp, target)
+        finally:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+
+    def _apply_archive(self, archive: bytes, revision: str) -> UpdateResult:
+        try:
+            staging = Path(tempfile.mkdtemp(prefix=".lvideo-update-", dir=str(self.app_dir)))
+        except OSError as exc:
+            raise UpdateError(500, f"应用目录不可写：{exc}") from exc
+        try:
+            self._extract_archive(archive, staging)
+            candidate = self._collect_managed(staging)
+            self._validate_candidate(candidate)
+            current = self._collect_managed(self.app_dir)
+
+            py_candidates = {
+                rel: path
+                for rel, path in candidate.items()
+                if rel.endswith(".py") and not rel.startswith("static/")
+            }
+            py_changed = [
+                rel
+                for rel, path in py_candidates.items()
+                if rel not in current or not self._same_file(current[rel], path)
+            ]
+            current_static = {
+                rel: path for rel, path in current.items() if rel.startswith("static/")
+            }
+            candidate_static = {
+                rel: path for rel, path in candidate.items() if rel.startswith("static/")
+            }
+            static_changed = False
+            if set(current_static) != set(candidate_static):
+                static_changed = True
+            else:
+                static_changed = any(
+                    not self._same_file(current_static[rel], candidate_static[rel])
+                    for rel in candidate_static
+                )
+
+            if not py_changed and not static_changed:
+                return UpdateResult(
+                    updated=False,
+                    up_to_date=True,
+                    revision=revision,
+                    changed=[],
+                    message="已是最新代码",
+                )
+
+            backup = Path(tempfile.mkdtemp(prefix=".lvideo-update-backup-", dir=str(self.app_dir)))
+            current_static_dir = self.app_dir / "static"
+            replaced_py: list[str] = []
+            try:
+                if static_changed:
+                    if current_static_dir.exists():
+                        shutil.move(str(current_static_dir), str(backup / "static"))
+                    shutil.move(str(staging / "static"), str(current_static_dir))
+                for rel in py_changed:
+                    target = self.app_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    backup_path = backup / "py" / rel
+                    if target.exists():
+                        backup_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(target, backup_path)
+                    self._atomic_write(target, candidate[rel])
+                    replaced_py.append(rel)
+            except Exception as exc:
+                for rel in reversed(replaced_py):
+                    target = self.app_dir / rel
+                    backup_path = backup / "py" / rel
+                    try:
+                        if backup_path.exists():
+                            os.replace(backup_path, target)
+                        else:
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if static_changed:
+                    try:
+                        if current_static_dir.exists():
+                            if current_static_dir.is_dir() and not current_static_dir.is_symlink():
+                                shutil.rmtree(current_static_dir)
+                            else:
+                                current_static_dir.unlink()
+                    except OSError:
+                        pass
+                    backup_static = backup / "static"
+                    if backup_static.exists():
+                        try:
+                            shutil.move(str(backup_static), str(current_static_dir))
+                        except OSError:
+                            pass
+                shutil.rmtree(backup, ignore_errors=True)
+                if isinstance(exc, UpdateError):
+                    raise
+                raise UpdateError(500, f"写入更新失败：{exc}") from exc
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+                changed = sorted(py_changed)
+                if static_changed:
+                    changed.append("static")
+                return UpdateResult(
+                    updated=True,
+                    up_to_date=False,
+                    revision=revision,
+                    changed=changed,
+                    message="已更新，正在重启",
+                )
+        except UpdateError:
+            raise
+        except OSError as exc:
+            raise UpdateError(500, f"更新代码失败：{exc}") from exc
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 class App:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -2811,6 +3247,16 @@ class App:
             broker=self.broker,
         )
         self.playback = PlaybackManager(self.ffmpeg, self.cache_dir, self.hardware)
+        self.updater = CodeUpdater(
+            app_dir=APP_DIR,
+            repo=config.update_repo,
+            ref=config.update_ref,
+            github_token=config.github_token,
+            api_base=config.update_api,
+        )
+        self.update_token = (config.update_token or "").strip()
+        self._restart_lock = threading.Lock()
+        self._restart_scheduled = False
         self.started_at = _now()
         self._poster_locks: dict[str, threading.Lock] = {}
         self._poster_locks_guard = threading.Lock()
@@ -2840,8 +3286,33 @@ class App:
                 "available": bool(self.ffprobe),
                 "path": self.ffprobe,
             },
+            "update": self.updater.public(bool(self.update_token)),
             "started_at": self.started_at,
         }
+
+    def request_restart(self) -> None:
+        with self._restart_lock:
+            if self._restart_scheduled:
+                return
+            self._restart_scheduled = True
+
+        def restart_worker() -> None:
+            time.sleep(1.0)
+            try:
+                self.shutdown()
+            except Exception:
+                _log("更新后停止旧实例失败：\n" + traceback.format_exc())
+            try:
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            except Exception:
+                _log("更新后重启失败：\n" + traceback.format_exc())
+                os._exit(1)
+
+        threading.Thread(target=restart_worker, name="lvideo-update-restart", daemon=True).start()
+
+    def is_restarting(self) -> bool:
+        with self._restart_lock:
+            return self._restart_scheduled
 
     def library_payload(self) -> dict[str, Any]:
         return self.library.snapshot()
@@ -3109,11 +3580,8 @@ class Handler(BaseHTTPRequestHandler):
             content_type = IMAGE_MIME[suffix]
         else:
             content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        cache_control = (
-            "public, max-age=31536000, immutable"
-            if relative.startswith("vendor/")
-            else "no-cache"
-        )
+        # 远程代码更新后浏览器需要立即拿到新的静态资源；统一使用 ETag 重新验证。
+        cache_control = "no-cache"
         self._serve_file(target, content_type, cache_control, support_ranges=False, etag=True)
 
     # ---- 请求分发 ----
@@ -3213,6 +3681,14 @@ class Handler(BaseHTTPRequestHandler):
             return b""
         return self.rfile.read(length)
 
+    def _require_update_token(self) -> None:
+        expected = self.app.update_token
+        if not expected:
+            raise ApiError(404, "更新功能未启用")
+        supplied = (self.headers.get("X-Update-Token") or "").strip()
+        if not supplied or not secrets.compare_digest(supplied, expected):
+            raise ApiError(403, "更新口令错误")
+
     def _handle_post(self, path: str) -> None:
         app = self.app
         body = self._read_body()
@@ -3257,6 +3733,26 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             app.playback.stop(match.group(1))
             self._send_json(200, {"ok": True})
+            return
+        if path == "/api/update":
+            self._require_update_token()
+            if app.is_restarting():
+                raise ApiError(409, "更新已提交，正在重启")
+            try:
+                result = app.updater.update()
+            except UpdateError as exc:
+                _log(f"更新失败：{exc.message}")
+                raise ApiError(exc.status, exc.message) from exc
+            payload = {"ok": True, **result.public()}
+            _log(
+                f"代码更新：{result.revision[:12]} — "
+                + ("已更新，正在重启" if result.updated else "已是最新")
+            )
+            try:
+                self._send_json(200, payload)
+            finally:
+                if result.updated:
+                    app.request_restart()
             return
         raise ApiError(404, "接口不存在")
 
@@ -3400,6 +3896,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     ffmpeg = _resolve_tool(args.ffmpeg)
     ffprobe = _resolve_tool(args.ffprobe)
+    update_token = (os.environ.get("LVIDEO_UPDATE_TOKEN") or "").strip()
+    github_token = (
+        os.environ.get("LVIDEO_GITHUB_TOKEN")
+        or os.environ.get("GITHUB_TOKEN")
+        or ""
+    ).strip()
+    update_repo = (os.environ.get("LVIDEO_UPDATE_REPO") or "Ay-cc-coder/L-VIDEO").strip()
+    update_ref = (os.environ.get("LVIDEO_UPDATE_REF") or "main").strip() or "main"
+    update_api = (os.environ.get("LVIDEO_UPDATE_API") or "https://api.github.com").strip()
     config = Config(
         roots=roots,
         cache_dir=cache_dir,
@@ -3407,11 +3912,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         port=args.port,
         ffmpeg=ffmpeg,
         ffprobe=ffprobe,
+        update_token=update_token or None,
+        github_token=github_token or None,
+        update_repo=update_repo,
+        update_ref=update_ref,
+        update_api=update_api,
     )
 
     _log(f"{APP_NAME} v{APP_VERSION}")
     _log(f"媒体目录：{', '.join(str(root) for root in roots)}")
     _log(f"缓存目录：{cache_dir}")
+    if update_token:
+        _log(f"代码更新：已启用（{update_repo}@{update_ref}）")
+        if not github_token:
+            _log("代码更新：未配置 LVIDEO_GITHUB_TOKEN（仅适用于公开仓库）")
+    else:
+        _log("代码更新：未启用（设置 LVIDEO_UPDATE_TOKEN 后可用）")
     if not ffmpeg:
         _log("警告：未找到 ffmpeg，转码和视频截帧功能不可用")
     if not ffprobe:

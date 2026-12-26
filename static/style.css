@@ -381,6 +381,48 @@ kbd {
   color: var(--faint);
 }
 
+.update-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid rgba(242, 179, 95, 0.32);
+  border-radius: 11px;
+  background: rgba(242, 179, 95, 0.08);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: border-color 0.25s ease, background 0.25s ease, transform 0.25s var(--ease-out);
+}
+
+.update-button[hidden] {
+  display: none;
+}
+
+.update-button:hover {
+  border-color: rgba(242, 179, 95, 0.55);
+  background: rgba(242, 179, 95, 0.14);
+  transform: translateY(-1px);
+}
+
+.update-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+  transform: none;
+}
+
+.update-button svg {
+  flex: none;
+}
+
+.update-button.is-busy svg {
+  animation: spin 0.9s linear infinite;
+}
+
 /* ---- 页面布局 ---- */
 
 .main {
@@ -1802,6 +1844,23 @@ kbd {
   background: #000;
 }
 
+/* 竖屏视频：在宽屏窗口中把播放器区域切换成视频自身的竖向比例，
+   避免控制条横跨整个 16:9 黑边。窄屏/手机横屏保持铺满，避免控件被压得过窄。 */
+@media (min-width: 1000px) and (min-aspect-ratio: 1/1) {
+  .player-layer.is-portrait {
+    align-items: center;
+    justify-content: center;
+  }
+
+  .player-layer.is-portrait .player-stage {
+    flex: 0 1 auto;
+    width: min(100vw, calc(100vh * var(--video-aspect, 0.5625)));
+    height: min(100vh, calc(100vw / var(--video-aspect, 0.5625)));
+    max-width: 100vw;
+    max-height: 100vh;
+  }
+}
+
 #playerVideo {
   width: 100%;
   height: 100%;
@@ -2464,6 +2523,10 @@ kbd {
     margin-left: auto;
   }
 
+  .update-button {
+    order: 2;
+  }
+
   .search-box {
     order: 3;
     flex: 1 1 100%;
@@ -2771,6 +2834,14 @@ kbd {
 @media (max-width: 390px) {
   .brand-name {
     font-size: 17px;
+  }
+
+  .update-button {
+    padding: 0 10px;
+  }
+
+  .update-label {
+    display: none;
   }
 
   .gpu-pill {

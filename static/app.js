@@ -49,6 +49,7 @@
     selectedId: null,
     fetchInFlight: false,
     scanRequest: false,
+    updateBusy: false,
     eventsConnected: null,
     eventsOpenedOnce: false,
     eventSource: null,
@@ -66,7 +67,7 @@
 
   function cacheElements() {
     const ids = [
-      'gpuPill', 'gpuName', 'searchInput', 'searchClear', 'librarySummary',
+      'gpuPill', 'gpuName', 'updateButton', 'searchInput', 'searchClear', 'librarySummary',
       'scanState', 'scanText', 'sortSelect', 'refreshBtn', 'skeletonGrid',
       'emptyState', 'noResults', 'mediaGrid', 'emptyRootList', 'emptyStatusBtn',
       'emptyWatchLabel', 'clearSearchBtn', 'detailLayer',
@@ -321,6 +322,12 @@
       els.gpuLabel.textContent = '解码回退';
       els.gpuPill.title = '未检测到可用 GPU，点击查看详情';
     }
+    const update = status.update || {};
+    els.updateButton.hidden = !update.enabled;
+    els.updateButton.disabled = Boolean(state.updateBusy) || update.writable === false;
+    els.updateButton.title = update.writable === false
+      ? '应用目录不可写，更新不可用'
+      : '检查并更新代码';
     if (!els.statusLayer.hidden) renderStatus();
     if (!els.detailLayer.hidden && state.selectedId) {
       const item = findItem(state.selectedId);
@@ -578,10 +585,17 @@
     container.appendChild(makeEl('span', 'fallback-label', 'NO POSTER'));
   }
 
+  function videoDisplaySize(video) {
+    if (!video) return { width: 0, height: 0 };
+    return {
+      width: Number(video.display_width) || Number(video.width) || 0,
+      height: Number(video.display_height) || Number(video.height) || 0,
+    };
+  }
+
   function resolutionLabel(video) {
     if (!video) return '';
-    const width = Number(video.width) || 0;
-    const height = Number(video.height) || 0;
+    const { width, height } = videoDisplaySize(video);
     if (!width && !height) return '';
     if (width >= 3800 || height >= 2140) return '4K';
     if (width >= 2500 || height >= 1400) return '2K';
@@ -846,7 +860,8 @@
     if (item.rating) facts.push({ text: String(item.rating), icon: SVG.star, className: 'star' });
     if (video) {
       const resolution = resolutionLabel(video);
-      if (resolution) facts.push({ text: `${resolution}${video.width && video.height ? ` · ${video.width}×${video.height}` : ''}` });
+      const { width, height } = videoDisplaySize(video);
+      if (resolution) facts.push({ text: `${resolution}${width && height ? ` · ${width}×${height}` : ''}` });
       if (video.hdr) facts.push({ text: video.hdr });
       facts.push({ text: codecLabel(video.codec) });
     }
@@ -898,7 +913,8 @@
       const bits = [];
       bits.push(codecLabel(video.codec));
       if (video.profile) bits.push(video.profile);
-      if (video.width && video.height) bits.push(`${video.width}×${video.height}`);
+      const { width, height } = videoDisplaySize(video);
+      if (width && height) bits.push(`${width}×${height}`);
       if (video.fps) bits.push(`${Number(video.fps).toFixed(video.fps === Math.round(video.fps) ? 0 : 2)} fps`);
       if (video.bit_depth) bits.push(`${video.bit_depth}-bit`);
       if (video.hdr) bits.push(video.hdr);
@@ -1044,7 +1060,7 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.4.0'}`);
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.5.0'}`);
     statusRow(appSection, '说明', '只读读取；不会重命名、移动或改写媒体文件');
   }
 
@@ -1266,6 +1282,25 @@
     schedulePlayerControlsHide();
   }
 
+  function applyPlayerOrientation(player) {
+    if (!player) return;
+    const meta = (player.item && player.item.media && player.item.media.video) || {};
+    let width = Number(els.playerVideo.videoWidth) || 0;
+    let height = Number(els.playerVideo.videoHeight) || 0;
+    if (!width || !height) {
+      width = Number(meta.display_width) || Number(meta.width) || 0;
+      height = Number(meta.display_height) || Number(meta.height) || 0;
+    }
+    const portrait = width > 0 && height > 0 && height > width;
+    els.playerLayer.classList.toggle('is-portrait', portrait);
+    if (width > 0 && height > 0) {
+      els.playerStage.style.setProperty('--video-aspect', (width / height).toFixed(6));
+    } else {
+      els.playerStage.style.removeProperty('--video-aspect');
+    }
+    player.portrait = portrait;
+  }
+
   function openPlayer(item, mode, quality, start = 0) {
     if (state.player) closePlayer({ restoreFocus: false });
     const player = {
@@ -1305,6 +1340,7 @@
     video.load();
     els.playerLayer.hidden = false;
     els.playerLayer.classList.remove('controls-hidden');
+    applyPlayerOrientation(player);
     els.playerError.hidden = true;
     els.playerStart.hidden = true;
     els.playerBuffering.hidden = true;
@@ -1657,6 +1693,8 @@
     }
     els.playerLayer.hidden = true;
     els.playerLayer.classList.remove('controls-hidden');
+    els.playerLayer.classList.remove('is-portrait');
+    els.playerStage.style.removeProperty('--video-aspect');
     els.playerLoading.hidden = true;
     els.playerStart.hidden = true;
     els.playerError.hidden = true;
@@ -1811,6 +1849,7 @@
   function onVideoLoadedMetadata() {
     const player = state.player;
     if (!player) return;
+    applyPlayerOrientation(player);
     if (player.kind === 'direct' || (player.kind === 'hls' && !player.hls)) {
       const video = els.playerVideo;
       if (player.pendingDirectStart > 0.001) {
@@ -1860,6 +1899,7 @@
   function onVideoPlaying() {
     const player = state.player;
     if (!player) return;
+    applyPlayerOrientation(player);
     player.started = true;
     player.busy = false;
     player.resumeAfterLoad = true;
@@ -2054,10 +2094,98 @@
     }
   }
 
+  function getUpdateToken() {
+    let token = '';
+    try {
+      token = window.localStorage.getItem('lvideo-update-token') || '';
+    } catch (error) {
+      /* 隐私模式下可能不可用 */
+    }
+    if (token) return token;
+    const entered = window.prompt('输入更新口令');
+    if (entered === null) return '';
+    token = entered.trim();
+    if (!token) return '';
+    try {
+      window.localStorage.setItem('lvideo-update-token', token);
+    } catch (error) {
+      /* 忽略存储失败 */
+    }
+    return token;
+  }
+
+  function clearUpdateToken() {
+    try {
+      window.localStorage.removeItem('lvideo-update-token');
+    } catch (error) {
+      /* 忽略 */
+    }
+  }
+
+  function wait(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+
+  async function waitForUpdateRestart(previousStartedAt) {
+    await wait(1300);
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      try {
+        const response = await fetch('/api/status', { cache: 'no-store' });
+        if (response.ok) {
+          const data = await response.json();
+          if (!previousStartedAt || data.started_at !== previousStartedAt) {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch (error) {
+        /* 新进程尚未启动 */
+      }
+      await wait(600);
+    }
+    showToast('更新已完成，请手动刷新页面', 6000);
+  }
+
+  async function runUpdate() {
+    if (state.updateBusy) return;
+    const token = getUpdateToken();
+    if (!token) return;
+    const label = els.updateButton.querySelector('.update-label');
+    const previousStartedAt = state.status ? state.status.started_at : null;
+    state.updateBusy = true;
+    els.updateButton.disabled = true;
+    els.updateButton.classList.add('is-busy');
+    if (label) label.textContent = '更新中';
+    try {
+      const result = await api('/api/update', {
+        method: 'POST',
+        body: {},
+        headers: { 'X-Update-Token': token },
+        timeoutMs: 300000,
+      });
+      if (result && result.updated) {
+        showToast(result.message || '已更新，正在重启…', 5000);
+        await waitForUpdateRestart(previousStartedAt);
+      } else {
+        showToast((result && result.message) || '已是最新代码', 3500);
+      }
+    } catch (error) {
+      if (error && error.status === 403) clearUpdateToken();
+      showToast((error && error.message) || '更新失败，请稍后重试', 5000);
+    } finally {
+      state.updateBusy = false;
+      els.updateButton.disabled = false;
+      els.updateButton.classList.remove('is-busy');
+      if (label) label.textContent = '更新';
+    }
+  }
+
   // ---- 事件绑定 ----
 
   function bindEvents() {
     els.gpuPill.addEventListener('click', (event) => openStatus(event.currentTarget));
+    els.updateButton.addEventListener('click', () => void runUpdate());
     els.emptyStatusBtn.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.statusClose.addEventListener('click', closeStatus);
     els.detailClose.addEventListener('click', () => closeDetail());
@@ -2228,6 +2356,10 @@
       togglePlayerPlayback(player);
     });
     els.playerVideo.addEventListener('loadedmetadata', onVideoLoadedMetadata);
+    els.playerVideo.addEventListener('resize', () => {
+      const player = state.player;
+      if (player) applyPlayerOrientation(player);
+    });
     els.playerVideo.addEventListener('durationchange', onVideoDurationChange);
     els.playerVideo.addEventListener('timeupdate', () => {
       const player = state.player;
