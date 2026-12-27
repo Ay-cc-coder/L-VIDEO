@@ -51,6 +51,39 @@ final class APIClient {
         request(url: url, method: "GET", body: nil, completion: completion)
     }
 
+    func progress(itemID: String, completion: @escaping (Result<ProgressResponse, Error>) -> Void) {
+        guard let url = resolveURL("/api/progress/\(itemID)") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, completion: completion)
+    }
+
+    func saveProgress(
+        itemID: String,
+        position: Double,
+        duration: Double,
+        finished: Bool,
+        completion: ((Result<ProgressResponse, Error>) -> Void)? = nil
+    ) {
+        guard let url = resolveURL("/api/progress/\(itemID)") else {
+            completion?(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        let body: [String: Any] = [
+            "position": position,
+            "duration": duration,
+            "finished": finished
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion?(.failure(APIClientError(message: "无法构造播放记录")))
+            return
+        }
+        request(url: url, method: "POST", body: data) { (result: Result<ProgressResponse, Error>) in
+            completion?(result)
+        }
+    }
+
     func play(
         itemID: String,
         mode: String,

@@ -37,6 +37,7 @@ struct MediaItem: Decodable, Identifiable {
     let directPlayable: Bool?
     let playable: Bool?
     let media: MediaInfo?
+    let progress: PlaybackProgress?
 
     var displayTitle: String {
         let value = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,6 +72,17 @@ struct MediaItem: Decodable, Identifiable {
         if let resolution = resolutionText { parts.append(resolution) }
         return parts.joined(separator: " · ")
     }
+}
+
+struct PlaybackProgress: Decodable {
+    let position: Double
+    let duration: Double
+    let updatedAt: Double?
+    let finished: Bool?
+}
+
+struct ProgressResponse: Decodable {
+    let item: PlaybackProgress?
 }
 
 struct MediaInfo: Decodable {

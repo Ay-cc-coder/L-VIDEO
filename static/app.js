@@ -803,7 +803,7 @@
     return '480';
   }
 
-  function playItemDirect(item) {
+  async function playItemDirect(item) {
     if (!item) return;
     if (!item.playable) {
       showToast('该文件无法识别视频流');
@@ -811,7 +811,9 @@
     }
     const quality = item.direct_playable ? 'original' : defaultTranscodeQuality(item);
     const mode = quality === 'original' ? 'direct' : 'transcode';
-    openPlayer(item, mode, quality);
+    const start = await resumeStartFor(item);
+    if (!findItem(item.id)) return;
+    openPlayer(item, mode, quality, start);
   }
 
   function handleCardClick(event) {
@@ -1514,13 +1516,15 @@
     return Boolean(item && (item.iso || /\.iso$/i.test(item.filename || item.path || '')));
   }
 
-  function startPlaybackFromDetail() {
+  async function startPlaybackFromDetail() {
     if (!state.selectedId) return;
     const item = findItem(state.selectedId);
     if (!item || !item.playable) return;
     const quality = els.qualitySelect.value || 'original';
     const mode = quality === 'original' && !isIsoItem(item) ? 'direct' : 'transcode';
-    openPlayer(item, mode, quality);
+    const start = await resumeStartFor(item);
+    if (!findItem(item.id) || state.selectedId !== item.id) return;
+    openPlayer(item, mode, quality, start);
   }
 
   function playerKickerFor(item) {
@@ -1710,6 +1714,74 @@
   function playerDisplayTime(player) {
     if (!player) return 0;
     return Math.max(0, (Number(player.startOffset) || 0) + (Number(els.playerVideo.currentTime) || 0));
+  }
+
+  function playbackResumePosition(item) {
+    const progress = item && item.progress;
+    if (!progress || progress.finished) return 0;
+    const position = Math.max(0, Number(progress.position) || 0);
+    const duration = Number(progress.duration) || Number((item.media && item.media.duration) || 0);
+    if (position < 3) return 0;
+    if (duration > 0 && (position / duration >= 0.95 || (duration > 10 && position >= duration - 5))) return 0;
+    return position;
+  }
+
+  async function fetchPlaybackProgress(item) {
+    if (!item || !item.id) return;
+    try {
+      const data = await api(`/api/progress/${encodeURIComponent(item.id)}`, { timeoutMs: 6000 });
+      item.progress = data && data.item ? data.item : null;
+    } catch (error) {
+      /* 保留已有缓存，网络不可用时仍可从头播放 */
+    }
+  }
+
+  async function resumeStartFor(item) {
+    await fetchPlaybackProgress(item);
+    return playbackResumePosition(item);
+  }
+
+  function savePlaybackProgress(item, position, duration, options = {}) {
+    if (!item || !item.id) return;
+    const { beacon = false } = options;
+    const pos = Math.max(0, Number(position) || 0);
+    const dur = Math.max(0, Number(duration) || 0);
+    const clamped = dur > 0 ? Math.min(pos, dur) : pos;
+    const nearEnd = dur > 0 && (
+      clamped / dur >= 0.95 || (dur > 10 && clamped >= dur - 5)
+    );
+    const finished = Boolean(options.finished) || nearEnd;
+    const finalPosition = finished && dur > 0 ? dur : clamped;
+    item.progress = {
+      position: finalPosition,
+      duration: dur,
+      updated_at: Date.now() / 1000,
+      finished,
+    };
+    const url = `/api/progress/${encodeURIComponent(item.id)}`;
+    const payload = { position: finalPosition, duration: dur, finished };
+    if (beacon && navigator.sendBeacon) {
+      try {
+        const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+        if (navigator.sendBeacon(url, blob)) return;
+      } catch (error) {
+        /* 继续使用 fetch */
+      }
+    }
+    void api(url, { method: 'POST', body: payload, timeoutMs: 6000 }).catch(() => {});
+  }
+
+  function savePlayerProgress(player, options = {}) {
+    if (!player || !player.item || !player.kind) return;
+    const { force = false, finished = false, beacon = false } = options;
+    if (player.busy && !force && !finished) return;
+    const position = Math.max(0, Number(playerDisplayTime(player)) || 0);
+    const duration = Number(player.totalDuration) || Number((player.item.media && player.item.media.duration) || 0);
+    if (!(position > 0) && !finished) return;
+    const now = Date.now();
+    if (!force && now - (player.lastProgressSaveAt || 0) < 5000) return;
+    player.lastProgressSaveAt = now;
+    savePlaybackProgress(player.item, position, duration, { finished, beacon });
   }
 
   function playerBufferedDisplay(player) {
@@ -2245,6 +2317,7 @@
   function closePlayer({ restoreFocus = true } = {}) {
     const player = state.player;
     if (!player) return;
+    savePlayerProgress(player, { force: true, beacon: true });
     setPlayerInfo(false);
     state.player = null;
     if (player.controller) {
@@ -2286,6 +2359,7 @@
       syncPlayerQualityControl(player);
       return;
     }
+    savePlayerProgress(player, { force: true });
     const target = playerDisplayTime(player);
     const resume = !els.playerVideo.paused && !els.playerVideo.ended;
     const mode = quality === 'original' && !isIsoItem(player.item) ? 'direct' : 'transcode';
@@ -2320,6 +2394,7 @@
 
   async function restartHlsAt(player, target) {
     if (!player || state.player !== player) return;
+    savePlayerProgress(player, { force: true });
     const resume = !els.playerVideo.paused && !els.playerVideo.ended;
     player.startOffset = Math.max(0, Number(target) || 0);
     player.busy = true;
@@ -2978,7 +3053,10 @@
     els.playerVideo.addEventListener('durationchange', onVideoDurationChange);
     els.playerVideo.addEventListener('timeupdate', () => {
       const player = state.player;
-      if (player && !player.dragging) updatePlayerTimeline();
+      if (player && !player.dragging) {
+        updatePlayerTimeline();
+        savePlayerProgress(player);
+      }
     });
     els.playerVideo.addEventListener('progress', () => {
       const player = state.player;
@@ -2996,6 +3074,7 @@
     });
     els.playerVideo.addEventListener('pause', () => {
       if (!state.player) return;
+      savePlayerProgress(state.player, { force: true });
       updatePlayerControlIcons();
       showPlayerControls();
     });
@@ -3003,6 +3082,7 @@
       const player = state.player;
       if (!player) return;
       player.resumeAfterLoad = false;
+      savePlayerProgress(player, { force: true, finished: true });
       els.playerBuffering.hidden = true;
       updatePlayerControlIcons();
       showPlayerControls();
@@ -3097,6 +3177,7 @@
     });
 
     window.addEventListener('pagehide', () => {
+      if (state.player) savePlayerProgress(state.player, { force: true, beacon: true });
       if (state.player && state.player.session) stopSession(state.player.session);
     });
   }

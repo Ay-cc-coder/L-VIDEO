@@ -628,6 +628,32 @@ class IsoSupportTests(unittest.TestCase):
         )
 
 
+class PlaybackProgressTests(unittest.TestCase):
+    def test_progress_persists_and_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = server.PlaybackProgressStore(pathlib.Path(temp))
+            record = store.update("abc12345", 12.5, 100.0)
+            self.assertFalse(record["finished"])
+            self.assertAlmostEqual(store.get("abc12345")["position"], 12.5)
+
+            reloaded = server.PlaybackProgressStore(pathlib.Path(temp))
+            self.assertAlmostEqual(reloaded.get("abc12345")["position"], 12.5)
+
+            finished = reloaded.update("abc12345", 99.0, 100.0)
+            self.assertTrue(finished["finished"])
+            self.assertAlmostEqual(finished["position"], 99.0)
+
+            reloaded.prune({"other-id"})
+            self.assertIsNone(reloaded.get("abc12345"))
+
+    def test_progress_clamps_position(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = server.PlaybackProgressStore(pathlib.Path(temp))
+            record = store.update("abc12345", 500.0, 100.0)
+            self.assertAlmostEqual(record["position"], 100.0)
+            self.assertTrue(record["finished"])
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg 与 ffprobe")
 class DeleteTests(unittest.TestCase):
     def test_delete_local_file_and_empty_parent_folders(self) -> None:

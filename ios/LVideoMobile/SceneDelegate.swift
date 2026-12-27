@@ -12,7 +12,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = .systemBackground
-        let root = UIHostingController(rootView: LibraryView())
+        let root = RootHostingController(rootView: LibraryView())
         root.view.backgroundColor = .systemGroupedBackground
         window.rootViewController = root
         window.makeKeyAndVisible()

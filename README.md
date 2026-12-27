@@ -12,6 +12,7 @@
 - 播放器右上角的转码标签可点击，查看播放方式、转码引擎、输出规格和源文件信息；
 - 详情页的时长、分辨率、编码、音频、年份、评分、类型等标签可点击，打开同分类列表；左上角返回回到上一个详情；
 - 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；不删除同目录的 NFO、海报、字幕等其他文件；
+- 播放进度保存在服务器的 `playback.json`，网页端和 iOS 客户端共享并自动续播；
 - 支持未加密的 Blu-ray ISO 原盘：扫描 `.iso`，自动选择主播放列表并转码为 HLS；不能原画直连，AACS/BD+ 加密、DVD ISO 和蓝光菜单不支持；
 - 读取显示矩阵/旋转元数据；竖屏视频在宽屏窗口中自动切换为竖向播放器，HLS 转码目标尺寸也按旋转后的显示尺寸计算；带旋转元数据的视频使用 CPU 转码以避免硬件帧跳过旋转，原画直连仍由浏览器处理旋转；
 - Docker 部署配置好更新口令后，页面顶部提供远程更新按钮，可从 GitHub 拉取最新应用代码，不需要每次手动拉取仓库；
@@ -20,7 +21,7 @@
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.9.0`
+版本：`0.10.0`
 
 ## 界面预览
 
@@ -101,13 +102,13 @@ cd /vol2/@appshare/fn-deepseek-harness/自用播放器
 | `--root` | `FNPLAYER_ROOTS`（冒号分隔） | 当前目录 | 媒体目录，可重复 |
 | `--host` | `FNPLAYER_HOST` | `0.0.0.0` | 监听地址 |
 | `--port` | `FNPLAYER_PORT` | `18888` | 监听端口 |
-| `--cache-dir` | `FNPLAYER_CACHE_DIR` | 当前目录 `.fnplayer/` | 海报缓存、HLS 临时分片 |
+| `--cache-dir` | `FNPLAYER_CACHE_DIR` | 当前目录 `.fnplayer/` | 海报缓存、HLS 临时分片、播放记录 `playback.json` |
 | `--ffmpeg` | `FNPLAYER_FFMPEG` | `ffmpeg` | ffmpeg 路径 |
 | `--ffprobe` | `FNPLAYER_FFPROBE` | `ffprobe` | ffprobe 路径 |
 
 原本的 `--scan-interval` / `FNPLAYER_SCAN_INTERVAL` 定时扫描参数已经移除；需要立即重新读取时，可以点击页面上的刷新按钮或调用 `POST /api/scan`。
 
-缓存目录默认是隐藏目录 `.fnplayer/`，不会出现在媒体列表中。可以随时删除，重启后会重新生成。
+缓存目录默认是隐藏目录 `.fnplayer/`，不会出现在媒体列表中。可以随时删除，重启后会重新生成海报缓存和 HLS 临时分片，但会同时丢失播放记录。
 
 ## Docker Compose（与 MDC 一起使用）
 
@@ -275,8 +276,8 @@ sudo usermod -aG video,render <运行本程序的用户>
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
 - 仓库的 `ios/` 目录包含一个原生 Swift 客户端，直接调用 L-VIDEO API 并使用自定义 AVPlayer 播放器，不再使用 WebView。GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
-  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.2.0`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备。
-- 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；播放界面使用 App 自己的控制条，不调用系统默认播放器。
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.2.1`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。
+- 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；退出播放器后会强制恢复竖屏。播放界面使用 App 自己的控制条，不调用系统默认播放器。
 - 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 
 ## 运行状态与排查
@@ -302,7 +303,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 
 这是一个自用、局域网工具，**没有登录认证**，任何能访问该端口的人都可以看到媒体库、文件路径，并通过详情页删除视频文件。请不要直接暴露到公网；如确需远程访问，请使用 VPN / 反向代理并增加认证。
 
-自动扫描和读取保持只读；只有用户在详情页二次确认删除时才会删除媒体目录中的视频文件并清理空文件夹。缓存写入仍然只发生在缓存目录（默认 `.fnplayer/`）；测试使用临时目录。
+自动扫描和读取保持只读；只有用户在详情页二次确认删除时才会删除媒体目录中的视频文件并清理空文件夹。缓存写入和播放记录仍然只发生在缓存目录（默认 `.fnplayer/`）；测试使用临时目录。
 
 ## 目录结构
 
@@ -335,7 +336,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、Blu-ray ISO 输入协议，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、Blu-ray ISO 输入协议、播放进度持久化，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -345,6 +346,9 @@ python3 -m unittest discover -s tests -v
 | --- | --- | --- |
 | GET | `/api/status` | 运行状态、GPU 检测结果、FFmpeg 信息 |
 | GET | `/api/library` | 当前媒体库快照 |
+| GET | `/api/progress` | 所有播放记录（也随媒体项 `progress` 字段返回） |
+| GET | `/api/progress/<id>` | 单个视频的播放记录 |
+| POST | `/api/progress/<id>` | 保存播放位置：`{"position":秒数,"duration":秒数,"finished":false}` |
 | GET | `/api/events` | SSE：媒体库快照与监听状态更新（页面实时刷新） |
 | POST | `/api/scan` | 立即重新读取，等待完成后返回快照 |
 | GET | `/api/item/<id>` | 单个媒体项 |

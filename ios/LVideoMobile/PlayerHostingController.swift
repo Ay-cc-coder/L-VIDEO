@@ -45,7 +45,7 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     }
 
     override var prefersStatusBarHidden: Bool {
-        model.isFullscreen
+        true
     }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
@@ -55,15 +55,29 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     private func closePlayer() {
         if isClosing { return }
         isClosing = true
+        let scene = view.window?.windowScene
         if model.isFullscreen {
             model.stop()
             model.isFullscreen = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.dismiss(animated: true)
+                self?.dismiss(animated: true) {
+                    Self.forcePortrait(in: scene)
+                }
             }
         } else {
             model.stop()
-            dismiss(animated: true)
+            dismiss(animated: true) {
+                Self.forcePortrait(in: scene)
+            }
+        }
+    }
+
+    private static func forcePortrait(in scene: UIWindowScene?) {
+        if #available(iOS 16.0, *) {
+            scene?.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+        } else {
+            UIDevice.current.setValue(UIInterfaceOrientation.portrait.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
         }
     }
 

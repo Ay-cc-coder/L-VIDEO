@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Combine
+import UIKit
 
 final class PlayerModel: ObservableObject {
     let item: MediaItem
@@ -33,6 +34,8 @@ final class PlayerModel: ObservableObject {
     private var autoPlayOnReady = true
     private var hasStarted = false
     private var stopped = false
+    private var lastProgressSaveAt = Date.distantPast
+    private var backgroundObserver: NSObjectProtocol?
 
     init(item: MediaItem, client: APIClient, initialQuality: String) {
         self.item = item
@@ -42,6 +45,13 @@ final class PlayerModel: ObservableObject {
         player.automaticallyWaitsToMinimizeStalling = true
         configureAudio()
         addObservers()
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.saveProgress(finished: false, force: true)
+        }
     }
 
     deinit {
@@ -54,6 +64,9 @@ final class PlayerModel: ObservableObject {
         if let endObserver = endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
+        if let backgroundObserver = backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -61,7 +74,34 @@ final class PlayerModel: ObservableObject {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-        load(quality: quality, start: 0, autoPlay: true)
+        isLoading = true
+        client.progress(itemID: item.id) { [weak self] result in
+            guard let self = self, !self.stopped else { return }
+            let record: PlaybackProgress?
+            if case .success(let response) = result {
+                record = response.item
+            } else {
+                record = self.item.progress
+            }
+            let startTime = self.resumeStart(from: record)
+            self.load(quality: self.quality, start: startTime, autoPlay: true)
+        }
+    }
+
+    private func resumeStart(from progress: PlaybackProgress?) -> Double {
+        guard let progress = progress, progress.finished != true else { return 0 }
+        let position = max(0, progress.position)
+        let progressDuration = progress.duration > 0
+            ? progress.duration
+            : max(0, item.media?.duration ?? 0)
+        guard position >= 3 else { return 0 }
+        if progressDuration > 0 && (
+            position / progressDuration >= 0.95
+            || (progressDuration > 10 && position >= progressDuration - 5)
+        ) {
+            return 0
+        }
+        return position
     }
 
     func retry() {
@@ -74,6 +114,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func stop() {
+        saveProgress(finished: false, force: true)
         stopped = true
         requestSerial += 1
         player.pause()
@@ -86,6 +127,7 @@ final class PlayerModel: ObservableObject {
     func togglePlay() {
         guard currentItem != nil, !isLoading else { return }
         if player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            saveProgress(finished: false, force: true)
             player.pause()
             return
         }
@@ -114,6 +156,7 @@ final class PlayerModel: ObservableObject {
     func setQuality(_ value: String) {
         guard ["original", "1080", "720", "480"].contains(value) else { return }
         guard value != quality else { return }
+        saveProgress(finished: false, force: true)
         let target = displayTime
         let shouldResume = isPlaying || player.timeControlStatus != .paused
         load(quality: value, start: target, autoPlay: shouldResume)
@@ -123,6 +166,7 @@ final class PlayerModel: ObservableObject {
         guard !isLoading, currentItem != nil else { return }
         let upper = duration > 0 ? max(0, duration - 0.2) : max(0, target)
         let clamped = min(max(0, target), upper)
+        saveProgress(finished: false, force: true)
         if mode == "hls" {
             let shouldResume = isPlaying || player.timeControlStatus != .paused
             load(quality: quality, start: clamped, autoPlay: shouldResume)
@@ -150,6 +194,9 @@ final class PlayerModel: ObservableObject {
             self.displayTime = min(max(0, value), upper)
             self.isPlaying = self.player.timeControlStatus == .playing
             self.isBuffering = self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            if self.isPlaying {
+                self.saveProgress(finished: false)
+            }
         }
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             DispatchQueue.main.async {
@@ -236,6 +283,7 @@ final class PlayerModel: ObservableObject {
             if let self = self, self.duration > 0 {
                 self.displayTime = self.duration
             }
+            self?.saveProgress(finished: true, force: true)
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
@@ -264,6 +312,30 @@ final class PlayerModel: ObservableObject {
         default:
             break
         }
+    }
+
+    private func saveProgress(finished: Bool, force: Bool = false) {
+        guard hasStarted, !stopped, !isLoading, currentItem != nil else { return }
+        let position = max(0, displayTime)
+        let total = max(0, duration)
+        guard total > 0 else { return }
+        let nearEnd = position / total >= 0.95 || (total > 10 && position >= total - 5)
+        let complete = finished || nearEnd
+        if !force && position <= 0 {
+            return
+        }
+        let now = Date()
+        if !force && now.timeIntervalSince(lastProgressSaveAt) < 5 {
+            return
+        }
+        lastProgressSaveAt = now
+        let savedPosition = complete ? total : min(position, total)
+        client.saveProgress(
+            itemID: item.id,
+            position: savedPosition,
+            duration: total,
+            finished: complete
+        )
     }
 
     private func stopCurrentSession() {

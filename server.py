@@ -50,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -3342,6 +3342,106 @@ class CodeUpdater:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+class PlaybackProgressStore:
+    """持久化跨客户端共享的播放位置。"""
+
+    def __init__(self, cache_dir: Path) -> None:
+        self._path = Path(cache_dir) / "playback.json"
+        self._lock = threading.Lock()
+        self._items: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            _log(f"播放记录读取失败，将重新开始：{exc}")
+            return
+        items = raw.get("items") if isinstance(raw, dict) else None
+        if not isinstance(items, dict):
+            return
+        loaded: dict[str, dict[str, Any]] = {}
+        for item_id, record in items.items():
+            if not isinstance(record, dict):
+                continue
+            position = _safe_float(record.get("position")) or 0.0
+            duration = _safe_float(record.get("duration")) or 0.0
+            updated_at = _safe_float(record.get("updated_at")) or 0.0
+            loaded[str(item_id)] = {
+                "position": max(0.0, position),
+                "duration": max(0.0, duration),
+                "updated_at": updated_at,
+                "finished": bool(record.get("finished")),
+            }
+        with self._lock:
+            self._items = loaded
+
+    def _write_locked(self) -> None:
+        payload = {"version": 1, "items": self._items}
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self._path.with_name(f".{self._path.name}.{secrets.token_hex(6)}.tmp")
+            temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temp, self._path)
+        except OSError as exc:
+            _log(f"播放记录写入失败：{exc}")
+
+    def all(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {key: dict(value) for key, value in self._items.items()}
+
+    def get(self, item_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            record = self._items.get(item_id)
+            return dict(record) if record else None
+
+    def update(
+        self,
+        item_id: str,
+        position: float,
+        duration: float,
+        finished: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        position = max(0.0, float(position))
+        duration = max(0.0, float(duration))
+        with self._lock:
+            previous = self._items.get(item_id)
+            if duration <= 0 and previous:
+                duration = float(previous.get("duration") or 0.0)
+            if duration > 0:
+                position = min(position, duration)
+            if finished is None:
+                finished = bool(
+                    duration > 0
+                    and (position / duration >= 0.95 or (duration > 10 and position >= duration - 5.0))
+                )
+            record = {
+                "position": round(position, 3),
+                "duration": round(duration, 3),
+                "updated_at": round(_now(), 3),
+                "finished": bool(finished),
+            }
+            self._items[item_id] = record
+            self._write_locked()
+            return dict(record)
+
+    def remove(self, item_id: str) -> None:
+        with self._lock:
+            if self._items.pop(item_id, None) is not None:
+                self._write_locked()
+
+    def prune(self, valid_ids: set[str]) -> None:
+        with self._lock:
+            stale = [item_id for item_id in self._items if item_id not in valid_ids]
+            if not stale:
+                return
+            for item_id in stale:
+                self._items.pop(item_id, None)
+            self._write_locked()
+
+
 class App:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -3360,6 +3460,7 @@ class App:
             broker=self.broker,
         )
         self.playback = PlaybackManager(self.ffmpeg, self.cache_dir, self.hardware)
+        self.playback_progress = PlaybackProgressStore(self.cache_dir)
         self.updater = CodeUpdater(
             app_dir=APP_DIR,
             repo=config.update_repo,
@@ -3428,7 +3529,19 @@ class App:
             return self._restart_scheduled
 
     def library_payload(self) -> dict[str, Any]:
-        return self.library.snapshot()
+        payload = self.library.snapshot()
+        items = payload.get("items") or []
+        if items and not payload.get("scanning"):
+            valid_ids = {item["id"] for item in items}
+            self.playback_progress.prune(valid_ids)
+        progress = self.playback_progress.all()
+        copied_items = []
+        for item in items:
+            copied = dict(item)
+            copied["progress"] = progress.get(item["id"])
+            copied_items.append(copied)
+        payload["items"] = copied_items
+        return payload
 
     def poster_path_for(self, item: dict[str, Any], asset: dict[str, Any], variant: str) -> Optional[Path]:
         kind = asset.get("kind")
@@ -3753,6 +3866,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/library":
             self._send_json(200, app.library_payload())
             return
+        if path == "/api/progress":
+            self._send_json(200, {"items": app.playback_progress.all()})
+            return
+        match = re.fullmatch(r"/api/progress/([0-9a-f]{8,32})", path)
+        if match:
+            item_id = match.group(1)
+            if not app.library.get_item(item_id):
+                raise ApiError(404, "媒体项不存在")
+            self._send_json(200, {"item": app.playback_progress.get(item_id)})
+            return
         match = re.fullmatch(r"/api/item/([0-9a-f]{8,32})", path)
         if match:
             item = app.library.get_item(match.group(1))
@@ -3815,6 +3938,28 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(503, str(exc))
             self._send_json(200, snapshot)
             return
+        match = re.fullmatch(r"/api/progress/([0-9a-f]{8,32})", path)
+        if match:
+            item_id = match.group(1)
+            item = app.library.get_item(item_id)
+            if not item:
+                raise ApiError(404, "媒体项不存在")
+            if not body:
+                raise ApiError(400, "播放记录请求缺少内容")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "播放记录不是有效的 JSON")
+            if not isinstance(payload, dict):
+                raise ApiError(400, "播放记录格式错误")
+            position = _safe_float(payload.get("position"))
+            if position is None:
+                raise ApiError(400, "播放记录缺少 position")
+            duration = _safe_float(payload.get("duration")) or _safe_float((item.get("media") or {}).get("duration")) or 0.0
+            finished = payload.get("finished") if isinstance(payload.get("finished"), bool) else None
+            record = app.playback_progress.update(item_id, position, duration, finished=finished)
+            self._send_json(200, {"ok": True, "item": record})
+            return
         match = re.fullmatch(r"/api/play/([0-9a-f]{8,32})", path)
         if match:
             item_id = match.group(1)
@@ -3862,6 +4007,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict) or payload.get("confirm") is not True:
                 raise ApiError(400, "删除请求需要确认")
             result = app.library.delete_item(match.group(1))
+            app.playback_progress.remove(match.group(1))
             try:
                 snapshot = app.library.request_scan()
             except TimeoutError:
