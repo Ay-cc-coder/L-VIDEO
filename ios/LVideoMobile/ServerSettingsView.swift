@@ -52,7 +52,6 @@ struct ServerSettingsView: View {
                     Button("保存") {
                         save()
                     }
-                    .fontWeight(.semibold)
                 }
             }
         }
