@@ -1,7 +1,7 @@
 name: LVideoMobile
 options:
   deploymentTarget:
-    iOS: "12.0"
+    iOS: "13.0"
   createIntermediateGroups: true
 targets:
   LVideoMobile:
@@ -26,7 +26,6 @@ targets:
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: "NO"
-        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: "YES"
 schemes:
   LVideoMobile:
     build:

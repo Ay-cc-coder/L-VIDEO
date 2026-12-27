@@ -13,6 +13,8 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,6 +39,23 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             ONLY_ACTIVE_ARCH=NO \
             | tee build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if [ ! -f ios/build.log ]; then
+            echo "No build log was created"
+            exit 0
+          fi
+          TAG="ios-build-log"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ios/build.log --clobber
+          else
+            gh release create "$TAG" ios/build.log --title "iOS build log" --notes "Failure log from the iOS IPA workflow."
+          fi
 
       - name: Package unsigned IPA
         run: |
