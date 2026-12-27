@@ -7,13 +7,44 @@ struct PlayerScreen: View {
     @ObservedObject var model: PlayerModel
     @State private var sliderValue: Double = 0
     @State private var isScrubbing = false
+    @State private var screenScrubStart: Double = 0
+    @State private var controlsVisible = true
+    @State private var hideWorkItem: DispatchWorkItem?
     @State private var showInfo = false
+
+    private var displayedTime: Double {
+        isScrubbing ? sliderValue : model.displayTime
+    }
+
+    private var canScrub: Bool {
+        !model.isLoading && model.errorMessage == nil && model.duration > 0
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+
             PlayerSurface(player: model.player)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
+
+            GeometryReader { proxy in
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        toggleControls()
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 16)
+                            .onChanged { value in
+                                handleScreenDrag(value, width: proxy.size.width)
+                            }
+                            .onEnded { _ in
+                                finishScrub()
+                            }
+                    )
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 topBar
@@ -24,11 +55,25 @@ struct PlayerScreen: View {
                     loadingView
                 }
                 Spacer(minLength: 0)
-                controls
+                if controlsVisible {
+                    controls
+                        .transition(.opacity)
+                }
+            }
+
+            if isScrubbing {
+                scrubPreview
+                    .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: controlsVisible)
+        .animation(.easeInOut(duration: 0.15), value: isScrubbing)
         .onAppear {
             model.start()
+            showControls(scheduleHide: false)
+        }
+        .onDisappear {
+            hideWorkItem?.cancel()
         }
         .onReceive(model.$displayTime) { value in
             if !isScrubbing {
@@ -38,6 +83,34 @@ struct PlayerScreen: View {
         .onReceive(model.$duration) { _ in
             if !isScrubbing {
                 sliderValue = min(model.displayTime, max(model.duration, 0.1))
+            }
+        }
+        .onReceive(model.$isPlaying.removeDuplicates()) { playing in
+            if playing {
+                scheduleHideControls()
+            } else {
+                showControls(scheduleHide: false)
+            }
+        }
+        .onReceive(model.$isLoading.removeDuplicates()) { loading in
+            if loading {
+                showControls(scheduleHide: false)
+            } else if model.isPlaying {
+                scheduleHideControls()
+            } else {
+                showControls(scheduleHide: false)
+            }
+        }
+        .onReceive(model.$errorMessage) { message in
+            if message != nil {
+                showControls(scheduleHide: false)
+            }
+        }
+        .onChange(of: showInfo) { shown in
+            if shown {
+                hideWorkItem?.cancel()
+            } else {
+                showControls()
             }
         }
         .sheet(isPresented: $showInfo) {
@@ -91,7 +164,7 @@ struct PlayerScreen: View {
                     .background(Color.black.opacity(0.45))
                     .clipShape(Circle())
             }
-            .accessibilityLabel(model.isFullscreen ? "退出全屏" : "全屏")
+            .accessibilityLabel(model.isFullscreen ? "退出全屏，恢复竖屏继续播放" : "全屏播放")
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
@@ -102,28 +175,23 @@ struct PlayerScreen: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
+            .ignoresSafeArea(edges: .top)
         )
     }
 
     private var controls: some View {
         VStack(spacing: 10) {
-            Slider(
+            ScrubberView(
                 value: $sliderValue,
-                in: 0...max(model.duration, 0.1),
-                onEditingChanged: { editing in
-                    if editing {
-                        isScrubbing = true
-                    } else {
-                        isScrubbing = false
-                        model.seek(to: sliderValue)
-                    }
-                }
+                duration: model.duration,
+                enabled: canScrub,
+                onScrubStarted: beginScrub,
+                onScrubEnded: commitScrub
             )
-            .accentColor(.white)
-            .disabled(model.isLoading || model.errorMessage != nil)
 
             HStack(spacing: 14) {
                 Button {
+                    showControls()
                     model.togglePlay()
                 } label: {
                     Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
@@ -134,7 +202,7 @@ struct PlayerScreen: View {
                 .disabled(model.isLoading || model.errorMessage != nil)
                 .accessibilityLabel(model.isPlaying ? "暂停" : "播放")
 
-                Text(formatDuration(model.displayTime))
+                Text(formatDuration(displayedTime))
                     .font(.caption.monospacedDigit())
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -153,6 +221,7 @@ struct PlayerScreen: View {
                 Menu {
                     ForEach(["original", "1080", "720", "480"], id: \.self) { value in
                         Button {
+                            showControls()
                             model.setQuality(value)
                         } label: {
                             if value == model.quality {
@@ -173,6 +242,7 @@ struct PlayerScreen: View {
                 }
 
                 Button {
+                    showControls()
                     model.toggleMute()
                 } label: {
                     Image(systemName: model.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -188,11 +258,30 @@ struct PlayerScreen: View {
         .padding(.bottom, 10)
         .background(
             LinearGradient(
-                gradient: Gradient(colors: [.clear, .black.opacity(0.85)]),
+                gradient: Gradient(colors: [.clear, .black.opacity(0.88)]),
                 startPoint: .top,
                 endPoint: .bottom
             )
+            .ignoresSafeArea(edges: .bottom)
         )
+    }
+
+    private var scrubPreview: some View {
+        VStack(spacing: 4) {
+            Text("即将播放")
+                .font(.caption)
+                .foregroundColor(.white.opacity(0.72))
+            Text(formatDuration(sliderValue))
+                .font(.title2.monospacedDigit().weight(.semibold))
+                .foregroundColor(.white)
+            Text("总时长 \(formatDuration(model.duration))")
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.white.opacity(0.72))
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(Color.black.opacity(0.68))
+        .cornerRadius(14)
     }
 
     private var loadingView: some View {
@@ -224,6 +313,7 @@ struct PlayerScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
                 Button("重试") {
+                    showControls(scheduleHide: false)
                     model.retry()
                 }
                 .foregroundColor(.white)
@@ -246,6 +336,165 @@ struct PlayerScreen: View {
         .background(Color.black.opacity(0.76))
         .cornerRadius(16)
         .padding(.horizontal, 24)
+    }
+
+    private func showControls(scheduleHide: Bool = true) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            controlsVisible = true
+        }
+        hideWorkItem?.cancel()
+        if scheduleHide {
+            scheduleHideControls()
+        }
+    }
+
+    private func scheduleHideControls() {
+        hideWorkItem?.cancel()
+        guard model.isPlaying, !isScrubbing, !showInfo, model.errorMessage == nil, !model.isLoading else {
+            return
+        }
+        let work = DispatchWorkItem {
+            guard !isScrubbing, !showInfo, model.isPlaying else { return }
+            withAnimation(.easeInOut(duration: 0.18)) {
+                controlsVisible = false
+            }
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    private func toggleControls() {
+        if isScrubbing || showInfo { return }
+        if controlsVisible {
+            hideWorkItem?.cancel()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                controlsVisible = false
+            }
+        } else {
+            showControls()
+        }
+    }
+
+    private func beginScrub() {
+        guard canScrub else { return }
+        isScrubbing = true
+        controlsVisible = true
+        hideWorkItem?.cancel()
+    }
+
+    private func commitScrub(_ value: Double) {
+        isScrubbing = false
+        sliderValue = value
+        controlsVisible = true
+        model.seek(to: value)
+        if model.isPlaying {
+            scheduleHideControls()
+        } else {
+            showControls(scheduleHide: false)
+        }
+    }
+
+    private func handleScreenDrag(_ value: DragGesture.Value, width: CGFloat) {
+        guard canScrub, width > 1 else { return }
+        if !isScrubbing {
+            guard abs(value.translation.width) > abs(value.translation.height),
+                  abs(value.translation.width) > 8 else {
+                return
+            }
+            isScrubbing = true
+            screenScrubStart = model.displayTime
+            controlsVisible = true
+            hideWorkItem?.cancel()
+        }
+        let delta = Double(value.translation.width / width) * model.duration
+        let upper = max(0, model.duration - 0.2)
+        let target = min(max(screenScrubStart + delta, 0), upper)
+        sliderValue = target
+    }
+
+    private func finishScrub() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        controlsVisible = true
+        model.seek(to: sliderValue)
+        if model.isPlaying {
+            scheduleHideControls()
+        } else {
+            showControls(scheduleHide: false)
+        }
+    }
+}
+
+private struct ScrubberView: View {
+    @Binding var value: Double
+    let duration: Double
+    let enabled: Bool
+    let onScrubStarted: () -> Void
+    let onScrubEnded: (Double) -> Void
+
+    @State private var dragging = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let fraction = duration > 0 ? min(1, max(0, value / duration)) : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.28))
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: max(6, width * fraction))
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 18, height: 18)
+                    .offset(x: max(0, min(width - 18, width * fraction - 9)))
+                    .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        guard enabled, duration > 0 else { return }
+                        if !dragging {
+                            dragging = true
+                            onScrubStarted()
+                        }
+                        value = target(for: gesture.location.x, width: width)
+                    }
+                    .onEnded { gesture in
+                        guard enabled, duration > 0 else { return }
+                        let finalValue = target(for: gesture.location.x, width: width)
+                        value = finalValue
+                        dragging = false
+                        onScrubEnded(finalValue)
+                    }
+            )
+            .opacity(enabled ? 1 : 0.45)
+        }
+        .frame(height: 24)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(formatDuration(value)) / \(formatDuration(duration))")
+        .accessibilityAdjustableAction { direction in
+            guard enabled, duration > 0 else { return }
+            let step = max(duration * 0.02, 5)
+            let next: Double
+            if direction == .increment {
+                next = min(duration, value + step)
+            } else {
+                next = max(0, value - step)
+            }
+            onScrubStarted()
+            value = next
+            onScrubEnded(next)
+        }
+    }
+
+    private func target(for x: CGFloat, width: CGFloat) -> Double {
+        guard duration > 0 else { return 0 }
+        let fraction = min(1, max(0, x / width))
+        return min(max(0, duration * Double(fraction)), max(0, duration - 0.2))
     }
 }
 

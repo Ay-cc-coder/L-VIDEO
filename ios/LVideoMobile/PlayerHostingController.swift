@@ -13,6 +13,7 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
         self.onDismiss = onDismiss
         super.init(rootView: PlayerScreen(model: model))
         modalPresentationStyle = .fullScreen
+        modalTransitionStyle = .crossDissolve
         modalPresentationCapturesStatusBarAppearance = true
         model.onRequestClose = { [weak self] in
             self?.closePlayer()
@@ -26,6 +27,10 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        view.isOpaque = true
+        view.clipsToBounds = true
+        edgesForExtendedLayout = [.all]
+        extendedLayoutIncludesOpaqueBars = true
         model.$isFullscreen
             .removeDuplicates()
             .dropFirst()
@@ -38,12 +43,13 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if isBeingDismissed || isMovingFromParent {
+            PlayerOrientationState.shared.allowsLandscape = false
             model.stop()
         }
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        model.isFullscreen ? .landscape : .allButUpsideDown
+        model.isFullscreen ? .landscape : .portrait
     }
 
     override var prefersStatusBarHidden: Bool {
@@ -51,13 +57,18 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     }
 
     override var prefersHomeIndicatorAutoHidden: Bool {
-        model.isFullscreen
+        true
+    }
+
+    deinit {
+        PlayerOrientationState.shared.allowsLandscape = false
     }
 
     private func closePlayer() {
         if isClosing { return }
         isClosing = true
         let scene = view.window?.windowScene
+        PlayerOrientationState.shared.allowsLandscape = false
         if model.isFullscreen {
             model.stop()
             model.isFullscreen = false
@@ -86,8 +97,10 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
     }
 
     private func applyOrientation(fullscreen: Bool) {
+        PlayerOrientationState.shared.allowsLandscape = fullscreen
         if #available(iOS 16.0, *) {
             setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             guard let scene = view.window?.windowScene else { return }
             let mask: UIInterfaceOrientationMask = fullscreen ? .landscape : .portrait
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
