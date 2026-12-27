@@ -362,6 +362,10 @@ class CommandBuilderTests(unittest.TestCase):
                     self.assertIn(expected[name][0], cmd)
                     self.assertIn(expected[name][1], cmd)
                     self.assertIn("hls", cmd)
+                    self.assertIn("-muxdelay", cmd)
+                    self.assertEqual(cmd[cmd.index("-muxdelay") + 1], "0")
+                    self.assertIn("-muxpreload", cmd)
+                    self.assertEqual(cmd[cmd.index("-muxpreload") + 1], "0")
                 cuda_cmd, *_ = manager._build_command(item, methods["cuda"], "720", cache / "out")
                 self.assertIn("scale_cuda=w=1280:h=720:format=nv12", cuda_cmd)
 

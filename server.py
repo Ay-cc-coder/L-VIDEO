@@ -50,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.10.1"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -1508,6 +1508,8 @@ class PlaybackManager:
         cmd += [
             "-sn", "-dn", "-map_metadata", "-1",
             "-max_muxing_queue_size", "4096",
+            "-muxdelay", "0",
+            "-muxpreload", "0",
             "-f", "hls",
             "-hls_time", "3",
             "-hls_list_size", "0",

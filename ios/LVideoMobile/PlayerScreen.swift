@@ -8,6 +8,10 @@ struct PlayerScreen: View {
     @State private var sliderValue: Double = 0
     @State private var isScrubbing = false
     @State private var screenScrubStart: Double = 0
+    @State private var screenGestureActive = false
+    @State private var screenGestureMoved = false
+    @State private var longPressTriggered = false
+    @State private var longPressWorkItem: DispatchWorkItem?
     @State private var controlsVisible = true
     @State private var hideWorkItem: DispatchWorkItem?
     @State private var showInfo = false
@@ -31,16 +35,13 @@ struct PlayerScreen: View {
             GeometryReader { proxy in
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        toggleControls()
-                    }
                     .gesture(
-                        DragGesture(minimumDistance: 16)
+                        DragGesture(minimumDistance: 0)
                             .onChanged { value in
-                                handleScreenDrag(value, width: proxy.size.width)
+                                handleScreenGestureChanged(value, width: proxy.size.width)
                             }
-                            .onEnded { _ in
-                                finishScrub()
+                            .onEnded { value in
+                                handleScreenGestureEnded(value, width: proxy.size.width)
                             }
                     )
             }
@@ -65,15 +66,22 @@ struct PlayerScreen: View {
                 scrubPreview
                     .transition(.opacity)
             }
+
+            if model.isFastForwarding {
+                fastForwardBadge
+                    .transition(.opacity)
+            }
         }
         .animation(.easeInOut(duration: 0.18), value: controlsVisible)
         .animation(.easeInOut(duration: 0.15), value: isScrubbing)
+        .animation(.easeInOut(duration: 0.15), value: model.isFastForwarding)
         .onAppear {
             model.start()
             showControls(scheduleHide: false)
         }
         .onDisappear {
             hideWorkItem?.cancel()
+            cancelLongPress()
         }
         .onReceive(model.$displayTime) { value in
             if !isScrubbing {
@@ -284,6 +292,19 @@ struct PlayerScreen: View {
         .cornerRadius(14)
     }
 
+    private var fastForwardBadge: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "forward.fill")
+            Text("2× 快进")
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundColor(.white)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.68))
+        .cornerRadius(12)
+    }
+
     private var loadingView: some View {
         VStack(spacing: 10) {
             ProgressView()
@@ -377,6 +398,7 @@ struct PlayerScreen: View {
 
     private func beginScrub() {
         guard canScrub else { return }
+        model.endFastForward()
         isScrubbing = true
         controlsVisible = true
         hideWorkItem?.cancel()
@@ -394,22 +416,66 @@ struct PlayerScreen: View {
         }
     }
 
-    private func handleScreenDrag(_ value: DragGesture.Value, width: CGFloat) {
-        guard canScrub, width > 1 else { return }
-        if !isScrubbing {
-            guard abs(value.translation.width) > abs(value.translation.height),
-                  abs(value.translation.width) > 8 else {
-                return
-            }
-            isScrubbing = true
-            screenScrubStart = model.displayTime
-            controlsVisible = true
-            hideWorkItem?.cancel()
+    private func handleScreenGestureChanged(_ value: DragGesture.Value, width: CGFloat) {
+        if !screenGestureActive {
+            screenGestureActive = true
+            screenGestureMoved = false
+            longPressTriggered = false
+            scheduleLongPress()
         }
-        let delta = Double(value.translation.width / width) * model.duration
-        let upper = max(0, model.duration - 0.2)
-        let target = min(max(screenScrubStart + delta, 0), upper)
-        sliderValue = target
+
+        guard !model.isFastForwarding else { return }
+        let dx = value.translation.width
+        let dy = value.translation.height
+
+        if abs(dx) > 8 && abs(dx) > abs(dy) {
+            screenGestureMoved = true
+            cancelLongPress()
+            guard canScrub, width > 1 else { return }
+            if !isScrubbing {
+                isScrubbing = true
+                screenScrubStart = model.displayTime
+                controlsVisible = true
+                hideWorkItem?.cancel()
+            }
+            let delta = Double(dx / width) * model.duration
+            let upper = max(0, model.duration - 0.2)
+            let target = min(max(screenScrubStart + delta, 0), upper)
+            sliderValue = target
+        } else if abs(dy) > 12 {
+            screenGestureMoved = true
+            cancelLongPress()
+        }
+    }
+
+    private func handleScreenGestureEnded(_ value: DragGesture.Value, width: CGFloat) {
+        cancelLongPress()
+        if isScrubbing {
+            finishScrub()
+        } else if model.isFastForwarding {
+            model.endFastForward()
+        } else if !screenGestureMoved && !longPressTriggered {
+            toggleControls()
+        }
+        screenGestureActive = false
+        screenGestureMoved = false
+        longPressTriggered = false
+    }
+
+    private func scheduleLongPress() {
+        cancelLongPress()
+        let work = DispatchWorkItem {
+            guard screenGestureActive, !isScrubbing, !model.isLoading, model.errorMessage == nil else { return }
+            longPressTriggered = true
+            _ = model.beginFastForward()
+        }
+        longPressWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    private func cancelLongPress() {
+        longPressWorkItem?.cancel()
+        longPressWorkItem = nil
     }
 
     private func finishScrub() {

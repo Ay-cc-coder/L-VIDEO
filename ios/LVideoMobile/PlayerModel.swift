@@ -19,6 +19,7 @@ final class PlayerModel: ObservableObject {
     @Published var isBuffering = false
     @Published var isMuted = false
     @Published var isFullscreen = false
+    @Published var isFastForwarding = false
     @Published var displayTime: Double = 0
     @Published var duration: Double
     @Published var errorMessage: String?
@@ -52,6 +53,7 @@ final class PlayerModel: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.endFastForward()
             self?.saveProgress(finished: false, force: true)
         }
     }
@@ -117,6 +119,7 @@ final class PlayerModel: ObservableObject {
 
     func stop() {
         saveProgress(finished: false, force: true)
+        endFastForward()
         stopped = true
         requestSerial += 1
         player.pause()
@@ -128,6 +131,7 @@ final class PlayerModel: ObservableObject {
 
     func togglePlay() {
         guard currentItem != nil, !isLoading else { return }
+        endFastForward()
         if player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
             saveProgress(finished: false, force: true)
             player.pause()
@@ -155,6 +159,23 @@ final class PlayerModel: ObservableObject {
         isFullscreen.toggle()
     }
 
+    @discardableResult
+    func beginFastForward() -> Bool {
+        guard currentItem != nil, !isLoading, !stopped else { return false }
+        guard player.timeControlStatus == .playing
+            || player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return false }
+        guard !isFastForwarding else { return true }
+        isFastForwarding = true
+        player.rate = 2.0
+        return true
+    }
+
+    func endFastForward() {
+        guard isFastForwarding else { return }
+        isFastForwarding = false
+        player.rate = 1.0
+    }
+
     func setQuality(_ value: String) {
         guard ["original", "1080", "720", "480"].contains(value) else { return }
         guard value != quality else { return }
@@ -168,6 +189,7 @@ final class PlayerModel: ObservableObject {
         guard !isLoading, currentItem != nil else { return }
         let upper = duration > 0 ? max(0, duration - 0.2) : max(0, target)
         let clamped = min(max(0, target), upper)
+        endFastForward()
         saveProgress(finished: false, force: true)
         if mode == "hls" {
             let shouldResume = isPlaying || player.timeControlStatus != .paused
@@ -210,6 +232,7 @@ final class PlayerModel: ObservableObject {
 
     private func load(quality: String, start: Double, autoPlay: Bool) {
         guard !stopped else { return }
+        endFastForward()
         requestSerial += 1
         let serial = requestSerial
         isLoading = true
@@ -280,6 +303,7 @@ final class PlayerModel: ObservableObject {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
+            self?.endFastForward()
             self?.isPlaying = false
             self?.isBuffering = false
             if let self = self, self.duration > 0 {
