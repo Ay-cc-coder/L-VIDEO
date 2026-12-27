@@ -13,10 +13,11 @@ struct PlaybackInfoView: View {
                             infoRow("播放方式", "原画直连")
                             infoRow("解码方式", "AVPlayer 直连（\(codecLabel(model.item.video?.codec))）")
                             infoRow("输出规格", model.item.media?.container ?? "原始文件")
-                            infoRow("硬件加速", "AVPlayer")
+                            infoRow("硬件加速", "AVPlayer（iPhone 本地解码）")
                         } else {
                             infoRow("播放方式", "HLS 转码")
                             infoRow("转码方式", response.decoder ?? methodLabel(response.method))
+                            infoRow("客户端解码", "AVPlayer（iPhone 本地解码）")
                             infoRow("输出规格", "H.264 · \(qualityDimensions(response.quality) ?? "未知")")
                             infoRow("硬件加速", response.hardware == true ? "是" : "否")
                             infoRow("当前画质", qualityLabel(model.quality))

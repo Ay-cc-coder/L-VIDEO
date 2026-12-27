@@ -5,6 +5,7 @@ struct ServerSettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var address: String
     @State private var errorMessage: String?
+    @AppStorage("LVideoAlwaysTranscode") private var alwaysTranscode = true
 
     init(store: LibraryStore) {
         _store = ObservedObject(wrappedValue: store)
@@ -33,6 +34,12 @@ struct ServerSettingsView: View {
                         address = APIClient.defaultServer
                         errorMessage = nil
                     }
+                }
+                Section(
+                    header: Text("播放"),
+                    footer: Text("开启后所有视频都会请求服务器转成 HLS，手机会用 AVPlayer 解码服务器输出的 H.264。服务器只负责读取、转码和分片，手机端仍然需要本地解码；关闭后，兼容的 MP4 会直接传送给 App 解码。")
+                ) {
+                    Toggle("始终由服务器转码", isOn: $alwaysTranscode)
                 }
                 Section(header: Text("当前地址")) {
                     Text(store.serverURLString)

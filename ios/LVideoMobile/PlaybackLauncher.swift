@@ -3,10 +3,12 @@ import UIKit
 enum PlaybackLauncher {
     static func play(_ item: MediaItem, client: APIClient) {
         guard item.isPlayable else { return }
+        let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? true
         let model = PlayerModel(
             item: item,
             client: client,
-            initialQuality: initialQuality(for: item)
+            initialQuality: initialQuality(for: item, alwaysTranscode: alwaysTranscode),
+            allowDirectPlay: !alwaysTranscode
         )
         let controller = PlayerHostingController(model: model)
         DispatchQueue.main.async {
@@ -15,8 +17,8 @@ enum PlaybackLauncher {
         }
     }
 
-    static func initialQuality(for item: MediaItem) -> String {
-        if item.canDirectPlay { return "original" }
+    static func initialQuality(for item: MediaItem, alwaysTranscode: Bool) -> String {
+        if !alwaysTranscode && item.canDirectPlay { return "original" }
         let height = item.video?.displayHeight ?? item.video?.height ?? 0
         if height >= 1080 { return "1080" }
         if height >= 720 { return "720" }

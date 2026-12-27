@@ -59,7 +59,7 @@ struct RemoteImage: View {
         }
         isLoading = true
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
-        request.setValue("LVideoMobile/0.2.1", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.2.2", forHTTPHeaderField: "X-LVideo-Client")
         let targetURL = url
         URLSession.shared.dataTask(with: request) { data, _, _ in
             let loaded = data.flatMap { UIImage(data: $0) }

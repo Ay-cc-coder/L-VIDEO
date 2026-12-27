@@ -63,6 +63,7 @@ struct PlayerScreen: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)
+                .minimumScaleFactor(0.72)
 
             Spacer(minLength: 8)
 
@@ -136,12 +137,16 @@ struct PlayerScreen: View {
                 Text(formatDuration(model.displayTime))
                     .font(.caption.monospacedDigit())
                     .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
                 Text("/")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.55))
                 Text(formatDuration(model.duration))
                     .font(.caption.monospacedDigit())
                     .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
 
                 Spacer(minLength: 4)
 

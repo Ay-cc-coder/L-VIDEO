@@ -6,6 +6,7 @@ import UIKit
 final class PlayerModel: ObservableObject {
     let item: MediaItem
     private let client: APIClient
+    private let allowDirectPlay: Bool
     let player = AVPlayer()
 
     var onRequestClose: (() -> Void)?
@@ -37,9 +38,10 @@ final class PlayerModel: ObservableObject {
     private var lastProgressSaveAt = Date.distantPast
     private var backgroundObserver: NSObjectProtocol?
 
-    init(item: MediaItem, client: APIClient, initialQuality: String) {
+    init(item: MediaItem, client: APIClient, initialQuality: String, allowDirectPlay: Bool) {
         self.item = item
         self.client = client
+        self.allowDirectPlay = allowDirectPlay
         self.quality = initialQuality
         self.duration = max(0, item.media?.duration ?? 0)
         player.automaticallyWaitsToMinimizeStalling = true
@@ -226,7 +228,7 @@ final class PlayerModel: ObservableObject {
             self.endObserver = nil
         }
 
-        let direct = quality == "original" && item.canDirectPlay
+        let direct = quality == "original" && item.canDirectPlay && allowDirectPlay
         let requestedMode = direct ? "direct" : "transcode"
         client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target) { [weak self] result in
             guard let self = self else { return }

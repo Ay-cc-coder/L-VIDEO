@@ -47,7 +47,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("L-VIDEO")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
