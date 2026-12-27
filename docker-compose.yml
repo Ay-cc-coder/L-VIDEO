@@ -12,12 +12,14 @@ name: lvideo-mdc
 #   宿主机媒体父目录（例）：/vol1/1000/media
 #   MDC 容器内看到的父目录：/media
 #   MDC 硬链接输出目录（例）：/media/library
-#   L-VIDEO 只读看到的输出目录：/library
+#   L-VIDEO 看到的输出目录：/library
 #
 # MDC 必须挂载整个父目录 /vol1/1000/media -> /media，才能在 /media/library 内做硬链接；
 # 如果把源目录和目标目录分别挂载成两个不同 bind mount，跨挂载点硬链接会报 EXDEV。
 # 请确认 MDC 里的硬链接输出目录配置为 /media/library；如果不是，请同步修改 LIBRARY_DIR。
-# L-VIDEO 只读挂载 /vol1/1000/media/library，不挂载源目录，也不会写入媒体库。
+# L-VIDEO 挂载 /vol1/1000/media/library 并允许删除本地视频文件；
+# 不挂载 MDC 源目录；删除后会清理因此变空的文件夹。
+# 删除只作用于 /library 挂载点；MDC 源目录中的硬链接源文件不受影响。
 
 services:
   lvideo:
@@ -38,8 +40,8 @@ services:
     volumes:
       # 只存海报缓存和 HLS 临时分片，不是媒体库，可以删除后重建。
       - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
-      # 只读挂载 MDC 的硬链接输出目录。
-      - "${LIBRARY_DIR:-/vol1/1000/media/library}:/library:ro"
+      # 可写挂载 MDC 的硬链接输出目录；详情页删除需要可写权限。
+      - "${LIBRARY_DIR:-/vol1/1000/media/library}:/library"
     environment:
       TZ: Asia/Shanghai
       # 容器内以该用户运行，/config 会自动 chown。

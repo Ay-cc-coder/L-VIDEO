@@ -127,7 +127,7 @@
         </div>
         <p class="eyebrow centered"><span class="eyebrow-line" aria-hidden="true"></span>WAITING FOR MEDIA<span class="eyebrow-line" aria-hidden="true"></span></p>
         <h2>把影片放进来，海报就位</h2>
-        <p class="empty-lead">这里只读监听已经硬链接好的媒体文件，不重命名、不移动、不改写。新文件写入完成后会自动读取，无需手动刷新。</p>
+        <p class="empty-lead">这里监听已经硬链接好的媒体文件，不重命名、不移动、不改写。详情页可手动删除本地视频文件并清理空文件夹。新文件写入完成后会自动读取，无需手动刷新。</p>
 
         <div class="empty-roots">
           <span class="empty-roots-title">正在监听的媒体目录</span>
@@ -156,8 +156,8 @@
               </svg>
             </span>
             <div>
-              <h3>只读 · 识别硬链接</h3>
-              <p>读取目录里的硬链接文件，识别文件格式与硬链接状态，不会改动源文件。</p>
+              <h3>识别硬链接</h3>
+              <p>读取目录里的硬链接文件，识别文件格式与链接状态；手动删除只移除当前库中的路径，不改动源文件。</p>
             </div>
           </div>
           <div class="feature">
@@ -260,6 +260,12 @@
                 <option value="480">480P</option>
               </select>
             </label>
+            <button class="btn btn-danger-quiet" id="deletePrimary" type="button" title="删除本地视频文件">
+              <span class="btn-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17"><path d="M5 7h14M10 7V5.2h4V7M8 7l.7 12h6.6L16 7M10.5 10.5v5.5M13.5 10.5v5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <span>删除</span>
+            </button>
           </div>
           <p class="detail-overview" id="detailOverview"></p>
           <dl class="spec-grid" id="detailSpecs"></dl>
@@ -369,6 +375,21 @@
       </div>
     </div>
   </div>
+
+  <dialog class="delete-dialog" id="deleteDialog" aria-labelledby="deleteDialogTitle" aria-describedby="deleteDialogFile deleteDialogNote">
+    <div class="delete-dialog-content">
+      <p class="eyebrow">DELETE VIDEO</p>
+      <h2 id="deleteDialogTitle">删除视频？</h2>
+      <p class="delete-dialog-file" id="deleteDialogFile"></p>
+      <p class="delete-dialog-note" id="deleteDialogNote">将永久删除本地视频文件，并清理因此变空的上级文件夹；同目录下的 NFO、海报、字幕等其他文件不会删除。此操作无法撤销。</p>
+      <p class="delete-dialog-hint" id="deleteDialogHint" hidden>这是一个硬链接。删除只移除当前库中的路径，MDC 源文件和其他硬链接不会删除。</p>
+      <p class="delete-dialog-error" id="deleteDialogError" role="alert" hidden></p>
+      <div class="delete-dialog-actions">
+        <button class="btn btn-secondary" id="deleteCancel" type="button">取消</button>
+        <button class="btn btn-danger" id="deleteConfirm" type="button">永久删除</button>
+      </div>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden>
     <span class="toast-mark" aria-hidden="true"></span>

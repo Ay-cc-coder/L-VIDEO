@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""L-VIDEO — 只读本地媒体库，带 GPU 硬件解码 / HLS 转码。
+"""L-VIDEO — 本地媒体库，带手动删除、GPU 硬件解码 / HLS 转码。
 
 一个尽量简单、无第三方 Python 依赖的应用：
-  * 只读监听媒体目录，文件写入完成后识别视频、图片与 NFO，不改动任何源文件；
+  * 自动监听媒体目录，文件写入完成后识别视频、图片与 NFO，不改动源文件；
+  * 只有详情页手动确认删除会删除本地视频文件和因此变空的上级文件夹；
   * 自动识别同目录 / 上级目录 / NFO / 内嵌海报；
   * 浏览器直连 H.264/AAC 等原生格式，其余格式使用 FFmpeg 转成 HLS；
   * 转码时优先调用 NVIDIA NVDEC+NVENC、VAAPI 或 Intel QSV。
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import io
 import json
@@ -28,6 +30,7 @@ import select
 import shutil
 import signal
 import socket
+import stat as stat_module
 import struct
 import subprocess
 import sys
@@ -47,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.7.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -2365,10 +2368,21 @@ class Library:
     def roots_public(self) -> list[dict[str, Any]]:
         payload = []
         for root in self.roots:
+            exists = root.is_dir()
+            writable = False
+            if exists:
+                try:
+                    mount_flags = os.statvfs(root).f_flag
+                    writable = os.access(root, os.W_OK) and not (
+                        mount_flags & getattr(os, "ST_RDONLY", 0)
+                    )
+                except OSError:
+                    writable = os.access(root, os.W_OK)
             payload.append({
                 "path": str(root),
                 "label": root.name or str(root),
-                "exists": root.is_dir(),
+                "exists": exists,
+                "writable": writable,
             })
         return payload
 
@@ -2400,6 +2414,89 @@ class Library:
             item = self._by_id.get(item_id)
             bundle = self._assets.get(item_id) or {}
             return item, bundle.get("poster"), bundle.get("backdrop")
+
+    def delete_item(self, item_id: str) -> dict[str, Any]:
+        """删除媒体目录中的视频文件，并向上清理因此变空的文件夹。
+
+        只接受当前扫描结果中的 item id，不接受客户端传入路径。删除前会重新
+        校验路径仍位于配置的媒体目录内，且目标是普通文件而不是符号链接。
+        """
+        with self._lock:
+            item = self._by_id.get(item_id)
+            if not item:
+                raise ApiError(404, "媒体项不存在")
+            item = dict(item)
+            roots = [root.resolve() for root in self.roots]
+            raw_root = item.get("root") or ""
+            raw_path = item.get("path") or ""
+            if not raw_root or not raw_path:
+                raise ApiError(400, "无法删除：媒体路径无效")
+            try:
+                root = Path(str(raw_root)).resolve()
+            except (OSError, RuntimeError):
+                raise ApiError(400, "无法删除：媒体目录无效")
+            if root not in roots:
+                raise ApiError(400, "无法删除：路径不在媒体目录内")
+            target = Path(str(raw_path))
+            if not target.name or target.name in {".", ".."}:
+                raise ApiError(400, "无法删除：文件路径无效")
+            try:
+                parent = target.parent.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise ApiError(404, "无法删除：视频所在目录已不存在")
+            if parent != root and root not in parent.parents:
+                raise ApiError(400, "无法删除：路径不在媒体目录内")
+            safe_target = parent / target.name
+
+        deleted = False
+        try:
+            target_stat = safe_target.lstat()
+        except FileNotFoundError:
+            target_stat = None
+        except OSError as exc:
+            raise ApiError(500, f"无法检查视频文件：{exc.strerror or exc}")
+        if target_stat is not None:
+            if stat_module.S_ISLNK(target_stat.st_mode):
+                raise ApiError(400, "无法删除符号链接")
+            if not stat_module.S_ISREG(target_stat.st_mode):
+                raise ApiError(400, "无法删除：目标不是普通文件")
+            try:
+                safe_target.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if exc.errno == errno.EROFS:
+                    raise ApiError(
+                        409,
+                        "无法删除：媒体目录是只读挂载。请去掉 /library 挂载的 :ro 并重建容器。",
+                    )
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    raise ApiError(403, "无法删除：程序用户没有该目录的删除权限。")
+                raise ApiError(500, f"删除文件失败：{exc.strerror or exc}")
+            else:
+                deleted = True
+
+        removed_folders: list[str] = []
+        cleanup_errors: list[str] = []
+        current = parent
+        while current != root and root in current.parents:
+            try:
+                current.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    cleanup_errors.append(str(current.relative_to(root)))
+                break
+            removed_folders.append(str(current.relative_to(root)))
+            current = current.parent
+
+        return {
+            "id": item.get("id") or item_id,
+            "title": item.get("title") or item.get("filename") or "",
+            "filename": item.get("filename") or "",
+            "deleted": deleted,
+            "removed_folders": removed_folders,
+            "cleanup_errors": cleanup_errors,
+        }
 
     # ---- 扫描实现 ----
     def _probe(self, path: str, stat: os.stat_result, cache: dict[str, tuple[tuple[int, int], dict[str, Any]]]) -> dict[str, Any]:
@@ -3734,6 +3831,34 @@ class Handler(BaseHTTPRequestHandler):
             app.playback.stop(match.group(1))
             self._send_json(200, {"ok": True})
             return
+        match = re.fullmatch(r"/api/item/([0-9a-f]{8,32})/delete", path)
+        if match:
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                raise ApiError(415, "删除请求需要 application/json")
+            if not body:
+                raise ApiError(400, "删除请求缺少确认信息")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "请求内容不是有效的 JSON")
+            if not isinstance(payload, dict) or payload.get("confirm") is not True:
+                raise ApiError(400, "删除请求需要确认")
+            result = app.library.delete_item(match.group(1))
+            try:
+                snapshot = app.library.request_scan()
+            except TimeoutError:
+                snapshot = app.library.snapshot()
+            removed = result.get("removed_folders") or []
+            _log(
+                f"删除视频：{result.get('title') or result.get('filename')}"
+                + ("（本地文件已删除）" if result.get("deleted") else "（本地文件原本不存在）")
+                + (f"；清理空文件夹 {len(removed)} 个" if removed else "")
+            )
+            if result.get("cleanup_errors"):
+                _log(f"清理空文件夹失败：{result['cleanup_errors']}")
+            self._send_json(200, {"ok": True, **result, "library": snapshot})
+            return
         if path == "/api/update":
             self._require_update_token()
             if app.is_restarting():
@@ -3856,7 +3981,7 @@ def _local_addresses() -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="L-VIDEO：只读监听本地媒体库，并通过浏览器播放（优先使用 GPU 硬件解码）。",
+        description="L-VIDEO：本地媒体库，支持详情页删除、浏览器播放与 GPU 硬件解码。",
     )
     parser.add_argument(
         "--root", action="append", default=[],
@@ -3959,7 +4084,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     _log(f"Web 界面：http://{config.host}:{config.port}/")
     for address in _local_addresses():
         _log(f"  LAN 访问：http://{address}:{config.port}/")
-    _log("只读模式，不会修改媒体文件。按 Ctrl+C 停止。")
+    _log("自动扫描只读；详情页手动删除会移除本地视频文件和空文件夹。按 Ctrl+C 停止。")
 
     stopping = threading.Event()
 

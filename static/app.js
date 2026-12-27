@@ -66,6 +66,9 @@
     eventSource: null,
     fallbackPolling: false,
     statusReturnFocus: null,
+    deleteTarget: null,
+    deleteBusy: false,
+    deleteReturnFocus: null,
     player: null,
     playSeq: 0,
     toastTimer: null,
@@ -85,6 +88,7 @@
       'detailPosterFallback', 'detailPoster', 'detailKicker', 'detailTitle',
       'detailOriginal', 'detailFacts', 'playPrimary', 'playPrimaryIcon',
       'playPrimaryText', 'qualityControl', 'qualitySelect',
+      'deletePrimary',
       'detailOverview', 'detailSpecs', 'detailPath', 'copyPath',
       'categoryLayer', 'categorySheet', 'categoryBack', 'categoryKicker',
       'categoryTitle', 'categorySummary', 'categoryBody', 'categoryEmpty',
@@ -98,6 +102,8 @@
       'playerLoading', 'playerLoadingTitle', 'playerLoadingSub', 'playerStart',
       'playerError', 'playerErrorTitle', 'playerErrorDetail', 'playerRetry',
       'playerErrorClose', 'playerBuffering', 'toast', 'toastText',
+      'deleteDialog', 'deleteDialogFile', 'deleteDialogHint', 'deleteDialogError',
+      'deleteCancel', 'deleteConfirm',
     ];
     for (const id of ids) {
       els[id] = document.getElementById(id);
@@ -801,6 +807,116 @@
     openDetail(item.id, card);
   }
 
+  function openDeleteDialog(item) {
+    if (!item || !els.deleteDialog || els.deleteDialog.open) return;
+    state.deleteTarget = item;
+    state.deleteBusy = false;
+    state.deleteReturnFocus = document.activeElement;
+    els.deleteDialogFile.textContent = item.relative_path || item.filename || '';
+    els.deleteDialogHint.hidden = !item.hardlinked;
+    els.deleteDialogError.hidden = true;
+    els.deleteDialogError.textContent = '';
+    syncDeleteDialogButtons();
+    els.deleteDialog.showModal();
+    syncBodyLock();
+    window.requestAnimationFrame(() => {
+      if (els.deleteDialog.open) els.deleteCancel.focus({ preventScroll: true });
+    });
+  }
+
+  function openDeleteForSelected() {
+    const item = state.selectedId ? findItem(state.selectedId) : null;
+    if (!item) {
+      showToast('媒体项已不存在');
+      return;
+    }
+    openDeleteDialog(item);
+  }
+
+  function syncDeleteDialogButtons() {
+    if (!els.deleteDialog) return;
+    const busy = state.deleteBusy;
+    els.deleteCancel.disabled = busy;
+    els.deleteConfirm.disabled = busy;
+    els.deleteConfirm.textContent = busy ? '正在删除…' : '永久删除';
+    els.deleteDialog.setAttribute('aria-busy', busy ? 'true' : 'false');
+  }
+
+  function closeDeleteDialog({ restoreFocus = true } = {}) {
+    if (!els.deleteDialog || !els.deleteDialog.open) {
+      state.deleteTarget = null;
+      return;
+    }
+    const returnFocus = state.deleteReturnFocus;
+    state.deleteTarget = null;
+    state.deleteBusy = false;
+    state.deleteReturnFocus = null;
+    syncDeleteDialogButtons();
+    els.deleteDialogError.hidden = true;
+    els.deleteDialogError.textContent = '';
+    els.deleteDialog.close();
+    syncBodyLock();
+    if (restoreFocus && returnFocus && returnFocus.isConnected) {
+      window.requestAnimationFrame(() => returnFocus.focus({ preventScroll: true }));
+    }
+  }
+
+  function focusAfterDelete() {
+    const top = topView();
+    if (top && top.type === 'category') {
+      els.categorySheet.focus({ preventScroll: true });
+      return;
+    }
+    if (top && top.type === 'detail') {
+      els.detailSheet.focus({ preventScroll: true });
+      return;
+    }
+    const firstCard = els.mediaGrid.querySelector('.media-card');
+    if (firstCard) firstCard.focus({ preventScroll: true });
+    else els.refreshBtn.focus({ preventScroll: true });
+  }
+
+  async function confirmDelete() {
+    const target = state.deleteTarget;
+    if (!target || state.deleteBusy) return;
+    state.deleteBusy = true;
+    els.deleteDialogError.hidden = true;
+    els.deleteDialogError.textContent = '';
+    syncDeleteDialogButtons();
+    try {
+      const result = await api(`/api/item/${target.id}/delete`, {
+        method: 'POST',
+        body: { confirm: true },
+        timeoutMs: 300000,
+      });
+      closeDeleteDialog({ restoreFocus: false });
+      if (result && result.library) {
+        applyScanPayload(result.library);
+      } else {
+        await manualRefresh();
+      }
+      const removed = result && Array.isArray(result.removed_folders) ? result.removed_folders.length : 0;
+      let message = result && result.deleted
+        ? (target.hardlinked ? '已移除当前库中的硬链接' : '已删除本地视频文件')
+        : '本地视频文件已不存在';
+      if (result && Array.isArray(result.cleanup_errors) && result.cleanup_errors.length) {
+        message += '；部分空文件夹未能清理';
+      } else if (removed > 0) {
+        message += `，并清理 ${removed} 个空文件夹`;
+      }
+      showToast(message);
+      window.requestAnimationFrame(focusAfterDelete);
+    } catch (error) {
+      state.deleteBusy = false;
+      syncDeleteDialogButtons();
+      els.deleteDialogError.textContent = error.message || '删除失败';
+      els.deleteDialogError.hidden = false;
+      window.requestAnimationFrame(() => {
+        if (els.deleteDialog.open) els.deleteCancel.focus({ preventScroll: true });
+      });
+    }
+  }
+
   function appendMetaParts(parent, item) {
     const parts = [];
     if (item.series_title) {
@@ -1210,6 +1326,10 @@
     for (const root of roots) {
       statusRow(librarySection, root.exists === false ? '目录不可用' : '监听目录', root.path || '—', true);
     }
+    if (roots.length > 0) {
+      const deletable = roots.every((root) => root.writable === true);
+      statusRow(librarySection, '详情页删除', deletable ? '可用' : '不可用（媒体目录只读挂载）');
+    }
     statusRow(
       librarySection,
       '文件监听',
@@ -1265,8 +1385,8 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.6.1'}`);
-    statusRow(appSection, '说明', '只读读取；不会重命名、移动或改写媒体文件');
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.7.0'}`);
+    statusRow(appSection, '说明', '扫描只读；可在详情页手动删除本地视频文件并清理空文件夹');
   }
 
   // ---- 播放器 ----
@@ -2192,7 +2312,9 @@
   // ---- 其他交互 ----
 
   function syncBodyLock() {
-    const locked = !els.categoryLayer.hidden
+    const deleteOpen = Boolean(els.deleteDialog && els.deleteDialog.open);
+    const locked = deleteOpen
+      || !els.categoryLayer.hidden
       || !els.detailLayer.hidden
       || !els.statusLayer.hidden
       || !els.playerLayer.hidden;
@@ -2202,8 +2324,8 @@
       if (node) node.inert = locked;
     }
     // 播放器打开时，详情页位于其下方，不应再接收键盘焦点。
-    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden;
-    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden;
+    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden || deleteOpen;
+    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden || deleteOpen;
     els.statusLayer.inert = playerOpen;
   }
 
@@ -2462,6 +2584,24 @@
     els.refreshBtn.addEventListener('click', () => void manualRefresh());
 
     els.playPrimary.addEventListener('click', () => startPlaybackFromDetail());
+    els.deletePrimary.addEventListener('click', openDeleteForSelected);
+    els.deleteCancel.addEventListener('click', () => closeDeleteDialog());
+    els.deleteConfirm.addEventListener('click', () => void confirmDelete());
+    els.deleteDialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      if (!state.deleteBusy) closeDeleteDialog();
+    });
+    els.deleteDialog.addEventListener('click', (event) => {
+      if (event.target === els.deleteDialog && !state.deleteBusy) closeDeleteDialog();
+    });
+    els.deleteDialog.addEventListener('close', () => {
+      state.deleteTarget = null;
+      state.deleteBusy = false;
+      state.deleteReturnFocus = null;
+      els.deleteDialogError.hidden = true;
+      els.deleteDialogError.textContent = '';
+      syncBodyLock();
+    });
     els.copyPath.addEventListener('click', async () => {
       try {
         await copyText(els.detailPath.textContent || '');
@@ -2614,6 +2754,13 @@
     });
 
     document.addEventListener('keydown', (event) => {
+      if (els.deleteDialog && els.deleteDialog.open) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          if (!state.deleteBusy) closeDeleteDialog();
+        }
+        return;
+      }
       if (!els.playerLayer.hidden) {
         if (event.key === 'Escape') {
           event.preventDefault();

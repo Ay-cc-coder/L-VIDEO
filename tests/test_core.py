@@ -614,5 +614,116 @@ class EntrypointTests(unittest.TestCase):
         self.assertNotIn('exec gosu "$PUID:$PGID"', script)
 
 
+@unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg 与 ffprobe")
+class DeleteTests(unittest.TestCase):
+    def test_delete_local_file_and_empty_parent_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            library_root = base / "library"
+            library_root.mkdir()
+            outside = base / "outside-source.mp4"
+            _make_video(outside)
+
+            empty_movie = library_root / "Movie Empty"
+            _make_video(empty_movie / "movie.mp4")
+            keep_movie = library_root / "Movie Keep"
+            _make_video(keep_movie / "keep.mp4")
+            (keep_movie / "readme.txt").write_text("keep", encoding="utf-8")
+            show_dir = library_root / "Show"
+            _make_video(show_dir / "Season 01" / "Show.S01E01.mkv")
+            linked_dir = library_root / "Linked"
+            _make_video(linked_dir / "linked.mp4")
+            os.unlink(linked_dir / "linked.mp4")
+            os.link(outside, linked_dir / "linked.mp4")
+            root_video = library_root / "RootMovie.mp4"
+            _make_video(root_video)
+
+            library = server.Library(
+                roots=[library_root.resolve()],
+                cache_dir=base / "cache",
+                nfo_reader=server.NfoReader(),
+                ffprobe=FFPROBE,
+            )
+            library.start()
+            try:
+                snapshot = _wait_snapshot(
+                    library,
+                    lambda value: value["count"] == 5 and not value["scanning"],
+                    timeout=15,
+                )
+                self.assertIsNone(snapshot["scan_error"])
+                self.assertTrue(snapshot["roots"][0]["writable"])
+                by_path = {
+                    pathlib.Path(item["path"]).resolve(): item
+                    for item in snapshot["items"]
+                }
+
+                result = library.delete_item(by_path[(empty_movie / "movie.mp4").resolve()]["id"])
+                self.assertTrue(result["deleted"])
+                self.assertIn("Movie Empty", result["removed_folders"])
+                self.assertFalse((empty_movie / "movie.mp4").exists())
+                self.assertFalse(empty_movie.exists())
+                self.assertTrue(library_root.exists())
+
+                result = library.delete_item(by_path[(keep_movie / "keep.mp4").resolve()]["id"])
+                self.assertTrue(result["deleted"])
+                self.assertEqual(result["removed_folders"], [])
+                self.assertFalse((keep_movie / "keep.mp4").exists())
+                self.assertTrue((keep_movie / "readme.txt").exists())
+                self.assertTrue(keep_movie.exists())
+
+                result = library.delete_item(by_path[(show_dir / "Season 01" / "Show.S01E01.mkv").resolve()]["id"])
+                self.assertTrue(result["deleted"])
+                self.assertIn("Show/Season 01", result["removed_folders"])
+                self.assertIn("Show", result["removed_folders"])
+                self.assertFalse(show_dir.exists())
+
+                result = library.delete_item(by_path[(linked_dir / "linked.mp4").resolve()]["id"])
+                self.assertTrue(result["deleted"])
+                self.assertFalse(linked_dir.exists())
+                self.assertTrue(outside.exists())
+
+                result = library.delete_item(by_path[root_video.resolve()]["id"])
+                self.assertTrue(result["deleted"])
+                self.assertTrue(library_root.exists())
+
+                snapshot = library.request_scan()
+                self.assertEqual(snapshot["count"], 0)
+                self.assertTrue(library_root.exists())
+
+                # 伪造路径不能被删除：必须仍位于媒体目录内。
+                outside_id = "deadbeefdeadbeef"
+                library._by_id[outside_id] = {
+                    "id": outside_id,
+                    "path": str(outside),
+                    "root": str(library_root.resolve()),
+                    "title": "Outside",
+                    "filename": outside.name,
+                }
+                with self.assertRaises(server.ApiError) as raised:
+                    library.delete_item(outside_id)
+                self.assertEqual(raised.exception.status, 400)
+                self.assertTrue(outside.exists())
+
+                # 扫描器不会收录符号链接，即使伪造 item 也不能通过删除接口删除链接目标。
+                link_path = library_root / "evil-link.mp4"
+                os.symlink(outside, link_path)
+                link_id = "beefbeefbeefbeef"
+                library._by_id[link_id] = {
+                    "id": link_id,
+                    "path": str(link_path),
+                    "root": str(library_root.resolve()),
+                    "title": "Link",
+                    "filename": link_path.name,
+                }
+                with self.assertRaises(server.ApiError) as raised:
+                    library.delete_item(link_id)
+                self.assertEqual(raised.exception.status, 400)
+                self.assertTrue(link_path.exists())
+                self.assertTrue(outside.exists())
+            finally:
+                library.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
