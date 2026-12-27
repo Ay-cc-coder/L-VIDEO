@@ -119,6 +119,8 @@ MDC 必须挂载整个父目录，不能把源目录和目标目录分别挂成�
 
 L-VIDEO 的 `/library` 挂载需要可写（不能带 `:ro`），否则详情页删除会提示媒体目录是只读挂载。删除只作用于 L-VIDEO 挂载的输出目录；如果文件是 MDC 创建的硬链接，MDC 源目录里的文件和其他硬链接不受影响。
 
+> 重要：MDC 网页设置里的“默认刮削整理目标路径”（`target_folder`）必须是 `/media/library`。如果保留默认 `/app`，`/app` 位于容器 overlay 根文件系统，而 `/media` 是单独的 btrfs 挂载，硬链接视频时会报 `Invalid cross-device link (os error 18)`。这不是 YAML 挂载的问题。
+
 构建时 Docker 会直接从 GitHub `main` 获取 `Dockerfile` 和服务端代码，不需要先在 NAS 上 clone 源码；仓库需要是公开的。把本仓库的 `docker-compose.yml` 和 `.env.example` 放到部署目录后执行：
 
 ```bash

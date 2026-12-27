@@ -80,6 +80,7 @@ services:
       # 如果要沿用现有 MDC 配置，把 MDC_CONFIG_DIR 指向原来的 mdc 配置目录。
       - "${MDC_CONFIG_DIR:-./mdc}:/config"
       # 必须挂父目录，不能分别挂源目录和目标目录，否则硬链接会报 EXDEV。
+      # MDC 网页里的“默认刮削整理目标路径”要设为 /media/library，不能保留默认 /app。
       - "${MEDIA_PARENT:-/vol1/1000/media}:/media"
     environment:
       TZ: Asia/Shanghai
