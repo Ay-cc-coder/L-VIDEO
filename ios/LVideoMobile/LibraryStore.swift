@@ -38,6 +38,7 @@ final class LibraryStore: ObservableObject {
                 self.items = response.items
                 self.scanError = response.scanError
                 self.errorMessage = nil
+                self.prefetchImages(response.items)
             case .failure(let error):
                 self.errorMessage = error.localizedDescription
             }
@@ -83,5 +84,20 @@ final class LibraryStore: ObservableObject {
 
     func absoluteURL(_ path: String?) -> URL? {
         client.resolveURL(path)
+    }
+
+    private func prefetchImages(_ items: [MediaItem]) {
+        var urls: [URL] = []
+        urls.reserveCapacity(items.count * 2)
+        for item in items {
+            if let poster = client.resolveURL(item.posterUrl) {
+                urls.append(poster)
+            }
+            if let backdrop = client.resolveURL(item.backdropUrl) {
+                urls.append(backdrop)
+            }
+        }
+        guard !urls.isEmpty else { return }
+        ImageLoader.shared.prefetch(urls: urls)
     }
 }

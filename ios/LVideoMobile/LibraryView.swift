@@ -1,10 +1,12 @@
 import SwiftUI
 import Foundation
 import UIKit
+import Combine
 
 struct LibraryView: View {
     @StateObject private var store = LibraryStore()
     @State private var query = ""
+    @State private var selectedCategory: String?
     @State private var detailItem: MediaItem?
     @State private var deleteCandidate: MediaItem?
     @State private var showSettings = false
@@ -14,10 +16,29 @@ struct LibraryView: View {
         GridItem(.adaptive(minimum: 148), spacing: 16, alignment: .top)
     ]
 
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !trimmedQuery.isEmpty
+    }
+
+    private var continueItems: [MediaItem] {
+        store.items
+            .filter { $0.resumableProgress != nil }
+            .sorted {
+                ($0.resumableProgress?.updatedAt ?? 0) > ($1.resumableProgress?.updatedAt ?? 0)
+            }
+    }
+
     private var filteredItems: [MediaItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return store.items }
-        return store.items.filter { item in
+        var items = store.items
+        if let selectedCategory = selectedCategory {
+            items = items.filter { $0.categoryName == selectedCategory }
+        }
+        guard !trimmedQuery.isEmpty else { return items }
+        return items.filter { item in
             let fields = [
                 item.displayTitle,
                 item.filename,
@@ -25,48 +46,46 @@ struct LibraryView: View {
                 item.seriesTitle ?? "",
                 item.episodeCode ?? ""
             ]
-            return fields.contains { $0.localizedCaseInsensitiveContains(trimmed) }
+            return fields.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
         }
+    }
+
+    private var categories: [MediaCategory] {
+        var counts: [String: Int] = [:]
+        for item in store.items {
+            counts[item.categoryName, default: 0] += 1
+        }
+        return counts.map { MediaCategory(name: $0.key, count: $0.value) }
+            .sorted {
+                if $0.count != $1.count { return $0.count > $1.count }
+                return $0.name.localizedCompare($1.name) == .orderedAscending
+            }
     }
 
     var body: some View {
         NavigationView {
             ZStack {
                 Color(UIColor.systemGroupedBackground).ignoresSafeArea()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        searchBar
-                        if let error = store.errorMessage {
-                            errorBanner(error)
+                VStack(spacing: 0) {
+                    topHeader
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if !isSearching && !continueItems.isEmpty {
+                                continueSection
+                            }
+                            searchBar
+                            if let error = store.errorMessage {
+                                errorBanner(error)
+                            }
+                            libraryContent
                         }
-                        libraryContent
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 28)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 28)
                 }
             }
-            .navigationTitle("L-VIDEO")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("服务器设置")
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        store.refresh()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(store.isLoading)
-                    .accessibilityLabel("刷新媒体库")
-                }
-            }
+            .navigationBarHidden(true)
             .onAppear {
                 if store.items.isEmpty {
                     store.load()
@@ -76,6 +95,9 @@ struct LibraryView: View {
             .onDisappear {
                 refreshTimer?.invalidate()
                 refreshTimer = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                store.silentRefresh()
             }
             .sheet(item: $detailItem) { item in
                 DetailView(item: item, store: store)
@@ -96,6 +118,39 @@ struct LibraryView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .accentColor(Color(red: 0.68, green: 0.47, blue: 0.10))
+    }
+
+    private var topHeader: some View {
+        HStack(spacing: 12) {
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel("服务器设置")
+
+            Spacer()
+
+            Text("L-VIDEO")
+                .font(.headline)
+                .foregroundColor(.primary)
+
+            Spacer()
+
+            Button {
+                store.refresh()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(width: 32, height: 32)
+            }
+            .disabled(store.isLoading)
+            .accessibilityLabel("刷新媒体库")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(Color(UIColor.systemGroupedBackground))
     }
 
     private var searchBar: some View {
@@ -119,6 +174,31 @@ struct LibraryView: View {
         .padding(.vertical, 10)
         .background(Color(UIColor.secondarySystemBackground))
         .cornerRadius(12)
+    }
+
+    private var continueSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("继续播放")
+                    .font(.title3.weight(.bold))
+                Spacer()
+                Text("左右滑动")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(continueItems) { item in
+                        ContinueCard(
+                            item: item,
+                            imageURL: store.absoluteURL(item.backdropUrl) ?? store.absoluteURL(item.posterUrl),
+                            onPlay: { play(item) }
+                        )
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+        }
     }
 
     @ViewBuilder
@@ -149,38 +229,97 @@ struct LibraryView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 70)
-        } else if filteredItems.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 30))
-                    .foregroundColor(.secondary)
-                Text("没有匹配的视频")
-                    .font(.headline)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 70)
         } else {
-            HStack {
-                Text("共 \(filteredItems.count) 个视频")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                Spacer()
-                if store.isLoading {
-                    ProgressView()
+            mediaHeader
+            categoryBar
+            if filteredItems.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 30))
+                        .foregroundColor(.secondary)
+                    Text(isSearching ? "没有匹配的视频" : "这个分类还没有视频")
+                        .font(.headline)
                 }
-            }
-            LazyVGrid(columns: columns, spacing: 22) {
-                ForEach(filteredItems) { item in
-                    MediaCard(
-                        item: item,
-                        posterURL: store.absoluteURL(item.posterUrl),
-                        onPlay: { play(item) },
-                        onDetail: { detailItem = item },
-                        onDelete: { deleteCandidate = item }
-                    )
+                .frame(maxWidth: .infinity)
+                .padding(.top, 60)
+            } else {
+                LazyVGrid(columns: columns, spacing: 22) {
+                    ForEach(filteredItems) { item in
+                        MediaCard(
+                            item: item,
+                            posterURL: store.absoluteURL(item.posterUrl),
+                            onPlay: { play(item) },
+                            onDetail: { detailItem = item },
+                            onDelete: { deleteCandidate = item }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    private var mediaHeader: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(isSearching ? "搜索结果" : "媒体库")
+                .font(.title3.weight(.bold))
+            Spacer()
+            if store.isLoading {
+                ProgressView()
+            } else {
+                Text("共 \(filteredItems.count) 个视频")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private var categoryBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryChip(
+                    title: "全部",
+                    count: store.items.count,
+                    active: selectedCategory == nil
+                ) {
+                    selectedCategory = nil
+                }
+                ForEach(categories) { category in
+                    categoryChip(
+                        title: category.name,
+                        count: category.count,
+                        active: selectedCategory == category.name
+                    ) {
+                        selectedCategory = selectedCategory == category.name ? nil : category.name
+                    }
+                }
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func categoryChip(
+        title: String,
+        count: Int,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.75)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundColor(active ? .white : .primary)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(active ? Color.accentColor : Color(UIColor.secondarySystemBackground))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel("\(title)，\(count) 个视频")
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -211,7 +350,11 @@ struct LibraryView: View {
             store.errorMessage = "该文件无法识别视频流"
             return
         }
-        PlaybackLauncher.play(item, client: store.client)
+        PlaybackLauncher.play(item, client: store.client) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                store.refresh()
+            }
+        }
     }
 
     private func delete(_ item: MediaItem) {
@@ -229,6 +372,82 @@ struct LibraryView: View {
         }
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
+    }
+}
+
+private struct MediaCategory: Identifiable {
+    let name: String
+    let count: Int
+
+    var id: String { name }
+}
+
+private struct ContinueCard: View {
+    let item: MediaItem
+    let imageURL: URL?
+    let onPlay: () -> Void
+
+    private let width: CGFloat = 220
+    private let imageHeight: CGFloat = 124
+
+    var body: some View {
+        Button(action: onPlay) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .bottom) {
+                    Color.clear
+                        .frame(width: width, height: imageHeight)
+                        .overlay(
+                            RemoteImage(url: imageURL)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        )
+                        .clipped()
+                    LinearGradient(
+                        gradient: Gradient(colors: [.clear, .black.opacity(0.55)]),
+                        startPoint: .center,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 50)
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.28))
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: max(4, proxy.size.width * item.resumeFraction))
+                        }
+                    }
+                    .frame(height: 4)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 10)
+                }
+                .frame(width: width, height: imageHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                Text(item.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(width: width, alignment: .leading)
+
+                if let progress = item.resumableProgress {
+                    Text(progressSummary(progress))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .frame(width: width, alignment: .leading)
+                }
+            }
+            .frame(width: width, alignment: .leading)
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    private func progressSummary(_ progress: PlaybackProgress) -> String {
+        if let remaining = item.resumeRemaining {
+            return "已看 \(formatDuration(progress.position)) · 剩余 \(formatDuration(remaining))"
+        }
+        return "已看 \(formatDuration(progress.position))"
     }
 }
 
@@ -255,23 +474,37 @@ private struct MediaCard: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                     }
+                    if item.resumableProgress != nil {
+                        ProgressView(value: item.resumeFraction)
+                            .progressViewStyle(LinearProgressViewStyle(tint: Color.accentColor))
+                            .frame(height: 3)
+                            .padding(.top, 1)
+                            .accessibilityLabel("继续观看进度")
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(PlainButtonStyle())
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var poster: some View {
         ZStack(alignment: .bottomTrailing) {
             Button(action: onPlay) {
-                RemoteImage(url: posterURL)
+                Color.clear
                     .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    .overlay(
+                        RemoteImage(url: posterURL)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    )
+                    .clipped()
                     .overlay(resolutionBadge, alignment: .topLeading)
                     .overlay(formatBadge, alignment: .bottomLeading)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
             }
             .buttonStyle(PlainButtonStyle())
+            .frame(maxWidth: .infinity)
 
             Menu {
                 Button {
@@ -302,6 +535,7 @@ private struct MediaCard: View {
             .padding(8)
             .accessibilityLabel("更多操作：\(item.displayTitle)")
         }
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder

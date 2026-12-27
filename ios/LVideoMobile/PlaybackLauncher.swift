@@ -1,7 +1,11 @@
 import UIKit
 
 enum PlaybackLauncher {
-    static func play(_ item: MediaItem, client: APIClient) {
+    static func play(
+        _ item: MediaItem,
+        client: APIClient,
+        onDismiss: (() -> Void)? = nil
+    ) {
         guard item.isPlayable else { return }
         let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? true
         let model = PlayerModel(
@@ -10,7 +14,7 @@ enum PlaybackLauncher {
             initialQuality: initialQuality(for: item, alwaysTranscode: alwaysTranscode),
             allowDirectPlay: !alwaysTranscode
         )
-        let controller = PlayerHostingController(model: model)
+        let controller = PlayerHostingController(model: model, onDismiss: onDismiss)
         DispatchQueue.main.async {
             guard let top = UIApplication.shared.lvideoTopViewController else { return }
             top.present(controller, animated: true)

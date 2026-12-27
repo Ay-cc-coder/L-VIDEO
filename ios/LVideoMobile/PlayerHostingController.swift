@@ -4,11 +4,13 @@ import Combine
 
 final class PlayerHostingController: UIHostingController<PlayerScreen> {
     private let model: PlayerModel
+    private let onDismiss: (() -> Void)?
     private var cancellables = Set<AnyCancellable>()
     private var isClosing = false
 
-    init(model: PlayerModel) {
+    init(model: PlayerModel, onDismiss: (() -> Void)? = nil) {
         self.model = model
+        self.onDismiss = onDismiss
         super.init(rootView: PlayerScreen(model: model))
         modalPresentationStyle = .fullScreen
         modalPresentationCapturesStatusBarAppearance = true
@@ -60,14 +62,16 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
             model.stop()
             model.isFullscreen = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.dismiss(animated: true) {
+                self?.dismiss(animated: true) { [weak self] in
                     Self.forcePortrait(in: scene)
+                    self?.onDismiss?()
                 }
             }
         } else {
             model.stop()
-            dismiss(animated: true) {
+            dismiss(animated: true) { [weak self] in
                 Self.forcePortrait(in: scene)
+                self?.onDismiss?()
             }
         }
     }

@@ -48,6 +48,14 @@ struct MediaItem: Decodable, Identifiable {
     var canDirectPlay: Bool { directPlayable == true }
     var isIso: Bool { iso == true }
 
+    /// 媒体目录的第一层文件夹作为分类，根目录文件归入“未分类”。
+    var categoryName: String {
+        let normalized = (relativePath ?? "").replacingOccurrences(of: "\\", with: "/")
+        let parts = normalized.split(separator: "/", omittingEmptySubsequences: true)
+        guard let first = parts.first, parts.count > 1 else { return "未分类" }
+        return String(first)
+    }
+
     var video: VideoInfo? { media?.video }
     var audio: AudioInfo? { media?.audio }
 
@@ -71,6 +79,37 @@ struct MediaItem: Decodable, Identifiable {
         if let duration = media?.duration, duration > 0 { parts.append(formatDuration(duration)) }
         if let resolution = resolutionText { parts.append(resolution) }
         return parts.joined(separator: " · ")
+    }
+}
+
+extension MediaItem {
+    /// 与播放器一致：至少看过 3 秒，且没有接近结尾。
+    var resumableProgress: PlaybackProgress? {
+        guard let progress = progress, progress.finished != true else { return nil }
+        let position = max(0, progress.position)
+        let total = progress.duration > 0 ? progress.duration : max(0, media?.duration ?? 0)
+        guard position >= 3 else { return nil }
+        if total > 0 && (
+            position / total >= 0.95
+            || (total > 10 && position >= total - 5)
+        ) {
+            return nil
+        }
+        return progress
+    }
+
+    var resumeFraction: Double {
+        guard let progress = resumableProgress else { return 0 }
+        let total = progress.duration > 0 ? progress.duration : max(0, media?.duration ?? 0)
+        guard total > 0 else { return 0 }
+        return min(1, max(0, progress.position / total))
+    }
+
+    var resumeRemaining: Double? {
+        guard let progress = resumableProgress else { return nil }
+        let total = progress.duration > 0 ? progress.duration : max(0, media?.duration ?? 0)
+        guard total > 0 else { return nil }
+        return max(0, total - progress.position)
     }
 }
 

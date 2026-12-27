@@ -99,7 +99,7 @@ jobs:
           else
             gh release create "$TAG" "$ASSET" \
               --title "L-VIDEO iOS ${VERSION}（未签名 IPA）" \
-              --notes "原生 L-VIDEO iOS 客户端（iOS 14+），使用自定义 AVPlayer 界面；全屏按钮主动请求横屏，退出后强制恢复竖屏，支持服务器同步续播；默认始终由服务器转码，播放信息中会显示客户端解码方式。默认连接 http://192.168.5.221:18888/，可在 App 内左上角齿轮修改。适用于越狱设备的未签名 IPA；可用 AppSync Unified / Filza 或 TrollStore 等安装。"
+              --notes "原生 L-VIDEO iOS 客户端（iOS 14+），使用自定义 AVPlayer 界面；全屏按钮主动请求横屏，退出后强制恢复竖屏，支持服务器同步续播；顶部继续播放、按文件夹分类的海报墙和图片预取；默认始终由服务器转码。默认连接 http://192.168.5.221:18888/，可在 App 内左上角齿轮修改。适用于越狱设备的未签名 IPA；可用 AppSync Unified / Filza 或 TrollStore 等安装。"
           fi
 
       - name: Clean failure log release

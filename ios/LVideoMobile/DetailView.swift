@@ -130,7 +130,11 @@ struct DetailView: View {
     private var actions: some View {
         VStack(spacing: 10) {
             Button {
-                PlaybackLauncher.play(item, client: store.client)
+                PlaybackLauncher.play(item, client: store.client) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        store.refresh()
+                    }
+                }
             } label: {
                 Label("播放", systemImage: "play.fill")
                     .font(.headline)
