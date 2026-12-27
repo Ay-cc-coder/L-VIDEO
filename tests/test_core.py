@@ -614,6 +614,20 @@ class EntrypointTests(unittest.TestCase):
         self.assertNotIn('exec gosu "$PUID:$PGID"', script)
 
 
+class IsoSupportTests(unittest.TestCase):
+    def test_iso_uses_bluray_protocol_and_forces_transcode(self) -> None:
+        self.assertIn(".iso", server.VIDEO_EXTS)
+        self.assertEqual(server._media_input_url("/tmp/movie.iso"), "bluray:/tmp/movie.iso")
+        self.assertEqual(server._media_input_url("/tmp/movie.ISO"), "bluray:/tmp/movie.ISO")
+        self.assertEqual(server._media_input_url("/tmp/movie.mkv"), "/tmp/movie.mkv")
+        self.assertFalse(
+            server._direct_playable(
+                ".iso",
+                {"video": {"codec": "h264", "bit_depth": 8}, "audio": {"codec": "aac"}},
+            )
+        )
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg 与 ffprobe")
 class DeleteTests(unittest.TestCase):
     def test_delete_local_file_and_empty_parent_folders(self) -> None:

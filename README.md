@@ -11,13 +11,14 @@
 - 卡片中央的播放按钮直接开始播放；原画兼容的格式走浏览器直连，不兼容的格式自动转码；
 - 详情页的时长、分辨率、编码、音频、年份、评分、类型等标签可点击，打开同分类列表；左上角返回回到上一个详情；
 - 详情页支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；不删除同目录的 NFO、海报、字幕等其他文件；
+- 支持未加密的 Blu-ray ISO 原盘：扫描 `.iso`，自动选择主播放列表并转码为 HLS；不能原画直连，AACS/BD+ 加密、DVD ISO 和蓝光菜单不支持；
 - 读取显示矩阵/旋转元数据；竖屏视频在宽屏窗口中自动切换为竖向播放器，HLS 转码目标尺寸也按旋转后的显示尺寸计算；带旋转元数据的视频使用 CPU 转码以避免硬件帧跳过旋转，原画直连仍由浏览器处理旋转；
 - Docker 部署配置好更新口令后，页面顶部提供远程更新按钮，可从 GitHub 拉取最新应用代码，不需要每次手动拉取仓库；
 - Docker Compose 的构建上下文直接指向 GitHub `main`；重新构建即可拉取最新代码，不需要在 NAS 上 clone 源码或修改版本号；
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 
-版本：`0.7.0`
+版本：`0.8.0`
 
 ## 界面预览
 
@@ -135,7 +136,7 @@ docker compose up -d --build
 - 如果之前运行的是 `emby-mdc`，请先停掉旧 compose，否则 `container_name: mdc` 会冲突。
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
-- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA 与 h264_nvenc / h264_vaapi / h264_qsv；CPU 转码始终可用。
+- 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA、h264_nvenc / h264_vaapi / h264_qsv 与 libbluray；CPU 转码始终可用。
 - 容器启动时会自动读取 `/dev/dri` 和 `/dev/nvidia*` 设备节点所属的组并加入运行用户，`VIDEO_GID` / `RENDER_GID` 只是兜底值。NVIDIA 硬解还需要宿主机配置 `nvidia-container-toolkit`，并在 compose 里启用 `runtime: nvidia` 及 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器出现 `/dev/nvidia0`。
 - 修改 `docker-entrypoint.sh`、`Dockerfile` 或系统依赖后必须重新构建镜像；页面上的“更新”按钮只更新 `server.py` 和 `static/`，不会更新容器启动脚本。
 - 从 0.6.x 升级到 0.7.0 时，请把本地 compose 的 `:/library:ro` 改为 `:/library`；页面“更新”按钮只更新程序代码，不会修改宿主机的挂载配置。
@@ -329,7 +330,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、Blu-ray ISO 输入协议，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -358,5 +359,6 @@ python3 -m unittest discover -s tests -v
 - 转码输出音频统一为 AAC 立体声；HDR 暂未做色调映射，HDR 视频转码后颜色可能偏淡；
 - 转码播放时跳到尚未生成的位置需要重新启动 FFmpeg，因此会有短暂缓冲；`start` 的精度受关键帧和封装影响；
 - 没有用户系统；只适合在可信局域网内自用；
+- Blu-ray ISO 只能通过 FFmpeg/libbluray 读取未加密的主播放列表，不能使用原画直连；带 AACS/BD+ 保护、DVD-Video ISO、UHD 原盘和菜单导航不支持；
 - inotify 的 watch 数量有系统上限；如果目录树过大导致无法监听，状态面板会提示并切到备用轮询；
 - 暂未打包为 FNOS 应用中心安装包或系统服务，需要手动运行或自行配置守护进程。

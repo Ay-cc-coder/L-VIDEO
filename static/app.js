@@ -1385,18 +1385,22 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.7.0'}`);
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.8.0'}`);
     statusRow(appSection, '说明', '扫描只读；可在详情页手动删除本地视频文件并清理空文件夹');
   }
 
   // ---- 播放器 ----
+
+  function isIsoItem(item) {
+    return Boolean(item && (item.iso || /\.iso$/i.test(item.filename || item.path || '')));
+  }
 
   function startPlaybackFromDetail() {
     if (!state.selectedId) return;
     const item = findItem(state.selectedId);
     if (!item || !item.playable) return;
     const quality = els.qualitySelect.value || 'original';
-    const mode = quality === 'original' ? 'direct' : 'transcode';
+    const mode = quality === 'original' && !isIsoItem(item) ? 'direct' : 'transcode';
     openPlayer(item, mode, quality);
   }
 
@@ -2042,7 +2046,7 @@
     }
     const target = playerDisplayTime(player);
     const resume = !els.playerVideo.paused && !els.playerVideo.ended;
-    const mode = quality === 'original' ? 'direct' : 'transcode';
+    const mode = quality === 'original' && !isIsoItem(player.item) ? 'direct' : 'transcode';
     player.quality = quality;
     player.mode = mode;
     player.resumeAfterLoad = resume;

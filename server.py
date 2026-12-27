@@ -50,14 +50,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
 VIDEO_EXTS = {
     ".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
     ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob", ".rmvb", ".rm",
-    ".3gp", ".3g2", ".ogv", ".f4v", ".divx", ".asf", ".mxf",
+    ".3gp", ".3g2", ".ogv", ".f4v", ".divx", ".asf", ".mxf", ".iso",
 }
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif"}
@@ -818,14 +818,26 @@ def _channel_label(channels: Optional[int], layout: Optional[str]) -> str:
     return layout or ""
 
 
+def _is_iso(path: str) -> bool:
+    return Path(path).suffix.lower() == ".iso"
+
+
+def _media_input_url(path: str) -> str:
+    """FFmpeg/libbluray 读取 Blu-ray ISO 时需要 bluray: 协议前缀。"""
+    return "bluray:" + path if _is_iso(path) else path
+
+
 def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int) -> dict[str, Any]:
     cmd = [
         ffprobe, "-v", "error", "-print_format", "json",
-        "-show_format", "-show_streams", path,
+        "-show_format", "-show_streams", _media_input_url(path),
     ]
     code, stdout, stderr = _run_command(cmd, timeout=60)
     if code != 0:
-        raise MediaProbeError(_process_tail(stderr, f"ffprobe 退出码 {code}"))
+        message = _process_tail(stderr, f"ffprobe 退出码 {code}")
+        if _is_iso(path):
+            message = "Blu-ray ISO 读取失败（需要未加密、含主播放列表的 Blu-ray ISO，且 FFmpeg 支持 libbluray）：" + message
+        raise MediaProbeError(message)
     try:
         data = json.loads(stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -925,7 +937,7 @@ def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int
         "format_name": fmt.get("format_name"),
         "duration": duration,
         "bit_rate": _safe_int(fmt.get("bit_rate")),
-        "size": _safe_int(fmt.get("size")) or fallback_size,
+        "size": fallback_size if _is_iso(path) else (_safe_int(fmt.get("size")) or fallback_size),
         "unreadable": False,
         "error": None,
         "video": video,
@@ -1438,7 +1450,7 @@ class PlaybackManager:
             ]
         if start > 0.001:
             cmd += ["-ss", f"{start:.3f}"]
-        cmd += ["-i", item["path"]]
+        cmd += ["-i", _media_input_url(item["path"])]
         cmd += ["-map", f"0:{video_index}"]
         if audio and _safe_int(audio.get("index")) is not None:
             cmd += ["-map", f"0:{_safe_int(audio.get('index'))}"]
@@ -1636,6 +1648,8 @@ class PlaybackManager:
             raise ApiError(400, f"不支持的播放模式：{mode}")
         if quality not in ("auto", "original", "1080", "720", "480"):
             quality = "auto"
+        if item.get("iso") and mode == "direct":
+            raise ApiError(400, "ISO 原盘不能原画直连，请使用转码播放")
         duration = _safe_float(((item.get("media") or {}).get("duration")))
         try:
             start = max(0.0, float(start or 0.0))
@@ -2680,6 +2694,7 @@ class Library:
             "link_count": stat.st_nlink,
             "added_at": stat.st_ctime,
             "modified_at": stat.st_mtime,
+            "iso": _is_iso(video_path),
             "direct_playable": False,
             "playable": False,
             "media": media,
@@ -2932,6 +2947,7 @@ class Library:
             "link_count": stat.st_nlink,
             "added_at": stat.st_ctime,
             "modified_at": stat.st_mtime,
+            "iso": extension == ".iso",
             "direct_playable": direct_playable,
             "playable": playable,
             "media": media,
@@ -3450,6 +3466,7 @@ class App:
         base = [
             self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         ]
+        input_url = _media_input_url(str(asset.get("path") or ""))
         if kind == "embedded":
             embedded = asset.get("embedded") or {}
             index = _safe_int(embedded.get("index"))
@@ -3457,7 +3474,7 @@ class App:
                 return False
             if embedded.get("kind") == "attachment":
                 cmd = base + [
-                    "-i", asset["path"],
+                    "-i", input_url,
                     "-map", f"0:{index}",
                     "-frames:v", "1",
                     "-c:v", "mjpeg", "-q:v", "2",
@@ -3465,7 +3482,7 @@ class App:
                 ]
             else:
                 cmd = base + [
-                    "-i", asset["path"],
+                    "-i", input_url,
                     "-map", f"0:{index}",
                     "-frames:v", "1",
                     "-vf", "scale=1280:-2",
@@ -3491,7 +3508,7 @@ class App:
             for seek in attempts:
                 cmd = base + [
                     "-ss", f"{seek:.3f}",
-                    "-i", asset["path"],
+                    "-i", input_url,
                     "-map", f"0:{video_index}",
                     "-frames:v", "1",
                     "-vf", "scale=1280:-2",
@@ -3937,6 +3954,8 @@ class Handler(BaseHTTPRequestHandler):
         path = Path(item["path"])
         if not path.is_file():
             raise ApiError(404, "视频文件不存在")
+        if _is_iso(item.get("path") or ""):
+            raise ApiError(400, "ISO 原盘不能直接从浏览器播放，请使用转码播放")
         content_type = VIDEO_MIME.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         self._serve_file(path, content_type, "no-store", support_ranges=True, etag=False)
 
