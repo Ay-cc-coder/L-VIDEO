@@ -441,14 +441,10 @@ private struct ScrubberView: View {
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.28))
+                    .frame(height: 4)
                 Capsule()
                     .fill(Color.white)
-                    .frame(width: max(6, width * fraction))
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 18, height: 18)
-                    .offset(x: max(0, min(width - 18, width * fraction - 9)))
-                    .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                    .frame(width: max(6, width * fraction), height: 4)
             }
             .frame(height: 24)
             .contentShape(Rectangle())

@@ -34,8 +34,13 @@ final class PlayerHostingController: UIHostingController<PlayerScreen> {
         model.$isFullscreen
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] fullscreen in
-                self?.applyOrientation(fullscreen: fullscreen)
+            .sink { [weak self] _ in
+                // @Published 在属性真正写入前发出；等当前主线程轮次结束后
+                // 再读取 isFullscreen，避免拿到旧的 supportedInterfaceOrientations。
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.applyOrientation(fullscreen: self.model.isFullscreen)
+                }
             }
             .store(in: &cancellables)
     }

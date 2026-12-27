@@ -276,7 +276,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
 - 仓库的 `ios/` 目录包含一个原生 Swift 客户端，直接调用 L-VIDEO API 并使用自定义 AVPlayer 播放器，不再使用 WebView。GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
-  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.1`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏底部控制条，左右滑动画面或进度条即可跳转，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.2`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏底部控制条，左右滑动画面或进度条即可跳转，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。
 - 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；退出播放器后会强制恢复竖屏。播放界面使用 App 自己的控制条，不调用系统默认播放器。
 - 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 

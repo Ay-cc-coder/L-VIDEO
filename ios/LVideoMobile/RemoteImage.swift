@@ -49,7 +49,7 @@ final class ImageLoader {
         lock.unlock()
 
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
-        request.setValue("LVideoMobile/0.3.1", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.3.2", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
             guard let self = self else { return }
             let image = data.flatMap { ImageLoader.downsample($0, maxPixel: maxPixel) }
