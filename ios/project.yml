@@ -1,0 +1,38 @@
+name: LVideoMobile
+options:
+  deploymentTarget:
+    iOS: "12.0"
+  createIntermediateGroups: true
+targets:
+  LVideoMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: LVideoMobile
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.fn.lvideo.mobile
+        PRODUCT_NAME: LVideoMobile
+        INFOPLIST_FILE: LVideoMobile/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: "NO"
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: "YES"
+schemes:
+  LVideoMobile:
+    build:
+      targets:
+        LVideoMobile: all
+    run:
+      config: Debug
+    archive:
+      config: Release

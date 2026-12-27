@@ -1,0 +1,79 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned app
+        run: |
+          set -euo pipefail
+          cd ios
+          xcodegen generate
+          xcodebuild \
+            -project LVideoMobile.xcodeproj \
+            -scheme LVideoMobile \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          cd ios
+          APP="build/Build/Products/Release-iphoneos/LVideoMobile.app"
+          if [ ! -d "$APP" ]; then
+            echo "App build output not found: $APP"
+            ls -R build/Build/Products || true
+            exit 1
+          fi
+          rm -rf package
+          mkdir -p package/Payload
+          cp -R "$APP" package/Payload/
+          (cd package && zip -qry ../LVideoMobile-unsigned.ipa Payload)
+          unzip -l LVideoMobile-unsigned.ipa | head -20
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LVideoMobile-unsigned-ipa
+          path: ios/LVideoMobile-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd ios
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/Build/Products/Release-iphoneos/LVideoMobile.app/Info.plist)
+          TAG="ios-v${VERSION}"
+          ASSET="LVideoMobile-unsigned.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "L-VIDEO iOS ${VERSION}（未签名 IPA）" \
+              --notes "适用于越狱设备的未签名 IPA。默认连接 http://192.168.5.221:18888/，可在 App 内右上角“服务器”修改地址。安装方式：AppSync Unified / Filza 等支持安装未签名 IPA 的工具。"
+          fi

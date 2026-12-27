@@ -18,6 +18,7 @@
 - Docker Compose 的构建上下文直接指向 GitHub `main`；重新构建即可拉取最新代码，不需要在 NAS 上 clone 源码或修改版本号；
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
+- 提供 iOS WebView 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
 版本：`0.9.0`
 
@@ -273,7 +274,9 @@ sudo usermod -aG video,render <运行本程序的用户>
 
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
-- 真正的 IPA 必须由 macOS + Xcode / iOS SDK 编译，并由 Apple 证书或安装工具重签；这个项目运行在 FNOS 的 Linux 容器里，不能在当前环境生成 IPA。
+- 仓库的 `ios/` 目录包含一个原生 WebView 客户端，GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.1.0`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内右上角“服务器”可修改地址；目标系统 iOS 12.0 及以上，适用于越狱设备；网页端完整功能建议 iOS 15.4 及以上。
+- 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 
 ## 运行状态与排查
 

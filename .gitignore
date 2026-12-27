@@ -25,3 +25,10 @@ DASS-539/
 *.rmvb
 *.iso
 *.nfo
+
+# iOS build artifacts
+/ios/LVideoMobile.xcodeproj/
+/ios/build/
+/ios/package/
+/ios/build.log
+/ios/*.ipa
