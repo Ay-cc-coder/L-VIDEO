@@ -13,14 +13,19 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
-    env:
-      HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/xcodegen"
+          curl -L --fail -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/xcodegen/bin/xcodegen"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Build unsigned app
         run: |
@@ -94,5 +99,5 @@ jobs:
           else
             gh release create "$TAG" "$ASSET" \
               --title "L-VIDEO iOS ${VERSION}（未签名 IPA）" \
-              --notes "适用于越狱设备的未签名 IPA。默认连接 http://192.168.5.221:18888/，可在 App 内右上角“服务器”修改地址。安装方式：AppSync Unified / Filza 等支持安装未签名 IPA 的工具。"
+              --notes "原生 L-VIDEO iOS 客户端（iOS 14+），使用自定义 AVPlayer 界面；全屏按钮主动请求横屏，不再依赖系统默认播放器或手机自动旋转。默认连接 http://192.168.5.221:18888/，可在 App 内左上角齿轮修改。适用于越狱设备的未签名 IPA；可用 AppSync Unified / Filza 或 TrollStore 等安装。"
           fi

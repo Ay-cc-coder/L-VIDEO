@@ -1,0 +1,155 @@
+import Foundation
+
+struct APIClientError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+final class APIClient {
+    static let defaultServer = "http://192.168.5.221:18888/"
+
+    private(set) var baseURL: URL
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
+    }
+
+    func updateBaseURL(_ url: URL) {
+        baseURL = url
+    }
+
+    func resolveURL(_ path: String?) -> URL? {
+        guard let path = path, !path.isEmpty else { return nil }
+        return URL(string: path, relativeTo: baseURL)?.absoluteURL
+    }
+
+    static func normalizeServerURL(_ input: String) -> URL? {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if !text.contains("://") {
+            text = "http://" + text
+        }
+        guard var components = URLComponents(string: text),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        components.fragment = nil
+        if components.path.isEmpty {
+            components.path = "/"
+        }
+        return components.url
+    }
+
+    func library(completion: @escaping (Result<LibraryResponse, Error>) -> Void) {
+        guard let url = resolveURL("/api/library") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, completion: completion)
+    }
+
+    func play(
+        itemID: String,
+        mode: String,
+        quality: String,
+        start: Double,
+        completion: @escaping (Result<PlaybackResponse, Error>) -> Void
+    ) {
+        guard let url = resolveURL("/api/play/\(itemID)") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        let body: [String: Any] = [
+            "mode": mode,
+            "quality": quality,
+            "start": start
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(APIClientError(message: "无法构造播放请求")))
+            return
+        }
+        request(url: url, method: "POST", body: data, completion: completion)
+    }
+
+    func delete(itemID: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let url = resolveURL("/api/item/\(itemID)/delete") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        let body = ["confirm": true]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(APIClientError(message: "无法构造删除请求")))
+            return
+        }
+        request(url: url, method: "POST", body: data) { (result: Result<DeleteResponse, Error>) in
+            switch result {
+            case .success:
+                completion(.success(()))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func stopSession(_ token: String) {
+        guard !token.isEmpty else { return }
+        let escaped = token.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token
+        guard let url = resolveURL("/api/session/\(escaped)/stop") else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
+    }
+
+    private func request<T: Decodable>(
+        url: URL,
+        method: String,
+        body: Data?,
+        completion: @escaping (Result<T, Error>) -> Void
+    ) {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body = body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let result: Result<T, Error>
+            if let error = error {
+                result = .failure(error)
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let message = Self.errorMessage(from: data) ?? "服务器返回 HTTP \(http.statusCode)"
+                result = .failure(APIClientError(message: message))
+            } else if let data = data {
+                do {
+                    let decoder = JSONDecoder()
+                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+                    result = .success(try decoder.decode(T.self, from: data))
+                } catch {
+                    result = .failure(APIClientError(message: "服务器返回的数据无法解析：\(error.localizedDescription)"))
+                }
+            } else {
+                result = .failure(APIClientError(message: "服务器没有返回数据"))
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }.resume()
+    }
+
+    private static func errorMessage(from data: Data?) -> String? {
+        guard let data = data, !data.isEmpty else { return nil }
+        let decoder = JSONDecoder()
+        if let decoded = try? decoder.decode(APIErrorResponse.self, from: data), let message = decoded.error {
+            return message
+        }
+        return nil
+    }
+}
+
+private struct DeleteResponse: Decodable {
+    let ok: Bool?
+}

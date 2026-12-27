@@ -1,0 +1,84 @@
+import SwiftUI
+import UIKit
+import Combine
+
+final class PlayerHostingController: UIHostingController<PlayerScreen> {
+    private let model: PlayerModel
+    private var cancellables = Set<AnyCancellable>()
+    private var isClosing = false
+
+    init(model: PlayerModel) {
+        self.model = model
+        super.init(rootView: PlayerScreen(model: model))
+        modalPresentationStyle = .fullScreen
+        modalPresentationCapturesStatusBarAppearance = true
+        model.onRequestClose = { [weak self] in
+            self?.closePlayer()
+        }
+    }
+
+    @objc required dynamic init?(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        model.$isFullscreen
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] fullscreen in
+                self?.applyOrientation(fullscreen: fullscreen)
+            }
+            .store(in: &cancellables)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed || isMovingFromParent {
+            model.stop()
+        }
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        model.isFullscreen ? .landscape : .allButUpsideDown
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        model.isFullscreen
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        model.isFullscreen
+    }
+
+    private func closePlayer() {
+        if isClosing { return }
+        isClosing = true
+        if model.isFullscreen {
+            model.stop()
+            model.isFullscreen = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.dismiss(animated: true)
+            }
+        } else {
+            model.stop()
+            dismiss(animated: true)
+        }
+    }
+
+    private func applyOrientation(fullscreen: Bool) {
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            guard let scene = view.window?.windowScene else { return }
+            let mask: UIInterfaceOrientationMask = fullscreen ? .landscape : .portrait
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        } else {
+            let orientation: UIInterfaceOrientation = fullscreen ? .landscapeRight : .portrait
+            UIDevice.current.setValue(orientation.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
+}
