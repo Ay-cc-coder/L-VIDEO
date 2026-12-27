@@ -440,6 +440,25 @@ html {
   color: var(--danger);
 }
 
+.card-menu {
+  border-color: var(--line-strong);
+  background: rgba(255, 254, 250, 0.98);
+  color: var(--text);
+  box-shadow: 0 20px 48px rgba(40, 30, 10, 0.2);
+}
+
+.card-menu-item:hover,
+.card-menu-item:focus-visible {
+  background: rgba(28, 24, 16, 0.055);
+  color: var(--text);
+}
+
+.card-menu-item.danger:hover,
+.card-menu-item.danger:focus-visible {
+  background: rgba(194, 59, 48, 0.075);
+  color: var(--danger);
+}
+
 .status-mark {
   background: rgba(28, 24, 16, 0.06);
 }

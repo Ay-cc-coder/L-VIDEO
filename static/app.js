@@ -19,6 +19,8 @@
     check: '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="m5.2 12.5 4.3 4.2 9.3-9.4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     cross: '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>',
     playLarge: '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M9 6.4v11.2L18.8 12z" fill="currentColor"/></svg>',
+    more: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="18.5" cy="12" r="1.6" fill="currentColor"/></svg>',
+    info: '<svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 10.2v5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="7.3" r="1" fill="currentColor"/></svg>',
   };
 
   const CODEC_LABELS = {
@@ -69,6 +71,7 @@
     deleteTarget: null,
     deleteBusy: false,
     deleteReturnFocus: null,
+    cardMenu: null,
     player: null,
     playSeq: 0,
     toastTimer: null,
@@ -101,9 +104,11 @@
       'playerFullscreenIcon',
       'playerLoading', 'playerLoadingTitle', 'playerLoadingSub', 'playerStart',
       'playerError', 'playerErrorTitle', 'playerErrorDetail', 'playerRetry',
-      'playerErrorClose', 'playerBuffering', 'toast', 'toastText',
+      'playerErrorClose', 'playerBuffering', 'playerInfo', 'playerInfoClose',
+      'playerInfoBody', 'toast', 'toastText',
       'deleteDialog', 'deleteDialogFile', 'deleteDialogHint', 'deleteDialogError',
       'deleteCancel', 'deleteConfirm',
+      'cardMenu', 'cardMenuPlay', 'cardMenuDetail', 'cardMenuDelete',
     ];
     for (const id of ids) {
       els[id] = document.getElementById(id);
@@ -393,6 +398,9 @@
       }
     }
     state.items = incoming;
+    if (state.cardMenu && !incoming.some((item) => item.id === state.cardMenu.item.id)) {
+      closeCardMenu({ restoreFocus: false });
+    }
     const previousStackLength = state.viewStack.length;
     state.viewStack = state.viewStack.filter(
       (entry) => entry.type !== 'detail' || incoming.some((item) => item.id === entry.itemId)
@@ -698,10 +706,13 @@
   }
 
   function createCard(item) {
-    const card = makeEl('button', `media-card${item.playable ? '' : ' is-unavailable'}`);
-    card.type = 'button';
+    const card = makeEl('div', `media-card${item.playable ? '' : ' is-unavailable'}`);
     card.dataset.id = item.id;
-    card.setAttribute('aria-label', cardAriaLabel(item));
+
+    const hitbox = makeEl('button', 'card-hitbox');
+    hitbox.type = 'button';
+    hitbox.setAttribute('aria-label', `播放 ${cardAriaLabel(item)}`);
+    card.appendChild(hitbox);
 
     const poster = makeEl('span', 'media-poster');
     const fallback = makeEl('span', 'poster-fallback');
@@ -749,6 +760,18 @@
     if (container) {
       poster.appendChild(makeEl('span', 'poster-format', container));
     }
+
+    const menu = makeEl('button', 'card-menu-trigger');
+    menu.type = 'button';
+    menu.title = '更多操作';
+    menu.setAttribute('aria-label', `更多操作：${item.title || item.filename}`);
+    menu.setAttribute('aria-haspopup', 'menu');
+    menu.setAttribute('aria-controls', 'cardMenu');
+    menu.setAttribute('aria-expanded', 'false');
+    const menuIcon = document.createElement('span');
+    menuIcon.innerHTML = SVG.more;
+    menu.appendChild(menuIcon.firstElementChild || menuIcon);
+    poster.appendChild(menu);
 
     const copy = makeEl('span', 'card-copy');
     copy.appendChild(makeEl('span', 'card-title', item.title || item.filename));
@@ -799,16 +822,111 @@
       showToast('媒体项已不存在');
       return;
     }
-    if (event.target.closest('.card-play')) {
+    const menuTrigger = event.target.closest('.card-menu-trigger');
+    if (menuTrigger) {
       event.preventDefault();
-      playItemDirect(item);
+      event.stopPropagation();
+      toggleCardMenu(item, menuTrigger);
       return;
     }
-    openDetail(item.id, card);
+    event.preventDefault();
+    playItemDirect(item);
+  }
+
+  function positionCardMenu() {
+    if (!state.cardMenu) return;
+    const trigger = state.cardMenu.trigger;
+    if (!trigger || !trigger.isConnected) {
+      closeCardMenu({ restoreFocus: false });
+      return;
+    }
+    const anchor = trigger.getBoundingClientRect();
+    if (
+      anchor.bottom < 0
+      || anchor.top > window.innerHeight
+      || anchor.right < 0
+      || anchor.left > window.innerWidth
+    ) {
+      closeCardMenu({ restoreFocus: false });
+      return;
+    }
+    const box = els.cardMenu.getBoundingClientRect();
+    const gap = 8;
+    const margin = 10;
+    let left = anchor.right - box.width;
+    left = Math.min(
+      Math.max(left, margin),
+      Math.max(margin, window.innerWidth - box.width - margin)
+    );
+    let top = anchor.bottom + gap;
+    if (top + box.height > window.innerHeight - margin) {
+      top = anchor.top - box.height - gap;
+    }
+    top = Math.min(
+      Math.max(top, margin),
+      Math.max(margin, window.innerHeight - box.height - margin)
+    );
+    els.cardMenu.style.left = `${Math.round(left)}px`;
+    els.cardMenu.style.top = `${Math.round(top)}px`;
+  }
+
+  function openCardMenu(item, trigger) {
+    if (!item || !trigger || !els.cardMenu) return;
+    closeCardMenu({ restoreFocus: false });
+    state.cardMenu = { item, trigger };
+    els.cardMenu.hidden = false;
+    els.cardMenu.style.visibility = 'hidden';
+    trigger.setAttribute('aria-expanded', 'true');
+    positionCardMenu();
+    els.cardMenu.style.visibility = '';
+    window.requestAnimationFrame(() => {
+      if (!state.cardMenu) return;
+      positionCardMenu();
+      els.cardMenuPlay.focus({ preventScroll: true });
+    });
+  }
+
+  function closeCardMenu({ restoreFocus = true } = {}) {
+    if (!state.cardMenu) return;
+    const trigger = state.cardMenu.trigger;
+    state.cardMenu = null;
+    els.cardMenu.hidden = true;
+    if (trigger) trigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && trigger && trigger.isConnected) {
+      trigger.focus({ preventScroll: true });
+    }
+  }
+
+  function toggleCardMenu(item, trigger) {
+    if (
+      state.cardMenu
+      && state.cardMenu.item.id === item.id
+      && state.cardMenu.trigger === trigger
+    ) {
+      closeCardMenu();
+      return;
+    }
+    openCardMenu(item, trigger);
+  }
+
+  function activateCardMenu(action) {
+    const menu = state.cardMenu;
+    if (!menu) return;
+    const item = findItem(menu.item.id) || menu.item;
+    const trigger = menu.trigger;
+    closeCardMenu();
+    if (action === 'play') {
+      playItemDirect(item);
+    } else if (action === 'detail') {
+      openDetail(item.id, trigger);
+    } else if (action === 'delete') {
+      openDeleteDialog(item);
+    }
   }
 
   function openDeleteDialog(item) {
     if (!item || !els.deleteDialog || els.deleteDialog.open) return;
+    closeCardMenu({ restoreFocus: false });
     state.deleteTarget = item;
     state.deleteBusy = false;
     state.deleteReturnFocus = document.activeElement;
@@ -953,6 +1071,7 @@
       showToast('媒体项已不存在');
       return;
     }
+    closeCardMenu({ restoreFocus: false });
     pushView({ type: 'detail', itemId }, trigger);
   }
 
@@ -1385,8 +1504,8 @@
     const ffprobe = status.ffprobe || {};
     statusRow(ffmpegSection, 'ffprobe', ffprobe.available ? '可用' : '不可用');
     const appSection = statusSection('应用');
-    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.8.0'}`);
-    statusRow(appSection, '说明', '扫描只读；可在详情页手动删除本地视频文件并清理空文件夹');
+    statusRow(appSection, '版本', `L-VIDEO v${status.version || '0.9.0'}`);
+    statusRow(appSection, '说明', '扫描只读；可在详情页或卡片菜单手动删除本地视频文件并清理空文件夹');
   }
 
   // ---- 播放器 ----
@@ -1449,6 +1568,9 @@
       const node = makeEl('span', `player-badge${badge.className ? ` ${badge.className}` : ''}`, badge.text);
       els.playerBadges.appendChild(node);
     }
+    const info = makeEl('span', 'player-badge-info');
+    info.innerHTML = SVG.info;
+    els.playerBadges.appendChild(info);
   }
 
   function dimensionsLabel(value) {
@@ -1463,6 +1585,115 @@
     if (method === 'cpu') return '软件转码';
     if (method === 'browser') return '原画直连';
     return method || '播放';
+  }
+
+  function addPlayerInfoRow(parent, label, value) {
+    if (value === undefined || value === null || value === '') return;
+    const row = makeEl('div', 'player-info-row');
+    row.appendChild(makeEl('span', 'player-info-label', label));
+    row.appendChild(makeEl('span', 'player-info-value', String(value)));
+    parent.appendChild(row);
+  }
+
+  function renderPlayerInfo() {
+    clearNode(els.playerInfoBody);
+    const player = state.player;
+    if (!player) {
+      addPlayerInfoRow(els.playerInfoBody, '状态', '没有正在播放的视频');
+      return;
+    }
+    const response = player.response || {};
+    const item = player.item || {};
+    const media = item.media || {};
+    const video = media.video || {};
+    const audio = media.audio || null;
+    const kind = response.kind || player.kind || '';
+
+    const playback = makeEl('div', 'player-info-section');
+    playback.appendChild(makeEl('p', 'player-info-section-title', '播放'));
+    if (!kind) {
+      addPlayerInfoRow(playback, '状态', '正在准备播放…');
+    } else if (kind === 'direct') {
+      addPlayerInfoRow(playback, '播放方式', '原画直连');
+      addPlayerInfoRow(playback, '解码方式', response.decoder || '浏览器直连');
+      addPlayerInfoRow(playback, '输出规格', media.container || '原始文件');
+      addPlayerInfoRow(playback, '硬件加速', '浏览器端解码');
+    } else {
+      addPlayerInfoRow(playback, '播放方式', 'HLS 转码');
+      addPlayerInfoRow(playback, '转码方式', response.decoder || badgeForMethod(response.method));
+      if (response.quality) {
+        addPlayerInfoRow(playback, '输出规格', `H.264 · ${dimensionsLabel(response.quality)}`);
+      } else {
+        addPlayerInfoRow(playback, '输出规格', 'H.264');
+      }
+      addPlayerInfoRow(playback, '硬件加速', response.hardware ? '是' : '否');
+      addPlayerInfoRow(playback, '当前画质', qualityLabelFor(player.quality));
+      if (response.session) addPlayerInfoRow(playback, 'HLS 会话', response.session);
+      addPlayerInfoRow(playback, '回退', response.fallback ? '是' : '否');
+    }
+    if (response.start) {
+      addPlayerInfoRow(playback, '起始位置', formatPlayerTime(response.start));
+    }
+    if (response.note) {
+      playback.appendChild(makeEl('p', 'player-info-note', response.note));
+    }
+    els.playerInfoBody.appendChild(playback);
+
+    const source = makeEl('div', 'player-info-section');
+    source.appendChild(makeEl('p', 'player-info-section-title', '源文件'));
+    addPlayerInfoRow(source, '封装', media.container || '—');
+    if (item.iso) addPlayerInfoRow(source, '类型', 'Blu-ray ISO');
+    const videoBits = [];
+    if (video.codec) videoBits.push(codecLabel(video.codec));
+    if (video.profile) videoBits.push(video.profile);
+    const videoSize = videoDisplaySize(video);
+    if (videoSize.width && videoSize.height) videoBits.push(`${videoSize.width}×${videoSize.height}`);
+    if (video.fps) {
+      videoBits.push(`${Number(video.fps).toFixed(video.fps === Math.round(video.fps) ? 0 : 2)} fps`);
+    }
+    if (video.bit_depth) videoBits.push(`${video.bit_depth}-bit`);
+    if (video.hdr) videoBits.push(video.hdr);
+    addPlayerInfoRow(source, '视频', videoBits.join(' · '));
+    if (audio) {
+      const audioBits = [audioLabel(audio.codec)];
+      const channels = channelsLabel(audio);
+      if (channels) audioBits.push(channels);
+      const bitrate = formatBitrate(audio.bit_rate);
+      if (bitrate) audioBits.push(bitrate);
+      addPlayerInfoRow(source, '音频', audioBits.join(' · '));
+    } else {
+      addPlayerInfoRow(source, '音频', '无音轨');
+    }
+    if (media.duration) addPlayerInfoRow(source, '时长', formatDuration(media.duration));
+    if (media.size) addPlayerInfoRow(source, '文件大小', formatBytes(media.size));
+    els.playerInfoBody.appendChild(source);
+  }
+
+  function setPlayerInfo(open, { restoreFocus = false } = {}) {
+    const visible = Boolean(open && state.player);
+    els.playerInfo.hidden = !visible;
+    els.playerBadges.setAttribute('aria-expanded', visible ? 'true' : 'false');
+    const infoLabel = visible ? '隐藏转码信息' : '查看转码信息';
+    els.playerBadges.setAttribute('aria-label', infoLabel);
+    els.playerBadges.title = infoLabel;
+    if (visible) {
+      renderPlayerInfo();
+      positionPlayerInfo();
+    } else if (restoreFocus && state.player) {
+      els.playerBadges.focus({ preventScroll: true });
+    }
+  }
+
+  function positionPlayerInfo() {
+    if (!state.player || els.playerInfo.hidden) return;
+    const badgeBox = els.playerBadges.getBoundingClientRect();
+    els.playerInfo.style.top = `${Math.max(64, Math.ceil(badgeBox.bottom + 10))}px`;
+  }
+
+  function togglePlayerInfo() {
+    if (!state.player) return;
+    setPlayerInfo(els.playerInfo.hidden);
+    showPlayerControls();
   }
 
   function formatPlayerTime(seconds) {
@@ -1631,6 +1862,7 @@
   }
 
   function openPlayer(item, mode, quality, start = 0) {
+    closeCardMenu({ restoreFocus: false });
     if (state.player) closePlayer({ restoreFocus: false });
     const player = {
       seq: ++state.playSeq,
@@ -1662,6 +1894,7 @@
       retryStart: 0,
     };
     state.player = player;
+    setPlayerInfo(false);
     const video = els.playerVideo;
     video.controls = false;
     video.pause();
@@ -1701,6 +1934,10 @@
         { text: '原画直连', className: 'live' },
         { text: (player.item.media && player.item.media.container) || '原始文件' },
       ]);
+      if (!els.playerInfo.hidden) {
+        renderPlayerInfo();
+        positionPlayerInfo();
+      }
       return;
     }
     const quality = dimensionsLabel(data.quality);
@@ -1713,6 +1950,10 @@
     ];
     if (quality) badges.push({ text: `H.264 · ${quality}` });
     setPlayerBadges(badges);
+    if (!els.playerInfo.hidden) {
+      renderPlayerInfo();
+      positionPlayerInfo();
+    }
   }
 
   function stopSession(session) {
@@ -2004,6 +2245,7 @@
   function closePlayer({ restoreFocus = true } = {}) {
     const player = state.player;
     if (!player) return;
+    setPlayerInfo(false);
     state.player = null;
     if (player.controller) {
       try {
@@ -2588,6 +2830,21 @@
     els.refreshBtn.addEventListener('click', () => void manualRefresh());
 
     els.playPrimary.addEventListener('click', () => startPlaybackFromDetail());
+    els.cardMenuPlay.addEventListener('click', () => activateCardMenu('play'));
+    els.cardMenuDetail.addEventListener('click', () => activateCardMenu('detail'));
+    els.cardMenuDelete.addEventListener('click', () => activateCardMenu('delete'));
+    document.addEventListener('click', (event) => {
+      if (!state.cardMenu) return;
+      if (els.cardMenu.contains(event.target) || event.target.closest('.card-menu-trigger')) return;
+      closeCardMenu({ restoreFocus: false });
+    });
+    window.addEventListener('scroll', () => {
+      if (state.cardMenu) positionCardMenu();
+    }, true);
+    window.addEventListener('resize', () => {
+      if (state.cardMenu) closeCardMenu({ restoreFocus: false });
+      if (!els.playerInfo.hidden) positionPlayerInfo();
+    });
     els.deletePrimary.addEventListener('click', openDeleteForSelected);
     els.deleteCancel.addEventListener('click', () => closeDeleteDialog());
     els.deleteConfirm.addEventListener('click', () => void confirmDelete());
@@ -2620,6 +2877,8 @@
       if (!player) return;
       togglePlayerPlayback(player);
     });
+    els.playerBadges.addEventListener('click', togglePlayerInfo);
+    els.playerInfoClose.addEventListener('click', () => setPlayerInfo(false, { restoreFocus: true }));
     els.playerQuality.addEventListener('change', () => {
       const player = state.player;
       if (!player) return;
@@ -2696,6 +2955,7 @@
     els.playerVideo.addEventListener('click', () => {
       const player = state.player;
       if (!player) return;
+      if (!els.playerInfo.hidden) setPlayerInfo(false);
       if (player.suppressClick) {
         player.suppressClick = false;
         return;
@@ -2765,9 +3025,35 @@
         }
         return;
       }
+      if (state.cardMenu) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeCardMenu();
+          return;
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const items = [...els.cardMenu.querySelectorAll('.card-menu-item')];
+          const current = items.indexOf(document.activeElement);
+          const delta = event.key === 'ArrowDown' ? 1 : -1;
+          const next = (current + delta + items.length) % items.length;
+          items[next].focus();
+          return;
+        }
+        if (event.key === 'Tab') {
+          event.preventDefault();
+          closeCardMenu();
+          return;
+        }
+        return;
+      }
       if (!els.playerLayer.hidden) {
         if (event.key === 'Escape') {
           event.preventDefault();
+          if (!els.playerInfo.hidden) {
+            setPlayerInfo(false, { restoreFocus: true });
+            return;
+          }
           closePlayer();
           return;
         }

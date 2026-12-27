@@ -612,6 +612,7 @@ kbd {
 }
 
 .media-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -625,8 +626,31 @@ kbd {
   animation: card-in 0.36s var(--ease-out) both;
 }
 
+.card-hitbox {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 15px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.card-hitbox:focus-visible {
+  outline: none;
+}
+
+.card-hitbox:focus-visible + .media-poster {
+  border-color: rgba(242, 179, 95, 0.55);
+  box-shadow:
+    0 0 0 3px rgba(242, 179, 95, 0.14),
+    0 30px 56px rgba(0, 0, 0, 0.46);
+}
+
 .media-poster {
   position: relative;
+  z-index: 2;
   isolation: isolate;
   width: 100%;
   aspect-ratio: 2 / 3;
@@ -635,6 +659,7 @@ kbd {
   border-radius: 15px;
   background: var(--surface);
   box-shadow: 0 18px 38px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
   transition:
     transform 0.5s var(--ease-out),
     box-shadow 0.5s ease,
@@ -642,7 +667,8 @@ kbd {
 }
 
 .media-card:hover .media-poster,
-.media-card:focus-visible .media-poster {
+.media-card:focus-visible .media-poster,
+.media-card:focus-within .media-poster {
   transform: translateY(-5px);
   border-color: rgba(255, 255, 255, 0.15);
   box-shadow: 0 30px 56px rgba(0, 0, 0, 0.46);
@@ -664,7 +690,8 @@ kbd {
   opacity: 1;
 }
 
-.media-card:hover .media-poster img {
+.media-card:hover .media-poster img,
+.media-card:focus-within .media-poster img {
   transform: scale(1.045);
 }
 
@@ -790,7 +817,7 @@ kbd {
 
 .poster-format {
   position: absolute;
-  right: 10px;
+  left: 10px;
   bottom: 10px;
   z-index: 5;
   padding: 2px 6px;
@@ -804,6 +831,34 @@ kbd {
   line-height: 1.5;
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(7px);
+}
+
+.card-menu-trigger {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 9px;
+  background: rgba(6, 8, 12, 0.62);
+  color: rgba(255, 255, 255, 0.9);
+  pointer-events: auto;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.card-menu-trigger:hover,
+.card-menu-trigger:focus-visible {
+  border-color: rgba(242, 179, 95, 0.45);
+  background: rgba(18, 20, 25, 0.82);
+  color: var(--accent-strong);
 }
 
 .hardlink-mark {
@@ -835,8 +890,7 @@ kbd {
   border-radius: 50%;
   background: rgba(255, 251, 244, 0.94);
   color: #181108;
-  cursor: pointer;
-  pointer-events: auto;
+  pointer-events: none;
   opacity: 0;
   transform: translate(-50%, -50%) scale(0.82);
   transition: opacity 0.3s ease, transform 0.4s var(--ease-out);
@@ -844,7 +898,8 @@ kbd {
 }
 
 .media-card:hover .card-play,
-.media-card:focus-visible .card-play {
+.media-card:focus-visible .card-play,
+.media-card:focus-within .card-play {
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
 }
@@ -854,8 +909,11 @@ kbd {
 }
 
 .card-copy {
+  position: relative;
+  z-index: 2;
   min-width: 0;
   padding: 12px 3px 0;
+  pointer-events: none;
 }
 
 .card-title {
@@ -873,7 +931,8 @@ kbd {
   transition: color 0.25s ease;
 }
 
-.media-card:hover .card-title {
+.media-card:hover .card-title,
+.media-card:focus-within .card-title {
   color: var(--accent-strong);
 }
 
@@ -1902,6 +1961,68 @@ kbd {
   margin-top: 22px;
 }
 
+/* ---- 卡片操作菜单 ---- */
+
+.card-menu {
+  position: fixed;
+  z-index: 110;
+  min-width: 172px;
+  padding: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  background: linear-gradient(180deg, #171c26 0%, #0e1219 100%);
+  color: var(--text);
+  box-shadow: 0 20px 54px rgba(0, 0, 0, 0.48);
+  animation: card-menu-in 0.16s var(--ease-out) both;
+}
+
+.card-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.card-menu-item:hover,
+.card-menu-item:focus-visible {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.card-menu-item.danger {
+  color: var(--danger);
+}
+
+.card-menu-item.danger:hover,
+.card-menu-item.danger:focus-visible {
+  background: rgba(255, 141, 130, 0.1);
+  color: var(--danger);
+}
+
+.card-menu-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+
+.card-menu-separator {
+  height: 1px;
+  margin: 4px 7px;
+  background: var(--line);
+}
+
 /* ---- 运行状态 ---- */
 
 .status-sheet {
@@ -2377,6 +2498,25 @@ kbd {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.player-badges:hover .player-badge,
+.player-badges:focus-visible .player-badge {
+  border-color: rgba(255, 255, 255, 0.32);
+  background: rgba(12, 15, 20, 0.78);
+}
+
+.player-badges:focus-visible {
+  outline: 2px solid rgba(242, 179, 95, 0.55);
+  outline-offset: 4px;
+  border-radius: 10px;
 }
 
 .player-badge {
@@ -2395,6 +2535,14 @@ kbd {
   -webkit-backdrop-filter: blur(10px);
 }
 
+.player-badge-info {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: rgba(255, 255, 255, 0.55);
+}
+
 .player-badge.accent {
   border-color: rgba(242, 179, 95, 0.34);
   color: var(--accent-strong);
@@ -2403,6 +2551,112 @@ kbd {
 .player-badge.live {
   border-color: rgba(127, 224, 200, 0.28);
   color: var(--mint);
+}
+
+.player-info {
+  position: absolute;
+  top: 64px;
+  right: 18px;
+  z-index: 11;
+  width: min(350px, calc(100vw - 36px));
+  max-height: min(70vh, 540px);
+  overflow: auto;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: rgba(9, 12, 17, 0.93);
+  color: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(18px) saturate(125%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.player-info-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(9, 12, 17, 0.96);
+  color: #fff;
+}
+
+.player-info-head strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.player-info-close {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.72);
+  cursor: pointer;
+}
+
+.player-info-close:hover,
+.player-info-close:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.player-info-body {
+  padding: 10px 14px 14px;
+}
+
+.player-info-section + .player-info-section {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.player-info-section-title {
+  margin: 0 0 7px;
+  color: var(--accent-strong);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.player-info-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 3px 0;
+}
+
+.player-info-label {
+  flex: none;
+  color: rgba(255, 255, 255, 0.44);
+}
+
+.player-info-value {
+  min-width: 0;
+  color: rgba(255, 255, 255, 0.84);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.player-info-note {
+  margin: 9px 0 0;
+  padding: 8px 9px;
+  border: 1px solid rgba(242, 179, 95, 0.22);
+  border-radius: 8px;
+  background: rgba(242, 179, 95, 0.08);
+  color: var(--accent-strong);
+  font-size: 11px;
 }
 
 .player-overlay {
@@ -2686,6 +2940,17 @@ kbd {
   }
 }
 
+@keyframes card-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 /* ---- 响应式 ---- */
 
 @media (max-width: 1180px) {
@@ -2807,6 +3072,13 @@ kbd {
 
   .player-badges {
     max-width: 56%;
+  }
+
+  .player-info {
+    top: 58px;
+    right: 10px;
+    width: calc(100vw - 20px);
+    max-height: 62vh;
   }
 }
 

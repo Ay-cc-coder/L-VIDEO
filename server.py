@@ -50,7 +50,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -4103,7 +4103,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     _log(f"Web 界面：http://{config.host}:{config.port}/")
     for address in _local_addresses():
         _log(f"  LAN 访问：http://{address}:{config.port}/")
-    _log("自动扫描只读；详情页手动删除会移除本地视频文件和空文件夹。按 Ctrl+C 停止。")
+    _log("自动扫描只读；详情页或卡片菜单手动删除会移除本地视频文件和空文件夹。按 Ctrl+C 停止。")
 
     stopping = threading.Event()
 
