@@ -139,6 +139,7 @@ docker compose up -d --build
 - 容器启动时会自动读取 `/dev/dri` 和 `/dev/nvidia*` 设备节点所属的组并加入运行用户，`VIDEO_GID` / `RENDER_GID` 只是兜底值。NVIDIA 硬解还需要宿主机配置 `nvidia-container-toolkit`，并在 compose 里启用 `runtime: nvidia` 及 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器出现 `/dev/nvidia0`。
 - 修改 `docker-entrypoint.sh`、`Dockerfile` 或系统依赖后必须重新构建镜像；页面上的“更新”按钮只更新 `server.py` 和 `static/`，不会更新容器启动脚本。
 - 从 0.6.x 升级到 0.7.0 时，请把本地 compose 的 `:/library:ro` 改为 `:/library`；页面“更新”按钮只更新程序代码，不会修改宿主机的挂载配置。
+- 示例中的 MDC 已升级到 `mdcng/mdc:v1.50.5`。MDC v1.36.0 会把欧美英文片名误判为日系番号；欧美影片还需要在 MDC WebUI「系统 → 数据源 → ThePornDB」填写 API Key（ThePornDB 按片名/年份搜索，`VCX-004` 这类产品号通常不是主查询键）。
 
 ### 后续更新与页面更新按钮
 

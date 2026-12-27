@@ -71,7 +71,9 @@ services:
         max-file: "3"
 
   mdc:
-    image: mdcng/mdc:v1.36.0
+    # 欧美影片需要较新的 MDC；旧版 v1.36.0 会把普通英文片名误判为日系。
+    # 在 MDC WebUI「系统 → 数据源 → ThePornDB」填写 API Key 后重试。
+    image: mdcng/mdc:v1.50.5
     container_name: mdc
     restart: unless-stopped
     ports:
