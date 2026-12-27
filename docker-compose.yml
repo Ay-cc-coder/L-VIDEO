@@ -33,6 +33,9 @@ services:
     container_name: lvideo
     restart: unless-stopped
     init: true
+    # NVIDIA Container Toolkit 已配置时使用 nvidia 运行时；
+    # 没有 NVIDIA 显卡的机器在 .env 设置 LVIDEO_NVIDIA_RUNTIME=runc。
+    runtime: "${LVIDEO_NVIDIA_RUNTIME:-nvidia}"
     ports:
       # 当前 DSH 测试实例占用 18888 时，请在 .env 中把 LVIDEO_PORT 改成 9734 等空闲端口，
       # 或者先停掉旧实例。改成 9734 后浏览器/WebClip 地址也要改到 :9734。
@@ -56,14 +59,12 @@ services:
       LVIDEO_GITHUB_TOKEN: "${LVIDEO_GITHUB_TOKEN:-}"
       LVIDEO_UPDATE_REPO: "${LVIDEO_UPDATE_REPO:-Ay-cc-coder/L-VIDEO}"
       LVIDEO_UPDATE_REF: "${LVIDEO_UPDATE_REF:-main}"
+      # NVIDIA 硬解：需要宿主机安装并配置 nvidia-container-toolkit。
+      NVIDIA_VISIBLE_DEVICES: "${LVIDEO_NVIDIA_VISIBLE_DEVICES:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"
     devices:
       # Intel/AMD 的 VAAPI / QSV 硬解；如果宿主机没有 /dev/dri，可以删除这一项。
       - /dev/dri:/dev/dri
-    # NVIDIA 硬解：宿主机安装 nvidia-container-toolkit 后取消 runtime 注释，
-    # 并把下面两个环境变量加入上面的 environment。
-    # runtime: nvidia
-    # NVIDIA_VISIBLE_DEVICES: all
-    # NVIDIA_DRIVER_CAPABILITIES: video,utility
     logging:
       driver: json-file
       options:

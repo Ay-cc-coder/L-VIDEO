@@ -140,7 +140,7 @@ docker compose up -d --build
 - 如果要沿用已有的 MDC 配置，把 `.env` 里的 `MDC_CONFIG_DIR` 指向原来的 `mdc` 配置目录。
 - `MDC_PASSWORD` 从 `.env` 读取，不要写进 compose 或提交到 Git；如果之前的密码已经出现在其他地方，建议修改。
 - 镜像会在本机首次构建，当前仓库没有发布预构建镜像。镜像里的 FFmpeg 和 Intel/AMD VAAPI 驱动来自 Debian，FFmpeg 包含 VAAPI / QSV / CUDA、h264_nvenc / h264_vaapi / h264_qsv 与 libbluray；CPU 转码始终可用。
-- 容器启动时会自动读取 `/dev/dri` 和 `/dev/nvidia*` 设备节点所属的组并加入运行用户，`VIDEO_GID` / `RENDER_GID` 只是兜底值。NVIDIA 硬解还需要宿主机配置 `nvidia-container-toolkit`，并在 compose 里启用 `runtime: nvidia` 及 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器出现 `/dev/nvidia0`。
+- 容器启动时会自动读取 `/dev/dri` 和 `/dev/nvidia*` 设备节点所属的组并加入运行用户，`VIDEO_GID` / `RENDER_GID` 只是兜底值。当前 `docker-compose.yml` 已默认启用 NVIDIA 运行时并透传 `NVIDIA_*` 变量；只映射 `/dev/dri` 不会让容器出现 `/dev/nvidia0`。没有 NVIDIA 显卡时，在 `.env` 设置 `LVIDEO_NVIDIA_RUNTIME=runc`。
 - 修改 `docker-entrypoint.sh`、`Dockerfile` 或系统依赖后必须重新构建镜像；页面上的“更新”按钮只更新 `server.py` 和 `static/`，不会更新容器启动脚本。
 - 从 0.6.x 升级到 0.7.0 时，请把本地 compose 的 `:/library:ro` 改为 `:/library`；页面“更新”按钮只更新程序代码，不会修改宿主机的挂载配置。
 - 示例中的 MDC 已升级到 `mdcng/mdc:v1.50.5`。MDC v1.36.0 会把欧美英文片名误判为日系番号；欧美影片还需要在 MDC WebUI「系统 → 数据源 → ThePornDB」填写 API Key（ThePornDB 按片名/年份搜索，`VCX-004` 这类产品号通常不是主查询键）。
@@ -248,20 +248,8 @@ sudo usermod -aG video,render <运行本程序的用户>
   ```bash
   docker exec lvideo sh -c 'for p in /proc/[0-9]*; do grep -qa server.py "$p/cmdline" 2>/dev/null && grep -E "^(Uid|Gid|Groups):" "$p/status"; done'
   ```
-- NVIDIA 需要在 compose 中启用 `runtime: nvidia` 和 `NVIDIA_*` 环境变量；只映射 `/dev/dri` 不会让容器看到 `/dev/nvidia0`。
-
-### 当前部署环境说明
-
-本次会话运行在 DSH 的容器环境中，当前进程：
-
-- 可以看到 NVIDIA RTX 3060 设备，但无法读取 `/dev/nvidia-caps`；
-- 无法打开 `/dev/dri/renderD128` / `renderD129`（缺少 `video` / `render` 组权限）。
-
-因此右上角显示“GPU 不可用”，转码会自动回退到 CPU，原画直连则由浏览器自身解码。代码中的 NVIDIA / VAAPI / QSV 检测与转码路径已经实现，启动 FFmpeg 前会先做真实硬解自检；在具备设备权限的 FNOS 环境运行时，会自动启用对应显卡。本次 GPU 路径未能在真实显卡上验证。
-
-### 一个实际建议
-
-如果你希望这个正在运行的实例直接使用 NAS 的上 NVIDIA 显卡，需要让运行它的容器获得 GPU 设备权限；也可以把同一份代码放到 FNOS 宿主机上，用有 `video` / `render` 组权限的用户启动。两种方式都涉及系统服务配置，简易版没有自动修改系统权限。
+- NVIDIA 现在由 compose 默认透传（`runtime: nvidia`、`NVIDIA_VISIBLE_DEVICES=all`、`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`）；只映射 `/dev/dri` 不会让容器看到 `/dev/nvidia0`。
+- 重建容器后访问 `/api/status`，确认 NVIDIA 候选路径显示可用；如果 NVIDIA 仍不可用但 VAAPI 可用，服务会自动使用 VAAPI。宿主机需要 `nvidia-smi` 本身正常，且 Docker 已注册 NVIDIA runtime。
 
 ## 浏览器与播放说明
 
@@ -276,7 +264,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
 - 仓库的 `ios/` 目录包含一个原生 Swift 客户端，直接调用 L-VIDEO API 并使用自定义 AVPlayer 播放器，不再使用 WebView。GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
-  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.3`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏底部控制条，左右滑动画面或进度条即可跳转，长按画面 2 倍速播放，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.4`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏顶部和底部控制条，左右滑动画面或进度条即可跳转，双击画面暂停/继续，长按画面 2 倍速播放，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。
 - 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；退出播放器后会强制恢复竖屏。播放界面使用 App 自己的控制条，不调用系统默认播放器。
 - 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 

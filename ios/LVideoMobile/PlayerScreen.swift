@@ -14,6 +14,7 @@ struct PlayerScreen: View {
     @State private var longPressWorkItem: DispatchWorkItem?
     @State private var controlsVisible = true
     @State private var hideWorkItem: DispatchWorkItem?
+    @State private var lastTapAt = Date.distantPast
     @State private var showInfo = false
 
     private var displayedTime: Double {
@@ -48,7 +49,10 @@ struct PlayerScreen: View {
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
+                if controlsVisible {
+                    topBar
+                        .transition(.opacity)
+                }
                 Spacer(minLength: 0)
                 if let error = model.errorMessage {
                     errorView(error)
@@ -399,6 +403,7 @@ struct PlayerScreen: View {
     private func beginScrub() {
         guard canScrub else { return }
         model.endFastForward()
+        lastTapAt = .distantPast
         isScrubbing = true
         controlsVisible = true
         hideWorkItem?.cancel()
@@ -430,6 +435,7 @@ struct PlayerScreen: View {
 
         if abs(dx) > 8 && abs(dx) > abs(dy) {
             screenGestureMoved = true
+            lastTapAt = .distantPast
             cancelLongPress()
             guard canScrub, width > 1 else { return }
             if !isScrubbing {
@@ -444,6 +450,7 @@ struct PlayerScreen: View {
             sliderValue = target
         } else if abs(dy) > 12 {
             screenGestureMoved = true
+            lastTapAt = .distantPast
             cancelLongPress()
         }
     }
@@ -455,11 +462,23 @@ struct PlayerScreen: View {
         } else if model.isFastForwarding {
             model.endFastForward()
         } else if !screenGestureMoved && !longPressTriggered {
-            toggleControls()
+            handleVideoTap()
         }
         screenGestureActive = false
         screenGestureMoved = false
         longPressTriggered = false
+    }
+
+    private func handleVideoTap() {
+        let now = Date()
+        if now.timeIntervalSince(lastTapAt) < 0.35 {
+            lastTapAt = .distantPast
+            model.togglePlay()
+            showControls()
+        } else {
+            lastTapAt = now
+            toggleControls()
+        }
     }
 
     private func scheduleLongPress() {
@@ -467,6 +486,7 @@ struct PlayerScreen: View {
         let work = DispatchWorkItem {
             guard screenGestureActive, !isScrubbing, !model.isLoading, model.errorMessage == nil else { return }
             longPressTriggered = true
+            lastTapAt = .distantPast
             _ = model.beginFastForward()
         }
         longPressWorkItem = work
