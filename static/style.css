@@ -2071,6 +2071,14 @@ kbd {
   font-weight: 650;
 }
 
+.settings-card-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .settings-test-btn {
   flex: none;
   min-height: 34px;
@@ -2138,6 +2146,11 @@ kbd {
   color: var(--text-dim);
   font-size: 11.5px;
   line-height: 1.65;
+}
+
+.settings-note.is-warning {
+  color: var(--accent-strong);
+  font-weight: 600;
 }
 
 .settings-error,
@@ -3691,6 +3704,10 @@ kbd {
 
   .settings-card-head {
     flex-wrap: wrap;
+  }
+
+  .settings-card-actions {
+    justify-content: flex-start;
   }
 
   .settings-grid {

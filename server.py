@@ -53,7 +53,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -4550,6 +4550,193 @@ class App:
             "links": rows,
         }
 
+    @staticmethod
+    def _url_hostname(url: str) -> str:
+        try:
+            return urllib.parse.urlsplit(url or "").hostname or ""
+        except ValueError:
+            return ""
+
+    @staticmethod
+    def _default_gateway_ips() -> list[str]:
+        gateways: list[str] = []
+        try:
+            with open("/proc/net/route", "r", encoding="ascii") as handle:
+                next(handle, None)
+                for line in handle:
+                    fields = line.split()
+                    if len(fields) < 3 or fields[1] != "00000000" or fields[2] == "00000000":
+                        continue
+                    try:
+                        address = socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+                    except (ValueError, struct.error, OSError):
+                        continue
+                    if address not in gateways and not address.startswith("0."):
+                        gateways.append(address)
+        except OSError:
+            pass
+        return gateways
+
+    @staticmethod
+    def _probe_transmission_url(url: str) -> bool:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            url,
+            data=b'{"method":"session-get"}',
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with opener.open(request, timeout=1.2) as response:
+                server = str(response.headers.get("Server") or "").lower()
+                body = response.read(256)
+                return "transmission" in server or b'"result"' in body
+        except urllib.error.HTTPError as exc:
+            headers = {key.lower(): str(value).lower() for key, value in exc.headers.items()}
+            if "transmission" in headers.get("server", ""):
+                return True
+            if "transmission" in headers.get("www-authenticate", ""):
+                return True
+            return exc.code == 409 and bool(headers.get("x-transmission-session-id"))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+    @staticmethod
+    def _probe_qbittorrent_url(base_url: str) -> bool:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/api/v2/app/version",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with opener.open(request, timeout=1.2) as response:
+                body = response.read(64).decode("utf-8", "replace").strip()
+                return bool(re.match(r"^v?\d+(?:\.\d+)+", body, re.I))
+        except urllib.error.HTTPError as exc:
+            # qB WebUI 开启认证时，该 qB 专用路径会返回 401/403。
+            return exc.code in (401, 403)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+    @staticmethod
+    def _probe_mdc_url(base_url: str) -> bool:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            base_url.rstrip("/") + "/api/auth/session",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with opener.open(request, timeout=1.2) as response:
+                raw = response.read(4096)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            return False
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(data, dict) and any(
+            key in data for key in ("authenticated", "noAuth", "csrfToken")
+        )
+
+    def _discovery_hosts(self, lan_host: str, manager: str) -> list[str]:
+        hosts: list[str] = []
+
+        def add(value: str) -> None:
+            value = (value or "").strip().strip("[]")
+            if not value:
+                return
+            if value not in hosts:
+                hosts.append(value)
+
+        add(lan_host)
+        add(self._url_hostname(self.mdc_url))
+        add(self._url_hostname(self.transmission_url))
+        add(self._url_hostname(self.qbittorrent_url))
+        add("host.docker.internal")
+        for gateway in self._default_gateway_ips():
+            add(gateway)
+        add({"transmission": "transmission", "qbittorrent": "qbittorrent", "mdc": "mdc"}[manager])
+        add("127.0.0.1")
+        return hosts
+
+    @staticmethod
+    def _discovery_ports(manager: str, current_url: str) -> list[int]:
+        ports: list[int] = []
+        try:
+            parsed = urllib.parse.urlsplit(current_url or "")
+            if parsed.port:
+                ports.append(int(parsed.port))
+        except ValueError:
+            pass
+        for port in {
+            "transmission": (1311, 9091),
+            "qbittorrent": (8080, 8081),
+            "mdc": (9208,),
+        }[manager]:
+            if port not in ports:
+                ports.append(port)
+        return ports
+
+    @staticmethod
+    def _discovery_paths(manager: str, current_url: str) -> list[str]:
+        if manager != "transmission":
+            return [""]
+        paths: list[str] = []
+        try:
+            current_path = urllib.parse.urlsplit(current_url or "").path
+        except ValueError:
+            current_path = ""
+        if current_path and current_path != "/":
+            paths.append(current_path)
+        if "/transmission/rpc" not in paths:
+            paths.append("/transmission/rpc")
+        return paths
+
+    def discover_manager(self, manager: str, lan_host: str = "") -> dict[str, Any]:
+        if manager not in ("transmission", "qbittorrent", "mdc"):
+            raise ApiError(400, f"不支持的下载器：{manager}")
+        labels = {"transmission": "Transmission", "qbittorrent": "qBittorrent", "mdc": "MDC"}
+        label = labels[manager]
+        with self._settings_lock:
+            current_url = {
+                "transmission": self.transmission_url,
+                "qbittorrent": self.qbittorrent_url,
+                "mdc": self.mdc_url,
+            }[manager]
+        try:
+            scheme = urllib.parse.urlsplit(current_url or "").scheme
+        except ValueError:
+            scheme = ""
+        schemes = [scheme] if scheme in ("http", "https") else []
+        if "http" not in schemes:
+            schemes.append("http")
+        hosts = self._discovery_hosts(lan_host, manager)
+        ports = self._discovery_ports(manager, current_url)
+        paths = self._discovery_paths(manager, current_url)
+        for host in hosts:
+            netloc_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            for port in ports:
+                for candidate_scheme in schemes:
+                    base_url = f"{candidate_scheme}://{netloc_host}:{port}"
+                    if manager == "transmission":
+                        for path in paths:
+                            candidate = base_url + path
+                            if self._probe_transmission_url(candidate):
+                                return {"manager": label, "found": True, "url": candidate}
+                    elif manager == "qbittorrent":
+                        if self._probe_qbittorrent_url(base_url):
+                            return {"manager": label, "found": True, "url": base_url + "/"}
+                    else:
+                        if self._probe_mdc_url(base_url):
+                            return {"manager": label, "found": True, "url": base_url + "/"}
+        return {
+            "manager": label,
+            "found": False,
+            "message": f"未自动识别到 {label}；请确认服务已启动、端口已发布，或手动填写地址",
+        }
+
     def test_transmission(self) -> dict[str, Any]:
         with self._settings_lock:
             url = self.transmission_url
@@ -5395,6 +5582,15 @@ class Handler(BaseHTTPRequestHandler):
             return b""
         return self.rfile.read(length)
 
+    def _request_hostname(self) -> str:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return ""
+        try:
+            return urllib.parse.urlsplit("//" + host).hostname or ""
+        except ValueError:
+            return ""
+
     def _require_update_token(self) -> None:
         expected = self.app.update_token
         if not expected:
@@ -5430,6 +5626,27 @@ class Handler(BaseHTTPRequestHandler):
                 result = app.test_mdc()
             else:
                 result = app.test_downloader(manager)
+            self._send_json(200, {"ok": True, "result": result})
+            return
+        if path == "/api/settings/discover":
+            if not body:
+                raise ApiError(400, "自动识别请求缺少内容")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "自动识别请求不是有效的 JSON")
+            if not isinstance(payload, dict):
+                raise ApiError(400, "自动识别请求格式错误")
+            manager = str(payload.get("manager") or "").strip().lower()
+            raw_host = payload.get("lan_host")
+            if isinstance(raw_host, str) and raw_host.strip():
+                try:
+                    lan_host = urllib.parse.urlsplit("//" + raw_host.strip()).hostname or raw_host.strip()
+                except ValueError:
+                    lan_host = raw_host.strip()
+            else:
+                lan_host = self._request_hostname()
+            result = app.discover_manager(manager, lan_host)
             self._send_json(200, {"ok": True, "result": result})
             return
         if path == "/api/scan":

@@ -25,7 +25,7 @@
 - 原生 iOS 播放器使用分段的 VOD HLS：GPU 每次生成约 300 秒窗口（CPU 约 120 秒），窗口末尾自动续播，解决 AVPlayer 把增长中的 EVENT 节目单当直播导致的拖动回退，也避免整段重封装长时间占用 NAS 磁盘。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.14.0`
+版本：`0.15.0`
 
 ## 界面预览
 
@@ -64,12 +64,15 @@ http://192.168.5.221:18888/
 
 设置保存在服务器 `/config/settings.json`（0600，密码不回显给浏览器）。环境变量中的旧下载器/MDC 配置只作为首次启动的默认值；一旦在 WebUI 保存，就以设置文件为准。修改后点击 **保存设置**；测试按钮会自动先保存当前表单，再访问对应服务。
 
+每个卡片还有 **自动识别**。自动识别会尝试浏览器当前页面主机、MDC 地址中的主机、`host.docker.internal`、容器默认网关、服务容器名和常见端口（Transmission `1311/9091`、qBittorrent `8080/8081`、MDC `9208`）。如果测试时遇到域名解析失败或连接失败，也会自动识别一次并写回 URL 重试；识别只负责找地址，不会替用户猜账号密码。
+
 每个下载器卡片有 **测试访问**：
 
 - 显示种子数、文件数、库内硬链接数和同 inode 匹配数；
 - 下方表格列出“种子 / 种子中的文件 / 源文件 / 库内视频 / 硬链接关系 / 大小”；
 - 硬链接关系用源文件和库内文件是否同 inode 判定，区分“同 inode 硬链接”和“仅大小相同（非硬链接）”；
 - 只要源目录 `/source` 只读挂载可用，就能看到映射；源目录不可用时会提示，不会伪造硬链接关系。
+- **硬链接关系必须依赖 `/source` 只读挂载**。如果设置页显示源目录未挂载，请更新 `docker-compose.yml` 后重建 L-VIDEO；只更新程序代码不会新增这个挂载。
 
 MDC 是独立容器；**这个设置页只保存连接信息并测试登录，不会修改 MDC 容器的 `MDC_USERNAME` / `MDC_PASSWORD`**。MDC 自身的登录配置仍需在其启动环境（compose/.env）中设置；设置页的 MDC 账号应与 MDC 实际登录账号一致，否则测试会报用户名或密码错误。
 
@@ -440,7 +443,7 @@ FNOS 当前示例中的 Transmission 把 `9091` 映射到宿主机 `1311`，qBit
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission/qBittorrent 种子匹配、WebUI 设置持久化/密码掩码、MDC 登录测试、种子/视频映射关系、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission/qBittorrent 种子匹配、WebUI 设置持久化/密码掩码、MDC 登录测试、种子/视频映射关系、下载器/MDC 地址自动识别、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -452,6 +455,7 @@ python3 -m unittest discover -s tests -v
 | GET | `/api/settings` | 读取运行期设置；密码只返回 `password_set`，不返回明文 |
 | POST | `/api/settings` | 保存 Transmission / qBittorrent / MDC 连接信息和联动删除开关；密码留空表示保持，`clear_password:true` 清除 |
 | POST | `/api/settings/test` | 测试访问：`{"manager":"transmission"|"qbittorrent"|"mdc"}`；下载器返回连接统计和种子/源文件/库内视频映射，MDC 返回登录测试结果 |
+| POST | `/api/settings/discover` | 自动识别地址：`{"manager":"transmission"|"qbittorrent"|"mdc","lan_host":当前页面主机}`；返回找到的 URL 或未找到原因 |
 | GET | `/api/library` | 当前媒体库快照 |
 | GET | `/api/progress` | 所有播放记录（也随媒体项 `progress` 字段返回） |
 | GET | `/api/progress/<id>` | 单个视频的播放记录 |

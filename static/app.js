@@ -76,6 +76,7 @@
     settingsDirty: false,
     settingsBusy: false,
     settingsTesting: null,
+    settingsDiscovering: null,
     settingsReturnFocus: null,
     cardMenu: null,
     player: null,
@@ -118,9 +119,9 @@
       'deleteDialog', 'deleteDialogFile', 'deleteDialogNote', 'deleteDialogHint', 'deleteDialogCascadeWrap',
       'deleteDialogCascade', 'deleteDialogError', 'deleteCancel', 'deleteConfirm',
       'settingsButton', 'settingsDialog', 'settingsClose', 'settingsForm', 'settingsDeleteSource',
-      'settingsTrUrl', 'settingsTrUser', 'settingsTrPass', 'settingsTrClearWrap', 'settingsTrClear', 'settingsTestTr',
-      'settingsQbUrl', 'settingsQbUser', 'settingsQbPass', 'settingsQbClearWrap', 'settingsQbClear', 'settingsTestQb',
-      'settingsMdcUrl', 'settingsMdcUser', 'settingsMdcPass', 'settingsMdcClearWrap', 'settingsMdcClear',
+      'settingsTrUrl', 'settingsTrUser', 'settingsTrPass', 'settingsTrClearWrap', 'settingsTrClear', 'settingsAutoTr', 'settingsTestTr',
+      'settingsQbUrl', 'settingsQbUser', 'settingsQbPass', 'settingsQbClearWrap', 'settingsQbClear', 'settingsAutoQb', 'settingsTestQb',
+      'settingsMdcUrl', 'settingsMdcUser', 'settingsMdcPass', 'settingsMdcClearWrap', 'settingsMdcClear', 'settingsAutoMdc',
       'settingsTestMdc', 'settingsSourceInfo', 'settingsError', 'settingsStatus',
       'settingsSave', 'settingsDone', 'settingsTestSection', 'settingsTestTitle', 'settingsTestSummary',
       'settingsTestTableWrap', 'settingsTestTable', 'settingsTestTableBody', 'settingsTestEmpty',
@@ -1146,7 +1147,8 @@
     const source = value.source || {};
     els.settingsSourceInfo.textContent = source.available
       ? `源目录 ${source.mount || '/source'} 已只读挂载，可用于校验硬链接 inode。`
-      : `警告：源目录 ${source.mount || '/source'} 不可用，访问种子测试将无法查看硬链接关系。`;
+      : `警告：源目录 ${source.mount || '/source'} 未挂载；请更新 docker-compose.yml 并重建 L-VIDEO，否则只能测试连接，无法验证硬链接关系。`;
+    els.settingsSourceInfo.classList.toggle('is-warning', !source.available);
     state.settingsDirty = false;
     clearSettingsTest();
   }
@@ -1206,11 +1208,16 @@
   }
 
   function updateSettingsControls() {
-    const busy = state.settingsBusy || Boolean(state.settingsTesting);
+    const busy = state.settingsBusy || Boolean(state.settingsTesting) || Boolean(state.settingsDiscovering);
     const testButtons = [
       ['settingsTestTr', 'transmission', '测试访问'],
       ['settingsTestQb', 'qbittorrent', '测试访问'],
       ['settingsTestMdc', 'mdc', '测试 MDC 登录'],
+    ];
+    const autoButtons = [
+      ['settingsAutoTr', 'transmission'],
+      ['settingsAutoQb', 'qbittorrent'],
+      ['settingsAutoMdc', 'mdc'],
     ];
     if (els.settingsSave) els.settingsSave.disabled = busy;
     for (const [id, manager, idleLabel] of testButtons) {
@@ -1218,6 +1225,68 @@
       if (!button) continue;
       button.disabled = busy;
       button.textContent = state.settingsTesting === manager ? '测试中…' : idleLabel;
+    }
+    for (const [id, manager] of autoButtons) {
+      const button = els[id];
+      if (!button) continue;
+      button.disabled = busy;
+      button.textContent = state.settingsDiscovering === manager ? '识别中…' : '自动识别';
+    }
+  }
+
+  function settingsUrlInput(manager) {
+    if (manager === 'transmission') return els.settingsTrUrl;
+    if (manager === 'qbittorrent') return els.settingsQbUrl;
+    if (manager === 'mdc') return els.settingsMdcUrl;
+    return null;
+  }
+
+  function isConnectionFailure(message) {
+    return /无法连接|Name or service not known|Temporary failure in name resolution|Connection refused|timed out|连接超时|请求超时/i.test(String(message || ''));
+  }
+
+  async function discoverAddress(manager) {
+    const response = await api('/api/settings/discover', {
+      method: 'POST',
+      body: { manager, lan_host: window.location.hostname },
+      timeoutMs: 120000,
+    });
+    const result = response && response.result;
+    if (!result || result.found !== true) return result || { manager, found: false, message: '未自动识别到可用地址' };
+    const input = settingsUrlInput(manager);
+    if (input) input.value = result.url;
+    state.settingsDirty = true;
+    return result;
+  }
+
+  async function runAutoDetect(manager) {
+    if (!els.settingsDialog || state.settingsBusy || state.settingsTesting || state.settingsDiscovering) return;
+    if (state.settingsDirty) {
+      const saved = await saveSettings({ silent: true });
+      if (!saved) return;
+    }
+    state.settingsDiscovering = manager;
+    updateSettingsControls();
+    setSettingsError('');
+    setSettingsStatus('正在自动识别地址…');
+    try {
+      const result = await discoverAddress(manager);
+      if (!result || result.found !== true) {
+        renderSettingsTestError(manager, (result && result.message) || '未自动识别到可用地址');
+        setSettingsStatus('');
+        return;
+      }
+      if (!(await saveSettings({ silent: true }))) return;
+      setSettingsStatus(`已识别地址：${result.url}，正在测试…`);
+      state.settingsDiscovering = null;
+      updateSettingsControls();
+      await runSettingsTest(manager);
+    } catch (error) {
+      renderSettingsTestError(manager, (error && error.message) || '自动识别失败');
+      setSettingsStatus('');
+    } finally {
+      state.settingsDiscovering = null;
+      updateSettingsControls();
     }
   }
 
@@ -1334,7 +1403,7 @@
   }
 
   async function runSettingsTest(manager) {
-    if (!els.settingsDialog || state.settingsTesting) return;
+    if (!els.settingsDialog || state.settingsBusy || state.settingsTesting || state.settingsDiscovering) return;
     if (state.settingsDirty) {
       const saved = await saveSettings({ silent: true });
       if (!saved) return;
@@ -1344,16 +1413,40 @@
     setSettingsError('');
     setSettingsStatus('正在测试访问…');
     try {
-      const response = await api('/api/settings/test', {
-        method: 'POST',
-        body: { manager },
-        timeoutMs: 180000,
-      });
-      const result = response && response.result;
-      if (!result) throw new Error('服务器没有返回测试结果');
-      if (manager === 'mdc') renderMdcTestResult(result);
-      else renderDownloaderTestResult(result);
-      setSettingsStatus('');
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const response = await api('/api/settings/test', {
+            method: 'POST',
+            body: { manager, lan_host: window.location.hostname },
+            timeoutMs: 180000,
+          });
+          const result = response && response.result;
+          if (!result) throw new Error('服务器没有返回测试结果');
+          if (manager === 'mdc') renderMdcTestResult(result);
+          else renderDownloaderTestResult(result);
+          setSettingsStatus('');
+          return;
+        } catch (error) {
+          let discovered = null;
+          if (attempt === 0 && isConnectionFailure(error && error.message)) {
+            setSettingsStatus('连接失败，正在自动识别地址…');
+            try {
+              discovered = await discoverAddress(manager);
+            } catch (discoveryError) {
+              discovered = { found: false, message: discoveryError.message || '自动识别失败' };
+            }
+            if (discovered && discovered.found === true) {
+              if (!(await saveSettings({ silent: true }))) return;
+              setSettingsStatus('已自动识别地址，正在重试…');
+              continue;
+            }
+          }
+          const suffix = discovered && discovered.found !== true && discovered.message
+            ? `；${discovered.message}`
+            : '';
+          throw new Error(`${(error && error.message) || '测试失败'}${suffix}`);
+        }
+      }
     } catch (error) {
       renderSettingsTestError(manager, (error && error.message) || '测试失败');
       setSettingsStatus('');
@@ -3534,6 +3627,9 @@
     els.settingsClose.addEventListener('click', () => closeSettings());
     els.settingsDone.addEventListener('click', () => closeSettings());
     els.settingsSave.addEventListener('click', () => void saveSettings());
+    els.settingsAutoTr.addEventListener('click', () => void runAutoDetect('transmission'));
+    els.settingsAutoQb.addEventListener('click', () => void runAutoDetect('qbittorrent'));
+    els.settingsAutoMdc.addEventListener('click', () => void runAutoDetect('mdc'));
     els.settingsTestTr.addEventListener('click', () => void runSettingsTest('transmission'));
     els.settingsTestQb.addEventListener('click', () => void runSettingsTest('qbittorrent'));
     els.settingsTestMdc.addEventListener('click', () => void runSettingsTest('mdc'));

@@ -424,7 +424,7 @@
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
       </header>
-      <p class="settings-lead">下载器和 MDC 连接信息保存在服务器的 <code>/config/settings.json</code>，不会回显密码。修改后点击“保存设置”；测试按钮会先保存当前表单再访问。</p>
+      <p class="settings-lead">下载器和 MDC 连接信息保存在服务器的 <code>/config/settings.json</code>，不会回显密码。修改后点击“保存设置”；地址填错时，测试失败会自动尝试识别局域网地址，也可以手动点“自动识别”。</p>
       <div class="settings-form" id="settingsForm">
         <label class="settings-switch">
           <input type="checkbox" id="settingsDeleteSource">
@@ -440,7 +440,10 @@
               <h3>Transmission</h3>
               <p>RPC 地址，例如 <code>http://host.docker.internal:1311/transmission/rpc</code></p>
             </div>
-            <button class="btn btn-secondary settings-test-btn" id="settingsTestTr" type="button">测试访问</button>
+            <div class="settings-card-actions">
+              <button class="btn btn-secondary settings-test-btn" id="settingsAutoTr" type="button">自动识别</button>
+              <button class="btn btn-secondary settings-test-btn" id="settingsTestTr" type="button">测试访问</button>
+            </div>
           </div>
           <div class="settings-grid">
             <label>RPC 地址<input class="settings-input" id="settingsTrUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:1311/transmission/rpc"></label>
@@ -456,7 +459,10 @@
               <h3>qBittorrent</h3>
               <p>WebUI 地址，例如 <code>http://host.docker.internal:8080</code>；通常不需要密码。</p>
             </div>
-            <button class="btn btn-secondary settings-test-btn" id="settingsTestQb" type="button">测试访问</button>
+            <div class="settings-card-actions">
+              <button class="btn btn-secondary settings-test-btn" id="settingsAutoQb" type="button">自动识别</button>
+              <button class="btn btn-secondary settings-test-btn" id="settingsTestQb" type="button">测试访问</button>
+            </div>
           </div>
           <div class="settings-grid">
             <label>WebUI 地址<input class="settings-input" id="settingsQbUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:8080"></label>
@@ -472,7 +478,10 @@
               <h3>MDC</h3>
               <p>MDC 是独立容器；这里只保存连接信息并测试登录，<strong>不会修改 MDC 容器本身的登录配置</strong>。</p>
             </div>
-            <button class="btn btn-secondary settings-test-btn" id="settingsTestMdc" type="button">测试 MDC 登录</button>
+            <div class="settings-card-actions">
+              <button class="btn btn-secondary settings-test-btn" id="settingsAutoMdc" type="button">自动识别</button>
+              <button class="btn btn-secondary settings-test-btn" id="settingsTestMdc" type="button">测试 MDC 登录</button>
+            </div>
           </div>
           <div class="settings-grid">
             <label>WebUI 地址<input class="settings-input" id="settingsMdcUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:9208"></label>

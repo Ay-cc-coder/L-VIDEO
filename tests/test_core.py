@@ -682,6 +682,64 @@ class VodHlsTests(unittest.TestCase):
                 manager.shutdown()
 
 
+class DiscoveryProbeTests(unittest.TestCase):
+    def test_service_signatures(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v2/app/version":
+                    body = b"v5.1.4"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/auth/session":
+                    body = json.dumps({
+                        "authenticated": False,
+                        "noAuth": False,
+                        "csrfToken": "token",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path == "/transmission/rpc":
+                    body = b"<h1>401: Unauthorized</h1>"
+                    self.send_response(401)
+                    self.send_header("Server", "Transmission")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{httpd.server_port}"
+            self.assertTrue(server.App._probe_transmission_url(base + "/transmission/rpc"))
+            self.assertTrue(server.App._probe_qbittorrent_url(base))
+            self.assertTrue(server.App._probe_mdc_url(base))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
+
 class MDCClientTests(unittest.TestCase):
     def test_login_uses_csrf_token_and_cookie(self) -> None:
         import threading
