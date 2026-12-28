@@ -110,7 +110,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.3.5", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.3.6", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {

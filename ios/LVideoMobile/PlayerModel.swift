@@ -290,6 +290,22 @@ final class PlayerModel: ObservableObject {
         saveProgress(finished: false, force: true)
         if mode == "hls" {
             let shouldResume = isPlaying || player.timeControlStatus != .paused
+            let sessionStart = max(0, startOffset)
+            // 如果目标仍在当前 HLS 会话范围内，直接在当前会话内跳转，
+            // 避免重新创建服务端会话后 AVPlayer 回到会话起点。
+            if clamped >= sessionStart - 0.05 {
+                let relative = max(0, clamped - sessionStart)
+                displayTime = clamped
+                player.seek(
+                    to: CMTime(seconds: relative, preferredTimescale: 600),
+                    toleranceBefore: .zero,
+                    toleranceAfter: .zero
+                )
+                if shouldResume && player.timeControlStatus == .paused {
+                    player.play()
+                }
+                return
+            }
             load(quality: quality, start: clamped, autoPlay: shouldResume)
         } else {
             displayTime = clamped

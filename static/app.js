@@ -98,6 +98,9 @@
       'categoryGrid',
       'statusLayer', 'statusSheet', 'statusClose', 'statusBody', 'playerLayer',
       'playerStage', 'playerVideo', 'playerClose', 'playerKicker', 'playerTitle', 'playerBadges',
+      'playerSubtitle', 'playerRateBadge', 'playerSubtitleControl', 'playerSubtitleBtn',
+      'playerSubtitleIcon', 'playerSubtitleMenu', 'playerSubtitleList', 'playerSubtitleDelay',
+      'playerSubtitleOffsetLabel',
       'playerControls', 'playerTimeline', 'playerSeek', 'playerBuffered', 'playerPlayed',
       'playerTimelineThumb', 'playerPlayToggle', 'playerPlayIcon', 'playerCurrent',
       'playerDuration', 'playerQuality', 'playerMute', 'playerMuteIcon', 'playerFullscreen',
@@ -1798,6 +1801,339 @@
     return Math.max(0, (Number(player.startOffset) || 0) + end);
   }
 
+  function parseSubtitleTime(value) {
+    let text = String(value || '').trim().replace(',', '.');
+    const parts = text.split(':');
+    if (parts.length < 2 || parts.length > 3) return null;
+    let seconds = 0;
+    for (const part of parts) {
+      const number = Number(part);
+      if (!Number.isFinite(number)) return null;
+      seconds = seconds * 60 + number;
+    }
+    return seconds;
+  }
+
+  function cleanSubtitleText(value) {
+    let text = String(value || '');
+    text = text.replace(/\\N/g, '\n').replace(/\\n/g, '\n').replace(/\\h/g, ' ');
+    text = text.replace(/\{[^}]*\}/g, '');
+    text = text.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '');
+    text = text
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    return text.trim();
+  }
+
+  function parseWebVTT(text) {
+    const normalized = String(text || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\n[ \t]*\n/g, '\n\n');
+    const blocks = normalized.split(/\n{2,}/);
+    const cues = [];
+    for (const block of blocks) {
+      const lines = block.split('\n');
+      const timingIndex = lines.findIndex((line) => line.includes('-->'));
+      if (timingIndex < 0) continue;
+      const timing = lines[timingIndex];
+      const arrow = timing.indexOf('-->');
+      const start = parseSubtitleTime(timing.slice(0, arrow));
+      const endField = timing.slice(arrow + 3).trim().split(/\s+/)[0];
+      const end = parseSubtitleTime(endField);
+      if (!(Number.isFinite(start) && Number.isFinite(end) && end > start)) continue;
+      const cueText = cleanSubtitleText(lines.slice(timingIndex + 1).join('\n'));
+      if (cueText) cues.push({ start, end, text: cueText });
+    }
+    return cues.sort((left, right) => left.start - right.start || left.end - right.end);
+  }
+
+  function isChineseSubtitleTrack(track) {
+    const language = String((track && track.language) || '').toLowerCase();
+    if (language.startsWith('zh')) return true;
+    const label = String((track && track.label) || '');
+    return label.includes('中文') || label.includes('简体') || label.includes('繁体');
+  }
+
+  function preferredPlayerSubtitle(player) {
+    const tracks = (player && player.subtitleTracks) || [];
+    if (!tracks.length) return null;
+    const chinese = tracks.find(isChineseSubtitleTrack);
+    if (chinese) return chinese;
+    const defaultTrack = tracks.find((track) => track.default === true);
+    return defaultTrack || tracks[0];
+  }
+
+  async function fetchSubtitleText(url, signal) {
+    const response = await fetch(url, {
+      cache: 'no-store',
+      signal,
+      headers: { Accept: 'text/vtt' },
+    });
+    if (!response.ok) {
+      let message = `字幕加载失败（HTTP ${response.status}）`;
+      try {
+        const data = await response.json();
+        if (data && (data.error || data.message)) message = data.error || data.message;
+      } catch (error) {
+        /* 继续使用 HTTP 状态提示 */
+      }
+      throw new Error(message);
+    }
+    return response.text();
+  }
+
+  function subtitleOffsetText(value) {
+    const offset = Number(value) || 0;
+    if (Math.abs(offset) < 0.05) return '同步';
+    const amount = Math.abs(offset).toFixed(1);
+    return offset > 0 ? `延后 ${amount} 秒` : `提前 ${amount} 秒`;
+  }
+
+  function updatePlayerSubtitleAt(player, time) {
+    if (!player || !els.playerSubtitle) return;
+    if (!player.selectedSubtitleId || !player.subtitleCues || !player.subtitleCues.length) {
+      els.playerSubtitle.hidden = true;
+      els.playerSubtitle.textContent = '';
+      return;
+    }
+    const adjusted = Number(time) - (Number(player.subtitleOffset) || 0);
+    const lines = [];
+    for (const cue of player.subtitleCues) {
+      if (cue.start > adjusted) break;
+      if (adjusted <= cue.end) lines.push(cue.text);
+    }
+    if (!lines.length) {
+      els.playerSubtitle.hidden = true;
+      els.playerSubtitle.textContent = '';
+      return;
+    }
+    els.playerSubtitle.textContent = lines.join('\n');
+    els.playerSubtitle.hidden = false;
+  }
+
+  function setPlayerSubtitleMenu(open, { restoreFocus = false } = {}) {
+    const player = state.player;
+    if (!player || !els.playerSubtitleControl) return;
+    const visible = Boolean(open) && !els.playerSubtitleControl.hidden;
+    player.subtitleMenuOpen = visible;
+    els.playerSubtitleMenu.hidden = !visible;
+    els.playerSubtitleBtn.setAttribute('aria-expanded', visible ? 'true' : 'false');
+    if (visible) {
+      els.playerLayer.classList.remove('controls-hidden');
+      player.controlsHidden = false;
+      window.clearTimeout(player.controlsTimer);
+      player.controlsTimer = null;
+      renderPlayerSubtitleMenu(player);
+    } else if (state.player === player) {
+      showPlayerControls();
+      if (restoreFocus) els.playerSubtitleBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function clearPlayerSubtitleSelection(player) {
+    if (!player) return;
+    player.subtitleRequestId += 1;
+    if (player.subtitleController) {
+      try {
+        player.subtitleController.abort();
+      } catch (error) {
+        /* 忽略 */
+      }
+      player.subtitleController = null;
+    }
+    player.selectedSubtitleId = null;
+    player.subtitleCues = [];
+    player.subtitleLoading = false;
+    player.subtitleError = null;
+    renderPlayerSubtitleMenu(player);
+    updatePlayerSubtitleAt(player, playerDisplayTime(player));
+  }
+
+  async function loadPlayerSubtitle(player, trackId) {
+    if (!player || !player.subtitleTracks) return;
+    const track = player.subtitleTracks.find((entry) => entry.id === trackId);
+    if (!track || !track.url) return;
+    player.subtitleRequestId += 1;
+    const requestId = player.subtitleRequestId;
+    if (player.subtitleController) {
+      try {
+        player.subtitleController.abort();
+      } catch (error) {
+        /* 忽略 */
+      }
+    }
+    const controller = new AbortController();
+    player.subtitleController = controller;
+    player.selectedSubtitleId = track.id;
+    player.subtitleCues = [];
+    player.subtitleLoading = true;
+    player.subtitleError = null;
+    renderPlayerSubtitleMenu(player);
+    updatePlayerSubtitleAt(player, playerDisplayTime(player));
+    try {
+      const text = await fetchSubtitleText(track.url, controller.signal);
+      if (state.player !== player || requestId !== player.subtitleRequestId) return;
+      player.subtitleCues = parseWebVTT(text);
+      player.subtitleLoading = false;
+      if (!player.subtitleCues.length) {
+        player.subtitleError = '字幕为空或格式无法解析';
+      }
+      renderPlayerSubtitleMenu(player);
+      updatePlayerSubtitleAt(player, playerDisplayTime(player));
+    } catch (error) {
+      if (error && error.name === 'AbortError') return;
+      if (state.player !== player || requestId !== player.subtitleRequestId) return;
+      player.subtitleLoading = false;
+      player.subtitleError = (error && error.message) || '字幕加载失败';
+      renderPlayerSubtitleMenu(player);
+      updatePlayerSubtitleAt(player, playerDisplayTime(player));
+    }
+  }
+
+  function adjustPlayerSubtitleOffset(delta) {
+    const player = state.player;
+    if (!player) return;
+    player.subtitleOffset = Math.round(Math.min(60, Math.max(-60, (Number(player.subtitleOffset) || 0) + delta)) * 10) / 10;
+    renderPlayerSubtitleMenu(player);
+    updatePlayerSubtitleAt(player, playerDisplayTime(player));
+  }
+
+  function renderPlayerSubtitleMenu(player) {
+    if (!els.playerSubtitleList) return;
+    const tracks = (player && player.subtitleTracks) || [];
+    clearNode(els.playerSubtitleList);
+    const selectedId = (player && player.selectedSubtitleId) || '';
+
+    const off = makeEl('button', 'player-subtitle-option', '关闭字幕');
+    off.type = 'button';
+    off.setAttribute('role', 'menuitemradio');
+    off.setAttribute('aria-checked', selectedId ? 'false' : 'true');
+    if (!selectedId) off.classList.add('is-selected');
+    off.addEventListener('click', () => {
+      clearPlayerSubtitleSelection(player);
+      setPlayerSubtitleMenu(false);
+    });
+    els.playerSubtitleList.appendChild(off);
+
+    for (const track of tracks) {
+      const option = makeEl('button', 'player-subtitle-option', track.label || '字幕');
+      option.type = 'button';
+      option.dataset.subtitleTrack = track.id;
+      option.title = track.filename || track.label || '字幕';
+      option.setAttribute('role', 'menuitemradio');
+      option.setAttribute('aria-checked', selectedId === track.id ? 'true' : 'false');
+      if (selectedId === track.id) option.classList.add('is-selected');
+      option.addEventListener('click', () => {
+        setPlayerSubtitleMenu(false);
+        void loadPlayerSubtitle(player, track.id);
+      });
+      els.playerSubtitleList.appendChild(option);
+    }
+
+    if (player && player.subtitleLoading) {
+      els.playerSubtitleList.appendChild(
+        makeEl('div', 'player-subtitle-status', '字幕加载中…')
+      );
+    }
+    if (player && player.subtitleError) {
+      els.playerSubtitleList.appendChild(
+        makeEl('div', 'player-subtitle-status is-error', player.subtitleError)
+      );
+    }
+
+    if (els.playerSubtitleControl) {
+      els.playerSubtitleControl.hidden = tracks.length === 0;
+      els.playerSubtitleControl.classList.toggle('is-active', Boolean(selectedId));
+    }
+    if (els.playerSubtitleDelay) {
+      els.playerSubtitleDelay.hidden = !selectedId;
+    }
+    if (els.playerSubtitleOffsetLabel) {
+      els.playerSubtitleOffsetLabel.textContent = `字幕时间：${subtitleOffsetText(player && player.subtitleOffset)}`;
+    }
+  }
+
+  function setupPlayerSubtitles(player) {
+    if (!player) return;
+    player.subtitleTracks = Array.isArray(player.item && player.item.subtitles)
+      ? player.item.subtitles
+      : [];
+    player.selectedSubtitleId = null;
+    player.subtitleCues = [];
+    player.subtitleOffset = 0;
+    player.subtitleLoading = false;
+    player.subtitleError = null;
+    player.subtitleRequestId = 0;
+    player.subtitleController = null;
+    player.subtitleMenuOpen = false;
+    els.playerSubtitle.hidden = true;
+    els.playerSubtitle.textContent = '';
+    els.playerSubtitleMenu.hidden = true;
+    els.playerSubtitleBtn.setAttribute('aria-expanded', 'false');
+    renderPlayerSubtitleMenu(player);
+    updatePlayerSubtitleAt(player, playerDisplayTime(player));
+    if (player.subtitleTracks.length) {
+      const preferred = preferredPlayerSubtitle(player);
+      if (preferred) void loadPlayerSubtitle(player, preferred.id);
+    }
+  }
+
+  function resetPlayerSubtitleUI() {
+    if (els.playerSubtitle) {
+      els.playerSubtitle.hidden = true;
+      els.playerSubtitle.textContent = '';
+    }
+    if (els.playerSubtitleControl) els.playerSubtitleControl.hidden = true;
+    if (els.playerSubtitleMenu) els.playerSubtitleMenu.hidden = true;
+    if (els.playerSubtitleBtn) els.playerSubtitleBtn.setAttribute('aria-expanded', 'false');
+    if (els.playerSubtitleList) clearNode(els.playerSubtitleList);
+    if (els.playerRateBadge) els.playerRateBadge.hidden = true;
+  }
+
+  function endPlayerFastForward(player) {
+    if (!player) return;
+    window.clearTimeout(player.longPressTimer);
+    player.longPressTimer = null;
+    if (!player.fastForwarding) return;
+    player.fastForwarding = false;
+    try {
+      els.playerVideo.playbackRate = 1;
+    } catch (error) {
+      /* 忽略 */
+    }
+    if (els.playerRateBadge) els.playerRateBadge.hidden = true;
+  }
+
+  function beginPlayerFastForward(player) {
+    if (!player || state.player !== player) return;
+    const video = els.playerVideo;
+    if (player.busy || video.paused || video.ended || player.fastForwarding) return;
+    player.fastForwarding = true;
+    try {
+      video.playbackRate = 2;
+    } catch (error) {
+      player.fastForwarding = false;
+      return;
+    }
+    if (els.playerRateBadge) els.playerRateBadge.hidden = false;
+  }
+
+  function finishPlayerLongPress(player) {
+    if (!player) return;
+    window.clearTimeout(player.longPressTimer);
+    player.longPressTimer = null;
+    if (!player.fastForwarding) return;
+    player.suppressClick = true;
+    endPlayerFastForward(player);
+    window.setTimeout(() => {
+      if (state.player === player) player.suppressClick = false;
+    }, 700);
+  }
+
   function paintPlayerTimeline(player, currentDisplay, bufferedDisplay) {
     const total = Number(player.totalDuration) || 0;
     const known = total > 0;
@@ -1821,6 +2157,7 @@
     els.playerPlayed.style.width = `${Math.max(0, Math.min(100, playedPercent))}%`;
     els.playerBuffered.style.width = `${Math.max(0, Math.min(100, Math.max(playedPercent, bufferedPercent)))}%`;
     els.playerTimelineThumb.style.left = `${Math.max(0, Math.min(100, playedPercent))}%`;
+    updatePlayerSubtitleAt(player, clampedCurrent);
   }
 
   function updatePlayerTimeline() {
@@ -1880,6 +2217,8 @@
       !player.started
       || player.dragging
       || player.controlsHover
+      || player.subtitleMenuOpen
+      || player.fastForwarding
       || !els.playerError.hidden
       || !els.playerStart.hidden
       || !els.playerLoading.hidden
@@ -1964,6 +2303,17 @@
       controlsHover: false,
       retryMode: null,
       retryStart: 0,
+      subtitleTracks: [],
+      selectedSubtitleId: null,
+      subtitleCues: [],
+      subtitleOffset: 0,
+      subtitleLoading: false,
+      subtitleError: null,
+      subtitleRequestId: 0,
+      subtitleController: null,
+      subtitleMenuOpen: false,
+      longPressTimer: null,
+      fastForwarding: false,
     };
     state.player = player;
     setPlayerInfo(false);
@@ -1989,6 +2339,8 @@
     updatePlayerControlIcons();
     syncPlayerQualityControl(player);
     syncBodyLock();
+    resetPlayerSubtitleUI();
+    setupPlayerSubtitles(player);
     window.requestAnimationFrame(() => els.playerClose.focus({ preventScroll: true }));
     void startPlaybackRequest(player, {
       start,
@@ -2052,6 +2404,7 @@
   }
 
   function teardownActivePlayback(player) {
+    endPlayerFastForward(player);
     window.clearTimeout(player.controlsTimer);
     player.controlsTimer = null;
     if (player.hls) {
@@ -2317,6 +2670,19 @@
   function closePlayer({ restoreFocus = true } = {}) {
     const player = state.player;
     if (!player) return;
+    window.clearTimeout(player.longPressTimer);
+    player.longPressTimer = null;
+    endPlayerFastForward(player);
+    if (player.subtitleController) {
+      try {
+        player.subtitleController.abort();
+      } catch (error) {
+        /* 忽略 */
+      }
+      player.subtitleController = null;
+    }
+    player.subtitleMenuOpen = false;
+    resetPlayerSubtitleUI();
     savePlayerProgress(player, { force: true, beacon: true });
     setPlayerInfo(false);
     state.player = null;
@@ -2973,6 +3339,38 @@
       if (!player) return;
       void togglePlayerFullscreen(player);
     });
+    els.playerSubtitleBtn.addEventListener('click', () => {
+      const player = state.player;
+      if (!player) return;
+      setPlayerSubtitleMenu(!player.subtitleMenuOpen, { restoreFocus: true });
+    });
+    els.playerSubtitleDelay.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-subtitle-offset]');
+      if (!button) return;
+      event.preventDefault();
+      const value = button.dataset.subtitleOffset;
+      if (value === 'reset') {
+        const player = state.player;
+        if (!player) return;
+        player.subtitleOffset = 0;
+        renderPlayerSubtitleMenu(player);
+        updatePlayerSubtitleAt(player, playerDisplayTime(player));
+        return;
+      }
+      adjustPlayerSubtitleOffset(Number(value) || 0);
+    });
+    document.addEventListener('pointerdown', (event) => {
+      const player = state.player;
+      if (!player || !player.subtitleMenuOpen) return;
+      if (els.playerSubtitleControl && els.playerSubtitleControl.contains(event.target)) return;
+      setPlayerSubtitleMenu(false);
+      if (event.target === els.playerVideo) {
+        player.suppressClick = true;
+        window.setTimeout(() => {
+          if (state.player === player) player.suppressClick = false;
+        }, 600);
+      }
+    });
     els.playerSeek.addEventListener('input', () => {
       const player = state.player;
       if (!player || !player.canSeek) return;
@@ -3026,6 +3424,30 @@
         }, 600);
       }
       showPlayerControls();
+      if (!player) return;
+      window.clearTimeout(player.longPressTimer);
+      player.longPressTimer = window.setTimeout(() => {
+        if (state.player !== player) return;
+        player.longPressTimer = null;
+        beginPlayerFastForward(player);
+      }, 450);
+    });
+    els.playerVideo.addEventListener('pointerup', () => {
+      finishPlayerLongPress(state.player);
+    });
+    els.playerVideo.addEventListener('pointercancel', () => {
+      finishPlayerLongPress(state.player);
+    });
+    els.playerVideo.addEventListener('pointerleave', () => {
+      finishPlayerLongPress(state.player);
+    });
+    els.playerVideo.addEventListener('dblclick', () => {
+      const player = state.player;
+      if (!player) return;
+      finishPlayerLongPress(player);
+      if (!els.playerVideo.paused && !els.playerVideo.ended) {
+        togglePlayerPlayback(player);
+      }
     });
     els.playerVideo.addEventListener('click', () => {
       const player = state.player;
@@ -3074,6 +3496,7 @@
     });
     els.playerVideo.addEventListener('pause', () => {
       if (!state.player) return;
+      endPlayerFastForward(state.player);
       savePlayerProgress(state.player, { force: true });
       updatePlayerControlIcons();
       showPlayerControls();
@@ -3081,6 +3504,7 @@
     els.playerVideo.addEventListener('ended', () => {
       const player = state.player;
       if (!player) return;
+      endPlayerFastForward(player);
       player.resumeAfterLoad = false;
       savePlayerProgress(player, { force: true, finished: true });
       els.playerBuffering.hidden = true;
@@ -3130,6 +3554,11 @@
       if (!els.playerLayer.hidden) {
         if (event.key === 'Escape') {
           event.preventDefault();
+          const player = state.player;
+          if (player && player.subtitleMenuOpen) {
+            setPlayerSubtitleMenu(false, { restoreFocus: true });
+            return;
+          }
           if (!els.playerInfo.hidden) {
             setPlayerInfo(false, { restoreFocus: true });
             return;

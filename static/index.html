@@ -299,6 +299,8 @@
   <div class="player-layer" id="playerLayer" hidden>
     <div class="player-stage" id="playerStage">
       <video id="playerVideo" playsinline preload="auto"></video>
+      <div class="player-subtitle" id="playerSubtitle" hidden></div>
+      <div class="player-rate-badge" id="playerRateBadge" hidden>2× 快进</div>
       <header class="player-top">
         <button class="player-close" id="playerClose" type="button" aria-label="返回媒体库">
           <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="m14.5 5-7 7 7 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -350,6 +352,25 @@
               <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 9.5v5h3.4l4.4 3.7V5.8L7.4 9.5z" fill="currentColor"/><path d="M15.2 9.3a4 4 0 0 1 0 5.4M17.6 7a7.3 7.3 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
             </span>
           </button>
+          <div class="player-subtitle-control" id="playerSubtitleControl" hidden>
+            <button class="player-control-btn" id="playerSubtitleBtn" type="button" aria-label="字幕" aria-haspopup="menu" aria-expanded="false" aria-controls="playerSubtitleMenu">
+              <span class="player-control-icon player-subtitle-cc" id="playerSubtitleIcon" aria-hidden="true">CC</span>
+            </button>
+            <div class="player-subtitle-menu" id="playerSubtitleMenu" role="menu" hidden>
+              <div class="player-subtitle-menu-head">字幕</div>
+              <div class="player-subtitle-list" id="playerSubtitleList"></div>
+              <div class="player-subtitle-delay" id="playerSubtitleDelay" hidden>
+                <div class="player-subtitle-delay-head" id="playerSubtitleOffsetLabel">字幕时间：同步</div>
+                <div class="player-subtitle-delay-actions">
+                  <button type="button" data-subtitle-offset="-0.5">提前 0.5s</button>
+                  <button type="button" data-subtitle-offset="-0.1">提前 0.1s</button>
+                  <button type="button" data-subtitle-offset="0.1">延后 0.1s</button>
+                  <button type="button" data-subtitle-offset="0.5">延后 0.5s</button>
+                  <button type="button" data-subtitle-offset="reset">同步</button>
+                </div>
+              </div>
+            </div>
+          </div>
           <button class="player-control-btn" id="playerFullscreen" type="button" aria-label="全屏">
             <span class="player-control-icon" id="playerFullscreenIcon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
