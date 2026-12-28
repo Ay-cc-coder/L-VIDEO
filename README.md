@@ -12,7 +12,7 @@
 - 网页播放器支持双击暂停、长按画面 2 倍速，顶部标题栏和底部控制栏会一起自动隐藏；右下角提供字幕菜单；
 - 播放器右上角的转码标签可点击，查看播放方式、转码引擎、输出规格和源文件信息；
 - 详情页的时长、分辨率、编码、音频、年份、评分、类型等标签可点击，打开同分类列表；左上角返回回到上一个详情；
-- 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；默认只删除库内硬链接，网页删除可勾选联动删除源文件和 Transmission 种子（整包清理，带多重校验）；
+- 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；默认只删除库内硬链接，网页删除可勾选联动删除源文件和 Transmission / qBittorrent 种子（整包清理，带多重校验）；
 - 播放进度保存在服务器的 `playback.json`，网页端和 iOS 客户端共享并自动续播；
 - 自动发现同目录 / Subs 目录的 MDC 外挂字幕（SRT / ASS / SSA / VTT）和视频内嵌文本字幕；网页端和 iOS 播放器都会自动选择中文字幕，支持关闭字幕、切换字幕轨道和 ±0.1/0.5 秒时间校准；
 - 支持未加密的 Blu-ray ISO 原盘：扫描 `.iso`，自动选择主播放列表并转码为 HLS；不能原画直连，AACS/BD+ 加密、DVD ISO 和蓝光菜单不支持；
@@ -25,7 +25,7 @@
 - 原生 iOS 播放器使用分段的 VOD HLS：GPU 每次生成约 300 秒窗口（CPU 约 120 秒），窗口末尾自动续播，解决 AVPlayer 把增长中的 EVENT 节目单当直播导致的拖动回退，也避免整段重封装长时间占用 NAS 磁盘。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.12.0`
+版本：`0.13.0`
 
 ## 界面预览
 
@@ -49,7 +49,7 @@
 http://192.168.5.221:18888/
 ```
 
-把已经硬链接好的视频直接放进这个目录（任意子目录也可以）。程序会实时监听目录，等文件写入完成后再读取；成功后页面会自动出现卡片，不需要点击刷新。自动读取不会修改任何源文件；硬链接文件会在海报右上角显示链条标记。只有详情页或卡片菜单手动确认删除时，才会删除本地视频文件并清理空文件夹；开启联动后，网页删除还可按勾选同步删除对应源文件和 Transmission 种子。
+把已经硬链接好的视频直接放进这个目录（任意子目录也可以）。程序会实时监听目录，等文件写入完成后再读取；成功后页面会自动出现卡片，不需要点击刷新。自动读取不会修改任何源文件；硬链接文件会在海报右上角显示链条标记。只有详情页或卡片菜单手动确认删除时，才会删除本地视频文件并清理空文件夹；开启联动后，网页删除还可按勾选同步删除对应源文件和 Transmission / qBittorrent 种子。
 
 > 只想测试识别时，可以放一个视频，再在旁边放一个 `poster.jpg`；不需要海报时，程序会读取视频内嵌封面，或者自动截一帧作为封面。
 
@@ -125,7 +125,7 @@ cd /vol2/@appshare/fn-deepseek-harness/自用播放器
 
 MDC 必须挂载整个父目录，不能把源目录和目标目录分别挂成两个 bind mount，否则跨挂载点硬链接会报 `EXDEV`。请确认 MDC 的硬链接输出目录配置为 `/media/library`；如果你在 MDC 里改成了别的目录，需要同步修改 `.env` 里的 `LIBRARY_DIR`。
 
-L-VIDEO 的 `/library` 挂载需要可写（不能带 `:ro`），否则详情页删除会提示媒体目录是只读挂载。默认情况下删除只作用于 L-VIDEO 挂载的输出目录；如果文件是 MDC 创建的硬链接，MDC 源目录里的文件和其他硬链接不受影响。开启“联动删除源文件和 Transmission 种子”后，网页删除弹窗勾选会通过 Transmission RPC 删除源文件和整个种子任务。
+L-VIDEO 的 `/library` 挂载需要可写（不能带 `:ro`），否则详情页删除会提示媒体目录是只读挂载。默认情况下删除只作用于 L-VIDEO 挂载的输出目录；如果文件是 MDC 创建的硬链接，MDC 源目录里的文件和其他硬链接不受影响。开启“联动删除源文件和下载器种子”后，网页删除弹窗勾选会通过 Transmission / qBittorrent API 删除源文件和对应种子任务。
 
 > 重要：MDC 网页设置里的“默认刮削整理目标路径”（`target_folder`）必须是 `/media/library`。如果保留默认 `/app`，`/app` 位于容器 overlay 根文件系统，而 `/media` 是单独的 btrfs 挂载，硬链接视频时会报 `Invalid cross-device link (os error 18)`。这不是 YAML 挂载的问题。
 
@@ -162,7 +162,7 @@ docker compose up -d --build
 注意：
 
 - 更新接口需要更新口令；删除接口不需要口令但要求 JSON 确认，且没有用户系统，因此两者都只适合在可信局域网使用。如果从公网访问，请放在 HTTPS 反向代理后面并增加认证。
-- 开启“联动删除源文件和 Transmission 种子”后，网页删除弹窗的联动勾选会删除整个种子的数据（包括同种子的广告/说明等文件），且无法撤销。请只在可信局域网开启，并按下面的条件确认。
+- 开启“联动删除源文件和下载器种子”后，网页删除弹窗的联动勾选会删除整个种子的数据（包括同种子的广告/说明等文件），且无法撤销。请只在可信局域网开启，并按下面的条件确认。
 
 ### 常见构建问题
 
@@ -211,7 +211,7 @@ mp4 m4v mkv avi mov wmv flv webm ts m2ts mts mpg mpeg vob rmvb rm
 
 ### 硬链接
 
-文件系统链接数 `st_nlink > 1` 时会显示硬链接标记和链接数。自动扫描不会创建、修改或删除硬链接；默认删除只会移除当前挂载目录中的路径，MDC 源文件和其他硬链接不受影响，所以磁盘空间只有在其他链接也删除后才会释放。开启联动删除并在网页弹窗勾选时，会由 Transmission 删除源文件和种子任务。
+文件系统链接数 `st_nlink > 1` 时会显示硬链接标记和链接数。自动扫描不会创建、修改或删除硬链接；默认删除只会移除当前挂载目录中的路径，MDC 源文件和其他硬链接不受影响，所以磁盘空间只有在其他链接也删除后才会释放。开启联动删除并在网页弹窗勾选时，会由 Transmission / qBittorrent 删除源文件和种子任务。
 
 ## 播放与显卡硬解
 
@@ -309,16 +309,19 @@ LVIDEO_NVIDIA_LIB_DIR=/实际包含 libcuda.so.1 的宿主机目录
 
 启动日志里应出现 `L-VIDEO: 已载入宿主机 NVIDIA 驱动库`；状态接口 `/api/status` 的 NVIDIA 候选路径应变为可用。手动模式依赖宿主机已经正常执行 `nvidia-smi`；如果宿主机本身 `nvidia-smi` 失败，先修驱动，容器无法替代驱动。
 
-## 联动删除源文件和 Transmission（TR）种子
+## 联动删除源文件和 Transmission / qBittorrent 种子
 
 默认删除只移除 `/library` 里的硬链接，不触碰源文件。L-VIDEO 可以按需开启联动：**只对硬链接视频生效**，删除库内硬链接时：
 
-1. 通过 Transmission RPC 取得 torrent 文件列表；
+1. 如果配置了 Transmission，会通过 RPC 读取所有 torrent 文件列表；如果配置了 qBittorrent，会通过 WebAPI 读取所有 torrent 及其文件列表；
 2. 用库内文件与源文件**相同 inode** 校验（只读挂载源目录到 `/source`），避免仅凭文件名/大小误删；
-3. 只匹配一个种子且该种子没有其他 ≥50 MB 的视频文件时，执行 `torrent-remove` 并带上 `delete-local-data=true`，移除种子任务、源视频和该种子数据；
-4. 最后删除 `/library` 中的硬链接并清理空文件夹。
+3. 对每个匹配到源 inode 的种子检查是否还包含其他 ≥50 MB 的视频文件；任何一个匹配种子包含多个大视频时，整次联动删除中止；
+4. 删除所有匹配到该源 inode 的种子：Transmission 使用 `torrent-remove` + `delete-local-data=true`，qBittorrent 使用 `/api/v2/torrents/delete` + `deleteFiles=true`；
+5. 最后删除 `/library` 中的硬链接并清理空文件夹。
 
-如果找不到对应种子、种子文件不是同一个 inode，或一个种子包含多个大视频（剧集包/分段片），接口会返回错误并保留媒体项，不会删除库内硬链接。此功能需要你确认种子是单视频包；多视频包建议直接在 Transmission 中处理。
+如果找不到对应种子、种子文件不是同一个 inode，或某个种子包含多个大视频（剧集包/分段片），接口会返回错误并保留媒体项，不会删除库内硬链接。此功能需要你确认种子是单视频包；多视频包建议直接在下载器中处理。
+
+**两个下载器都配置时都会检查；只要其中一个下载器检查失败（连接、认证、API 错误），整次联动删除会中止**，避免删了 Transmission 却留下 qBittorrent 的种子。
 
 ### 开启方法
 
@@ -329,15 +332,20 @@ LVIDEO_DELETE_SOURCE=true
 LVIDEO_TRANSMISSION_URL=http://host.docker.internal:1311/transmission/rpc
 LVIDEO_TRANSMISSION_USERNAME=admin
 LVIDEO_TRANSMISSION_PASSWORD=<Transmission docker-compose 里的 PASS>
+LVIDEO_QBITTORRENT_URL=http://host.docker.internal:8080
+LVIDEO_QBITTORRENT_USERNAME=admin
+LVIDEO_QBITTORRENT_PASSWORD=
 ```
+
+`LVIDEO_QBITTORRENT_PASSWORD` 可以留空：当前 qBittorrent 的 `bypass_auth_subnet_whitelist` 包含 `172.16/12` 和 `192.168/16`，L-VIDEO 容器访问时通常不需要登录。如果实际开启了 qB WebUI 认证，再填账号密码。留空 `LVIDEO_QBITTORRENT_URL` 可以只使用 Transmission；留空 Transmission 密码可以只使用 qBittorrent。
 
 `docker-compose.yml` 已为 L-VIDEO 增加：
 
-- `extra_hosts: host.docker.internal:host-gateway`，用于访问宿主机发布的 Transmission RPC；
+- `extra_hosts: host.docker.internal:host-gateway`，用于访问宿主机发布的 Transmission RPC / qBittorrent WebAPI；
 - `/vol1/1000/media` → `/source` 只读挂载，用于校验源文件 inode（不直接删除源文件）；挂载目标可用 `LVIDEO_SOURCE_MOUNT` 修改，程序和 compose 默认均为 `/source`；
-- `/api/status` 返回 `delete_source: true` 时，网页删除弹窗才会显示“同时删除源文件和 Transmission 种子”的勾选框。
+- `/api/status` 返回 `delete_source: true`（至少一个下载器已配置且源目录可用）时，网页删除弹窗才会显示“同时删除源文件和 Transmission / qBittorrent 种子”的勾选框。
 
-FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`，用户名为 `admin`。如果实际端口或路径不同，修改 `LVIDEO_TRANSMISSION_URL` / 用户名 / 密码即可。Transmission RPC 必须可从 L-VIDEO 容器访问；当前 compose 的默认地址是 `http://host.docker.internal:1311/transmission/rpc`。
+FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`，qBittorrent 映射到 `8080`；Transmission 用户名 `admin`，qB 用户名 `admin`。如果实际端口、路径或认证不同，修改上述环境变量即可。Transmission RPC 和 qB WebAPI 必须可从 L-VIDEO 容器访问。
 
 > App 删除目前只删除库内硬链接，不发送 `delete_source`；联动删除在网页删除弹窗中勾选后生效。这样 App 原有确认文案不会误导。
 
@@ -415,7 +423,7 @@ FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`�
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission 种子匹配、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission/qBittorrent 种子匹配、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -437,7 +445,7 @@ python3 -m unittest discover -s tests -v
 | GET | `/api/stream/<id>` | 原始视频流，支持 Range |
 | POST | `/api/play/<id>` | 创建播放：`{"mode":"auto|direct|transcode|gpu|software","quality":"auto|original|1080|720|480","start":秒数,"vod":true}`；`vod` 仅由原生 iOS 播放器使用，返回带 `window_end` 的 VOD HLS；网页端不传 `vod`，保持 EVENT HLS |
 | POST | `/api/session/<session>/stop` | 停止一个 HLS 转码会话 |
-| POST | `/api/item/<id>/delete` | 删除实际视频文件并向上清理空文件夹；`Content-Type: application/json`，请求体 `{"confirm":true,"delete_source":false}`；`delete_source:true` 时仅对硬链接媒体尝试删除对应 Transmission 种子及源文件；返回删除结果和最新媒体库快照 |
+| POST | `/api/item/<id>/delete` | 删除实际视频文件并向上清理空文件夹；`Content-Type: application/json`，请求体 `{"confirm":true,"delete_source":false}`；`delete_source:true` 时仅对硬链接媒体尝试删除对应 Transmission / qBittorrent 种子及源文件；返回删除结果和最新媒体库快照 |
 | GET | `/hls/<session>/<file>` | HLS 播放列表 / 分片 |
 | POST | `/api/update` | 检查并应用 GitHub 上的最新代码；请求头 `X-Update-Token` 必须匹配 `LVIDEO_UPDATE_TOKEN` |
 

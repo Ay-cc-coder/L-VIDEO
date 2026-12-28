@@ -960,8 +960,8 @@
       && els.deleteDialogCascade.checked
     );
     if (cascade) {
-      els.deleteDialogNote.textContent = '将永久删除本地视频文件、对应的源文件，并从 Transmission 移除整个种子任务（包含该种子中的其他文件）；此操作无法撤销。';
-      els.deleteDialogHint.textContent = '只对硬链接媒体生效：源文件与当前视频通过 inode 校验，种子含多个大视频时会中止，避免误删。';
+      els.deleteDialogNote.textContent = '将永久删除本地视频文件、对应的源文件，并从 Transmission / qBittorrent 移除对应种子任务（包含该种子中的其他文件）；此操作无法撤销。';
+      els.deleteDialogHint.textContent = '只对硬链接媒体生效：源文件与当前视频通过 inode 校验，种子含多个大视频时会中止；Transmission 和 qBittorrent 都会被检查。';
       els.deleteDialogHint.hidden = false;
     } else {
       els.deleteDialogNote.textContent = '将永久删除本地视频文件，并清理因此变空的上级文件夹；同目录下的 NFO、海报、字幕等其他文件不会删除。此操作无法撤销。';
@@ -1053,7 +1053,7 @@
       if (result && result.source_deleted) {
         const torrents = Array.isArray(result.torrent_removed) ? result.torrent_removed : [];
         message += torrents.length
-          ? `；已删除源文件并从 Transmission 移除 ${torrents.length} 个种子`
+          ? `；已删除源文件并从下载器移除 ${torrents.length} 个种子`
           : '；已删除源文件';
       }
       if (result && Array.isArray(result.cleanup_errors) && result.cleanup_errors.length) {

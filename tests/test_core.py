@@ -739,6 +739,94 @@ class TransmissionRpcTests(unittest.TestCase):
         self.assertTrue(received[1]["body"]["arguments"]["delete-local-data"])
 
 
+class QBittorrentRpcTests(unittest.TestCase):
+    def test_login_cookie_list_and_remove(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs
+
+        received = {"login": 0, "delete": None}
+
+        class Handler(BaseHTTPRequestHandler):
+            def _has_cookie(self):
+                return "SID=abc" in (self.headers.get("Cookie") or "")
+
+            def _json(self, data):
+                payload = json.dumps(data).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                if self.path.startswith("/api/v2/torrents/info"):
+                    if not self._has_cookie():
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    self._json([{"hash": "h1", "name": "QB release"}])
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8")
+                form = parse_qs(body)
+                if self.path == "/api/v2/auth/login":
+                    received["login"] += 1
+                    if form.get("username") == ["admin"] and form.get("password") == ["pass"]:
+                        payload = b"Ok."
+                        self.send_response(200)
+                        self.send_header("Set-Cookie", "SID=abc; Path=/")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Length", "6")
+                        self.end_headers()
+                        self.wfile.write(b"Fails.")
+                    return
+                if self.path == "/api/v2/torrents/delete":
+                    if not self._has_cookie():
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    received["delete"] = form
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            rpc = server.QBittorrentRpc(
+                f"http://127.0.0.1:{httpd.server_port}",
+                "admin",
+                "pass",
+            )
+            torrents = rpc.list_torrents()
+            rpc.remove(["h1", "h2"], delete_data=True)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(torrents, [{"hash": "h1", "name": "QB release"}])
+        self.assertEqual(received["login"], 1)
+        self.assertEqual(received["delete"]["hashes"], ["h1|h2"])
+        self.assertEqual(received["delete"]["deleteFiles"], ["true"])
+
+
 class CascadeDeleteTests(unittest.TestCase):
     def test_size_match_and_code_disambiguation(self) -> None:
         torrents = [
@@ -789,6 +877,8 @@ class CascadeDeleteTests(unittest.TestCase):
             app.transmission_url = "http://tr/transmission/rpc"
             app.transmission_username = "admin"
             app.transmission_password = "secret"
+            app.transmission_ready = True
+            app.qbittorrent_ready = False
             app.delete_source_enabled = True
             FakeRpc.file = source
             FakeRpc.removed = []
@@ -801,6 +891,63 @@ class CascadeDeleteTests(unittest.TestCase):
             self.assertTrue(result["source_deleted"])
             self.assertEqual(result["torrent_removed"], ["START-695"])
             self.assertEqual(FakeRpc.removed, [([7], True)])
+
+    def test_qbittorrent_inode_match_and_remove(self) -> None:
+        class FakeLibrary:
+            def __init__(self, item):
+                self.item = item
+            def get_item(self, item_id):
+                return self.item
+
+        class FakeQb:
+            removed = []
+            def __init__(self, *args, **kwargs):
+                pass
+            def list_torrents(self):
+                return [{
+                    "hash": "abc123",
+                    "name": "QB release",
+                    "save_path": "/media/download/刷流/天空",
+                    "total_size": self.file.stat().st_size,
+                }]
+            def list_files(self, torrent_hash):
+                return [{"name": "QB release/movie.mp4", "size": self.file.stat().st_size}]
+            def remove(self, hashes, delete_data=True):
+                FakeQb.removed.append((hashes, delete_data))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source_root = base / "source"
+            source_dir = source_root / "download" / "刷流" / "天空" / "QB release"
+            source_dir.mkdir(parents=True)
+            source = source_dir / "movie.mp4"
+            source.write_bytes(b"video-data")
+            library = base / "library"
+            library.mkdir()
+            target = library / "movie.mp4"
+            os.link(source, target)
+            item = {"id": "item", "path": str(target), "hardlinked": True}
+            app = object.__new__(server.App)
+            app.library = FakeLibrary(item)
+            app.source_root = source_root
+            app.transmission_ready = False
+            app.qbittorrent_ready = True
+            app.qbittorrent_url = "http://qb:8080"
+            app.qbittorrent_username = ""
+            app.qbittorrent_password = ""
+            app.delete_source_enabled = True
+            FakeQb.file = source
+            FakeQb.removed = []
+            original = server.QBittorrentRpc
+            server.QBittorrentRpc = FakeQb
+            try:
+                result = app.delete_source_for_item("item")
+            finally:
+                server.QBittorrentRpc = original
+            self.assertTrue(result["source_deleted"])
+            self.assertEqual(result["torrent_removed"], ["QB release"])
+            self.assertEqual(result["torrent_managers"], ["qBittorrent"])
+            self.assertEqual(FakeQb.removed, [(["abc123"], True)])
 
     def test_shared_large_video_torrent_is_rejected(self) -> None:
         class FakeLibrary:
@@ -842,6 +989,8 @@ class CascadeDeleteTests(unittest.TestCase):
             app.transmission_url = "http://tr/transmission/rpc"
             app.transmission_username = "admin"
             app.transmission_password = "secret"
+            app.transmission_ready = True
+            app.qbittorrent_ready = False
             app.delete_source_enabled = True
             FakeRpc.file = source
             original = server.TransmissionRpc

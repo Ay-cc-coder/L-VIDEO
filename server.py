@@ -21,6 +21,7 @@ import ctypes.util
 import errno
 import hashlib
 import html
+import http.cookiejar
 import io
 import json
 import mimetypes
@@ -52,7 +53,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.12.0"
+APP_VERSION = "0.13.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -235,6 +236,9 @@ class Config:
     transmission_url: str = ""
     transmission_username: str = ""
     transmission_password: str = ""
+    qbittorrent_url: str = ""
+    qbittorrent_username: str = ""
+    qbittorrent_password: str = ""
     source_mount: str = "/source"
 
 
@@ -3940,6 +3944,123 @@ class TransmissionRpc:
         self._post("torrent-remove", {"ids": ids, "delete-local-data": bool(delete_data)})
 
 
+class QBittorrentRpc:
+    """极简 qBittorrent WebAPI 客户端。
+
+    qB 的 IP 白名单/本地免认证通常允许来自局域网和 Docker 网段的请求；只有收到
+    401/403 时才尝试用配置的账号密码登录。删除种子时使用 deleteFiles=true。
+    """
+
+    def __init__(self, url: str, username: str, password: str, timeout: float = 20.0) -> None:
+        base = (url or "").strip().rstrip("/")
+        if base.endswith("/api/v2"):
+            base = base[:-len("/api/v2")].rstrip("/")
+        self.base = base
+        self.username = username
+        self.password = password
+        self.timeout = timeout
+        self._logged_in = False
+        self._cookie_jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._cookie_jar)
+        )
+
+    def _request_headers(self) -> dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "Referer": self.base + "/",
+            "Origin": self.base,
+        }
+
+    def _login(self) -> None:
+        if self._logged_in:
+            return
+        if not self.username or not self.password:
+            raise ApiError(
+                502,
+                "qBittorrent 需要登录，请设置 LVIDEO_QBITTORRENT_USERNAME / LVIDEO_QBITTORRENT_PASSWORD",
+            )
+        payload = urllib.parse.urlencode({
+            "username": self.username,
+            "password": self.password,
+        }).encode("utf-8")
+        headers = self._request_headers()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        request = urllib.request.Request(
+            self.base + "/api/v2/auth/login",
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                text = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            raise ApiError(502, f"qBittorrent 登录失败：HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ApiError(502, f"无法连接 qBittorrent：{exc}") from exc
+        if text.strip() != "Ok.":
+            raise ApiError(502, "qBittorrent 认证失败，请检查 LVIDEO_QBITTORRENT_USERNAME / PASSWORD")
+        self._logged_in = True
+
+    def _request(
+        self,
+        path: str,
+        params: Optional[dict[str, str]] = None,
+        data: Optional[bytes] = None,
+        method: str = "GET",
+    ) -> bytes:
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        for attempt in range(2):
+            headers = self._request_headers()
+            if data is not None:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with self._opener.open(request, timeout=self.timeout) as response:
+                    return response.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403) and attempt == 0:
+                    self._login()
+                    continue
+                if exc.code in (401, 403):
+                    raise ApiError(
+                        502,
+                        "qBittorrent 认证失败，请检查 LVIDEO_QBITTORRENT_USERNAME / PASSWORD",
+                    ) from exc
+                raise ApiError(502, f"qBittorrent API 返回 HTTP {exc.code}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise ApiError(502, f"无法连接 qBittorrent：{exc}") from exc
+        raise ApiError(502, "qBittorrent API 认证失败")
+
+    def list_torrents(self) -> list[dict[str, Any]]:
+        raw = self._request("/api/v2/torrents/info")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(502, "qBittorrent API 返回内容无法解析") from exc
+        return data if isinstance(data, list) else []
+
+    def list_files(self, torrent_hash: str) -> list[dict[str, Any]]:
+        raw = self._request("/api/v2/torrents/files", {"hash": torrent_hash})
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(502, "qBittorrent 文件列表无法解析") from exc
+        return data if isinstance(data, list) else []
+
+    def remove(self, hashes: list[str], delete_data: bool = True) -> None:
+        if not hashes:
+            return
+        payload = urllib.parse.urlencode({
+            "hashes": "|".join(hashes),
+            "deleteFiles": "true" if delete_data else "false",
+        }).encode("utf-8")
+        self._request("/api/v2/torrents/delete", data=payload, method="POST")
+
+
 class App:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -3977,24 +4098,29 @@ class App:
         self.transmission_url = (config.transmission_url or "").strip()
         self.transmission_username = (config.transmission_username or "").strip()
         self.transmission_password = config.transmission_password or ""
+        self.qbittorrent_url = (config.qbittorrent_url or "").strip()
+        self.qbittorrent_username = (config.qbittorrent_username or "").strip()
+        self.qbittorrent_password = config.qbittorrent_password or ""
+        self.transmission_ready = bool(
+            self.transmission_url and self.transmission_username and self.transmission_password
+        )
+        self.qbittorrent_ready = bool(self.qbittorrent_url)
         self.delete_source_enabled = bool(
             config.delete_source
-            and self.transmission_url
-            and self.transmission_username
-            and self.transmission_password
             and self.source_root.is_dir()
+            and (self.transmission_ready or self.qbittorrent_ready)
         )
 
-    def _transmission_candidate_path(self, torrent: dict[str, Any], file_entry: dict[str, Any]) -> Optional[Path]:
-        """把 Transmission 容器内 /media/... 的文件路径映射到本容器的 /source/...。"""
-        download_dir = str(torrent.get("downloadDir") or "").rstrip("/")
-        name = str(file_entry.get("name") or "")
+    def _source_candidate_path(self, base_dir: str, name: str) -> Optional[Path]:
+        """把下载器容器内 /media/... 的文件路径映射到本容器的 /source/...。"""
+        base_dir = str(base_dir or "").rstrip("/")
+        name = str(name or "")
         if not name or name.startswith("/"):
             return None
-        if download_dir == "/media":
+        if base_dir == "/media":
             relative = ""
-        elif download_dir.startswith("/media/"):
-            relative = download_dir[len("/media/"):]
+        elif base_dir.startswith("/media/"):
+            relative = base_dir[len("/media/"):]
         else:
             return None
         try:
@@ -4007,14 +4133,105 @@ class App:
             return None
         return candidate
 
-    def delete_source_for_item(self, item_id: str) -> dict[str, Any]:
-        """只对硬链接媒体生效：在 Transmission 找到源文件对应种子并整包删除。
+    def _transmission_candidate_path(self, torrent: dict[str, Any], file_entry: dict[str, Any]) -> Optional[Path]:
+        return self._source_candidate_path(
+            str(torrent.get("downloadDir") or ""),
+            str(file_entry.get("name") or ""),
+        )
 
-        用源文件与媒体库硬链接共享 inode 来验证，不能只凭文件名；如果种子包含
-        多个大视频（剧集包、分段片），会中止并返回错误，避免误删整包。
+    def _qbittorrent_candidate_path(self, torrent: dict[str, Any], file_entry: dict[str, Any]) -> Optional[Path]:
+        return self._source_candidate_path(
+            str(torrent.get("save_path") or ""),
+            str(file_entry.get("name") or ""),
+        )
+
+    def _verified_transmission_matches(
+        self,
+        torrents: list[dict[str, Any]],
+        target: Path,
+        target_size: int,
+    ) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        for torrent, files in _match_transmission_torrents(torrents, target_size):
+            matched_files = []
+            for file_entry in files:
+                candidate = self._transmission_candidate_path(torrent, file_entry)
+                if candidate is None:
+                    continue
+                try:
+                    if os.path.samefile(target, candidate):
+                        matched_files.append(file_entry)
+                except OSError:
+                    continue
+            if not matched_files:
+                continue
+            torrent_id = _safe_int(torrent.get("id"))
+            if torrent_id is None:
+                raise ApiError(502, "Transmission 返回的种子缺少 id")
+            matches.append({
+                "manager": "Transmission",
+                "id": torrent_id,
+                "name": str(torrent.get("name") or torrent_id),
+                "files": list(torrent.get("files") or []),
+                "matched_files": matched_files,
+            })
+        return matches
+
+    def _verified_qbittorrent_matches(
+        self,
+        qb: QBittorrentRpc,
+        torrents: list[dict[str, Any]],
+        target: Path,
+        target_size: int,
+    ) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        for torrent in torrents:
+            torrent_hash = str(torrent.get("hash") or "").strip()
+            if not torrent_hash:
+                continue
+            total = max(
+                _safe_int(torrent.get("size")) or 0,
+                _safe_int(torrent.get("total_size")) or 0,
+            )
+            if total and target_size > total:
+                continue
+            files = qb.list_files(torrent_hash)
+            candidates = [
+                entry for entry in files
+                if _safe_int(entry.get("size")) == target_size
+            ]
+            if not candidates:
+                continue
+            matched_files = []
+            for file_entry in candidates:
+                candidate = self._qbittorrent_candidate_path(torrent, file_entry)
+                if candidate is None:
+                    continue
+                try:
+                    if os.path.samefile(target, candidate):
+                        matched_files.append(file_entry)
+                except OSError:
+                    continue
+            if not matched_files:
+                continue
+            matches.append({
+                "manager": "qBittorrent",
+                "id": torrent_hash,
+                "name": str(torrent.get("name") or torrent_hash),
+                "files": files,
+                "matched_files": matched_files,
+            })
+        return matches
+
+    def delete_source_for_item(self, item_id: str) -> dict[str, Any]:
+        """只对硬链接媒体生效：在 Transmission / qBittorrent 找到同一 inode 的源种子并删除。
+
+        两个下载器都配置时会同时检查；只要有一个下载器检查失败就中止，防止留下
+        另一个仍在做种的种子。找到多个同 inode 种子时全部删除；种子包含其他大
+        视频（剧集包、分段片）时会中止，避免误删整包。
         """
         if not self.delete_source_enabled:
-            raise ApiError(400, "服务器没有启用源文件和 Transmission 联动删除")
+            raise ApiError(400, "服务器没有启用源文件和下载器联动删除")
         item = self.library.get_item(item_id)
         if not item:
             raise ApiError(404, "媒体项不存在")
@@ -4030,67 +4247,98 @@ class App:
         if target_stat.st_size <= 0:
             raise ApiError(400, "媒体文件大小无效")
 
-        rpc = TransmissionRpc(
-            self.transmission_url,
-            self.transmission_username,
-            self.transmission_password,
-        )
-        torrents = rpc.list_torrents()
-        candidates = _match_transmission_torrents(torrents, target_stat.st_size)
-        if not candidates:
+        managers: list[str] = []
+        if self.transmission_ready:
+            managers.append("Transmission")
+        if self.qbittorrent_ready:
+            managers.append("qBittorrent")
+        if not managers:
+            raise ApiError(400, "服务器没有配置可用的下载器")
+        manager_label = " / ".join(managers)
+
+        matches: list[dict[str, Any]] = []
+        errors: list[str] = []
+        if self.transmission_ready:
+            try:
+                rpc = TransmissionRpc(
+                    self.transmission_url,
+                    self.transmission_username,
+                    self.transmission_password,
+                )
+                torrents = rpc.list_torrents()
+                matches.extend(self._verified_transmission_matches(torrents, target, target_stat.st_size))
+            except ApiError as exc:
+                errors.append(f"Transmission：{exc.message}")
+        if self.qbittorrent_ready:
+            try:
+                qb = QBittorrentRpc(
+                    self.qbittorrent_url,
+                    self.qbittorrent_username,
+                    self.qbittorrent_password,
+                )
+                torrents = qb.list_torrents()
+                matches.extend(self._verified_qbittorrent_matches(qb, torrents, target, target_stat.st_size))
+            except ApiError as exc:
+                errors.append(f"qBittorrent：{exc.message}")
+        if errors:
+            raise ApiError(502, "检查下载器失败：" + "；".join(errors))
+        if not matches:
             raise ApiError(
                 409,
-                "没有在 Transmission 中找到这个视频对应的种子；请取消勾选“同时删除源文件和种子”后只删除库内硬链接",
+                f"没有在 {manager_label} 中找到这个视频对应的种子；请取消勾选“同时删除源文件和种子”后只删除库内硬链接",
             )
 
-        verified: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
-        for torrent, files in candidates:
-            matched_files = []
-            for file_entry in files:
-                candidate = self._transmission_candidate_path(torrent, file_entry)
-                if candidate is None:
+        for match in matches:
+            matched_names = {
+                str(entry.get("name") or "")
+                for entry in match.get("matched_files") or []
+            }
+            other_large = []
+            for entry in match.get("files") or []:
+                name = str(entry.get("name") or "")
+                if name in matched_names:
                     continue
-                try:
-                    if os.path.samefile(target, candidate):
-                        matched_files.append(file_entry)
-                except OSError:
-                    continue
-            if matched_files:
-                verified.append((torrent, matched_files))
-        if not verified:
-            raise ApiError(409, "种子中的文件与这个硬链接不是同一个 inode，已中止联动删除")
-        if len(verified) > 1:
-            raise ApiError(409, "多个 Transmission 种子同时指向这个源文件，请手动处理")
-        torrent, matched_files = verified[0]
-        torrent_id = _safe_int(torrent.get("id"))
-        if torrent_id is None:
-            raise ApiError(502, "Transmission 返回的种子缺少 id")
+                length = _safe_int(entry.get("length") or entry.get("size")) or 0
+                if length >= 50 * 1024 * 1024 and Path(name).suffix.lower() in VIDEO_EXTS:
+                    other_large.append(name)
+            if other_large:
+                raise ApiError(
+                    409,
+                    f"这个 {match['manager']} 种子还包含其他较大的视频文件，已中止“整包删除”以避免误删；可在下载器中手动确认",
+                )
 
-        matched_names = {str(entry.get("name") or "") for entry in matched_files}
-        other_large = []
-        for entry in torrent.get("files") or []:
-            name = str(entry.get("name") or "")
-            if name in matched_names:
-                continue
-            length = _safe_int(entry.get("length")) or 0
-            if length >= 50 * 1024 * 1024 and Path(name).suffix.lower() in VIDEO_EXTS:
-                other_large.append(name)
-        if other_large:
-            raise ApiError(
-                409,
-                "这个种子还包含其他较大的视频文件，已中止“整包删除”以避免误删；可在 Transmission 中手动确认",
-            )
-
-        torrent_name = str(torrent.get("name") or torrent_id)
+        transmission_ids = [
+            int(match["id"]) for match in matches if match["manager"] == "Transmission"
+        ]
+        qbittorrent_hashes = [
+            str(match["id"]) for match in matches if match["manager"] == "qBittorrent"
+        ]
         try:
-            rpc.remove([torrent_id], delete_data=True)
+            if transmission_ids:
+                rpc = TransmissionRpc(
+                    self.transmission_url,
+                    self.transmission_username,
+                    self.transmission_password,
+                )
+                rpc.remove(transmission_ids, delete_data=True)
+            if qbittorrent_hashes:
+                qb = QBittorrentRpc(
+                    self.qbittorrent_url,
+                    self.qbittorrent_username,
+                    self.qbittorrent_password,
+                )
+                qb.remove(qbittorrent_hashes, delete_data=True)
         except ApiError as exc:
-            raise ApiError(502, f"删除 Transmission 种子失败：{exc.message}") from exc
-        _log(f"联动删除源文件/Transmission 种子：{torrent_name}")
+            raise ApiError(502, f"删除下载器种子失败：{exc.message}") from exc
+
+        names = [str(match.get("name") or match.get("id")) for match in matches]
+        _log(f"联动删除源文件/种子：{', '.join(names)}")
         return {
             "source_deleted": True,
-            "torrent_removed": [torrent_name],
-            "torrent_ids": [torrent_id],
+            "torrent_removed": names,
+            "torrent_managers": sorted({str(match["manager"]) for match in matches}),
+            "torrent_ids": transmission_ids,
+            "qbittorrent_hashes": qbittorrent_hashes,
         }
 
     def start(self) -> None:
@@ -4944,6 +5192,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     transmission_url = (os.environ.get("LVIDEO_TRANSMISSION_URL") or "").strip()
     transmission_username = (os.environ.get("LVIDEO_TRANSMISSION_USERNAME") or "").strip()
     transmission_password = os.environ.get("LVIDEO_TRANSMISSION_PASSWORD") or ""
+    qbittorrent_url = (os.environ.get("LVIDEO_QBITTORRENT_URL") or "").strip()
+    qbittorrent_username = (os.environ.get("LVIDEO_QBITTORRENT_USERNAME") or "").strip()
+    qbittorrent_password = os.environ.get("LVIDEO_QBITTORRENT_PASSWORD") or ""
     source_mount = (os.environ.get("LVIDEO_SOURCE_MOUNT") or "/source").strip() or "/source"
     config = Config(
         roots=roots,
@@ -4961,6 +5212,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         transmission_url=transmission_url,
         transmission_username=transmission_username,
         transmission_password=transmission_password,
+        qbittorrent_url=qbittorrent_url,
+        qbittorrent_username=qbittorrent_username,
+        qbittorrent_password=qbittorrent_password,
         source_mount=source_mount,
     )
 
