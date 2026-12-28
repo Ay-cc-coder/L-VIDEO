@@ -71,6 +71,12 @@
     deleteTarget: null,
     deleteBusy: false,
     deleteReturnFocus: null,
+    settings: null,
+    settingsLoaded: false,
+    settingsDirty: false,
+    settingsBusy: false,
+    settingsTesting: null,
+    settingsReturnFocus: null,
     cardMenu: null,
     player: null,
     playSeq: 0,
@@ -111,6 +117,13 @@
       'playerInfoBody', 'toast', 'toastText',
       'deleteDialog', 'deleteDialogFile', 'deleteDialogNote', 'deleteDialogHint', 'deleteDialogCascadeWrap',
       'deleteDialogCascade', 'deleteDialogError', 'deleteCancel', 'deleteConfirm',
+      'settingsButton', 'settingsDialog', 'settingsClose', 'settingsForm', 'settingsDeleteSource',
+      'settingsTrUrl', 'settingsTrUser', 'settingsTrPass', 'settingsTrClearWrap', 'settingsTrClear', 'settingsTestTr',
+      'settingsQbUrl', 'settingsQbUser', 'settingsQbPass', 'settingsQbClearWrap', 'settingsQbClear', 'settingsTestQb',
+      'settingsMdcUrl', 'settingsMdcUser', 'settingsMdcPass', 'settingsMdcClearWrap', 'settingsMdcClear',
+      'settingsTestMdc', 'settingsSourceInfo', 'settingsError', 'settingsStatus',
+      'settingsSave', 'settingsDone', 'settingsTestSection', 'settingsTestTitle', 'settingsTestSummary',
+      'settingsTestTableWrap', 'settingsTestTable', 'settingsTestTableBody', 'settingsTestEmpty',
       'cardMenu', 'cardMenuPlay', 'cardMenuDetail', 'cardMenuDelete',
     ];
     for (const id of ids) {
@@ -1071,6 +1084,282 @@
       window.requestAnimationFrame(() => {
         if (els.deleteDialog.open) els.deleteCancel.focus({ preventScroll: true });
       });
+    }
+  }
+
+  // ---- 设置 ----
+
+  async function openSettings(trigger) {
+    if (!els.settingsDialog || els.settingsDialog.open) return;
+    state.settingsReturnFocus = trigger || document.activeElement;
+    try {
+      const settings = await api('/api/settings', { timeoutMs: 10000 });
+      state.settingsLoaded = true;
+      renderSettings(settings);
+      clearSettingsTest();
+      setSettingsError('');
+      setSettingsStatus('');
+      els.settingsDialog.showModal();
+      syncBodyLock();
+      window.requestAnimationFrame(() => {
+        if (els.settingsDialog.open) els.settingsClose.focus({ preventScroll: true });
+      });
+    } catch (error) {
+      showToast((error && error.message) || '读取设置失败', 5000);
+    }
+  }
+
+  function closeSettings(force = false) {
+    if (!els.settingsDialog || !els.settingsDialog.open) return;
+    if (!force && state.settingsDirty) {
+      if (!window.confirm('有未保存的设置，确定关闭？')) return;
+    }
+    state.settingsDirty = false;
+    els.settingsDialog.close();
+  }
+
+  function renderSettings(settings) {
+    const value = settings || {};
+    state.settings = value;
+    els.settingsDeleteSource.checked = Boolean(value.delete_source);
+    const transmission = value.transmission || {};
+    const qbittorrent = value.qbittorrent || {};
+    const mdc = value.mdc || {};
+    els.settingsTrUrl.value = transmission.url || '';
+    els.settingsTrUser.value = transmission.username || '';
+    els.settingsTrPass.value = '';
+    els.settingsTrPass.placeholder = transmission.password_set ? '已保存；留空不修改' : '未设置';
+    els.settingsTrClearWrap.hidden = !transmission.password_set;
+    els.settingsTrClear.checked = false;
+    els.settingsQbUrl.value = qbittorrent.url || '';
+    els.settingsQbUser.value = qbittorrent.username || '';
+    els.settingsQbPass.value = '';
+    els.settingsQbPass.placeholder = qbittorrent.password_set ? '已保存；留空不修改' : '未设置';
+    els.settingsQbClearWrap.hidden = !qbittorrent.password_set;
+    els.settingsQbClear.checked = false;
+    els.settingsMdcUrl.value = mdc.url || '';
+    els.settingsMdcUser.value = mdc.username || '';
+    els.settingsMdcPass.value = '';
+    els.settingsMdcPass.placeholder = mdc.password_set ? '已保存；留空不修改' : '未设置';
+    els.settingsMdcClearWrap.hidden = !mdc.password_set;
+    els.settingsMdcClear.checked = false;
+    const source = value.source || {};
+    els.settingsSourceInfo.textContent = source.available
+      ? `源目录 ${source.mount || '/source'} 已只读挂载，可用于校验硬链接 inode。`
+      : `警告：源目录 ${source.mount || '/source'} 不可用，访问种子测试将无法查看硬链接关系。`;
+    state.settingsDirty = false;
+    clearSettingsTest();
+  }
+
+  function setSettingsError(message) {
+    if (!els.settingsError) return;
+    els.settingsError.textContent = message || '';
+    els.settingsError.hidden = !message;
+  }
+
+  function setSettingsStatus(message) {
+    if (!els.settingsStatus) return;
+    els.settingsStatus.textContent = message || '';
+    els.settingsStatus.hidden = !message;
+  }
+
+  function clearSettingsTest() {
+    if (!els.settingsTestSection) return;
+    els.settingsTestSection.hidden = true;
+    els.settingsTestSummary.textContent = '';
+    els.settingsTestTableWrap.hidden = true;
+    els.settingsTestTable.hidden = true;
+    els.settingsTestEmpty.hidden = true;
+    clearNode(els.settingsTestTableBody);
+  }
+
+  function onSettingsEdited() {
+    if (!els.settingsDialog || !els.settingsDialog.open) return;
+    state.settingsDirty = true;
+    clearSettingsTest();
+    setSettingsError('');
+    setSettingsStatus('');
+  }
+
+  function settingsPayload() {
+    return {
+      delete_source: Boolean(els.settingsDeleteSource.checked),
+      transmission: {
+        url: els.settingsTrUrl.value.trim(),
+        username: els.settingsTrUser.value.trim(),
+        password: els.settingsTrPass.value,
+        clear_password: Boolean(els.settingsTrClear.checked),
+      },
+      qbittorrent: {
+        url: els.settingsQbUrl.value.trim(),
+        username: els.settingsQbUser.value.trim(),
+        password: els.settingsQbPass.value,
+        clear_password: Boolean(els.settingsQbClear.checked),
+      },
+      mdc: {
+        url: els.settingsMdcUrl.value.trim(),
+        username: els.settingsMdcUser.value.trim(),
+        password: els.settingsMdcPass.value,
+        clear_password: Boolean(els.settingsMdcClear.checked),
+      },
+    };
+  }
+
+  function updateSettingsControls() {
+    const busy = state.settingsBusy || Boolean(state.settingsTesting);
+    const testButtons = [
+      ['settingsTestTr', 'transmission', '测试访问'],
+      ['settingsTestQb', 'qbittorrent', '测试访问'],
+      ['settingsTestMdc', 'mdc', '测试 MDC 登录'],
+    ];
+    if (els.settingsSave) els.settingsSave.disabled = busy;
+    for (const [id, manager, idleLabel] of testButtons) {
+      const button = els[id];
+      if (!button) continue;
+      button.disabled = busy;
+      button.textContent = state.settingsTesting === manager ? '测试中…' : idleLabel;
+    }
+  }
+
+  async function saveSettings({ silent = false } = {}) {
+    if (state.settingsBusy) return false;
+    state.settingsBusy = true;
+    updateSettingsControls();
+    setSettingsError('');
+    try {
+      const response = await api('/api/settings', {
+        method: 'POST',
+        body: settingsPayload(),
+        timeoutMs: 30000,
+      });
+      if (!response || !response.settings) throw new Error('服务器没有返回设置');
+      renderSettings(response.settings);
+      await loadStatus({ silent: true });
+      if (!silent) setSettingsStatus('设置已保存');
+      return true;
+    } catch (error) {
+      setSettingsError((error && error.message) || '保存设置失败');
+      return false;
+    } finally {
+      state.settingsBusy = false;
+      updateSettingsControls();
+    }
+  }
+
+  function formatSettingsTestSummary(result) {
+    let summary = `${result.torrent_count || 0} 个种子，${result.file_count || 0} 个文件；库内硬链接 ${result.library_hardlink_count || 0} 个，同 inode 匹配 ${result.matched_library_count || 0} 个`;
+    if ((result.matched_hardlinks || 0) > (result.matched_library_count || 0)) {
+      summary += `（${result.matched_hardlinks} 条种子文件记录）`;
+    }
+    if (result.size_only_matches) {
+      summary += `；仅大小相同 ${result.size_only_matches} 条（不是硬链接，不会联动删除）`;
+    }
+    if (!result.mapping_available && result.mapping_error) {
+      summary += `；${result.mapping_error}`;
+    }
+    return summary;
+  }
+
+  function renderSettingsTestError(manager, message) {
+    const labels = { transmission: 'Transmission', qbittorrent: 'qBittorrent', mdc: 'MDC' };
+    els.settingsTestSection.hidden = false;
+    els.settingsTestTitle.textContent = `${labels[manager] || manager} · 访问失败`;
+    els.settingsTestSummary.textContent = message || '访问失败';
+    els.settingsTestTableWrap.hidden = true;
+    els.settingsTestTable.hidden = true;
+    els.settingsTestEmpty.hidden = true;
+    clearNode(els.settingsTestTableBody);
+  }
+
+  function renderDownloaderTestResult(result) {
+    els.settingsTestSection.hidden = false;
+    els.settingsTestTitle.textContent = `${result.manager} · 访问成功`;
+    els.settingsTestSummary.textContent = formatSettingsTestSummary(result);
+    clearNode(els.settingsTestTableBody);
+    const rows = Array.isArray(result.links) ? result.links : [];
+    els.settingsTestTableWrap.hidden = false;
+    if (!result.mapping_available || rows.length === 0) {
+      els.settingsTestTable.hidden = true;
+      els.settingsTestEmpty.hidden = false;
+      els.settingsTestEmpty.textContent = !result.mapping_available
+        ? (result.mapping_error || '源目录不可用，无法查看映射。')
+        : `连接正常，但没有找到与库内硬链接视频同大小的种子文件。当前有 ${result.library_hardlink_count || 0} 个库内硬链接视频。`;
+      return;
+    }
+    els.settingsTestTable.hidden = false;
+    els.settingsTestEmpty.hidden = true;
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      tr.appendChild(makeEl('td', '', row.manager || ''));
+      const torrentCell = makeEl('td', '', row.torrent_name || '');
+      torrentCell.title = row.torrent_name || '';
+      tr.appendChild(torrentCell);
+      const fileCell = document.createElement('td');
+      const fileCode = makeEl('code', '', row.file_name || '');
+      fileCode.title = row.file_name || '';
+      fileCell.appendChild(fileCode);
+      tr.appendChild(fileCell);
+      const sourceCell = document.createElement('td');
+      const sourceCode = makeEl('code', '', row.source_path || '');
+      sourceCode.title = row.source_path || '';
+      sourceCell.appendChild(sourceCode);
+      tr.appendChild(sourceCell);
+      const libraryCell = document.createElement('td');
+      libraryCell.appendChild(makeEl('span', 'path-label', row.library_title || row.library_filename || ''));
+      libraryCell.appendChild(makeEl('span', 'path-sub', row.library_filename || row.library_path || ''));
+      libraryCell.title = row.library_path || '';
+      tr.appendChild(libraryCell);
+      const relationCell = document.createElement('td');
+      const relation = makeEl(
+        'span',
+        `settings-relation ${row.hardlink ? 'is-hardlink' : 'is-size-only'}`,
+        row.hardlink ? '同 inode 硬链接' : '仅大小相同'
+      );
+      relation.title = `源 inode ${row.source_inode}，库 inode ${row.library_inode}；源链接数 ${row.source_links}，库链接数 ${row.library_links}`;
+      relationCell.appendChild(relation);
+      tr.appendChild(relationCell);
+      tr.appendChild(makeEl('td', '', formatBytes(row.size || 0)));
+      els.settingsTestTableBody.appendChild(tr);
+    }
+  }
+
+  function renderMdcTestResult(result) {
+    els.settingsTestSection.hidden = false;
+    els.settingsTestTitle.textContent = 'MDC · 访问成功';
+    els.settingsTestSummary.textContent = `${result.message || '登录成功'}${result.username ? `（${result.username}）` : ''}${result.url ? ` · ${result.url}` : ''}`;
+    els.settingsTestTableWrap.hidden = true;
+    els.settingsTestTable.hidden = true;
+    els.settingsTestEmpty.hidden = true;
+    clearNode(els.settingsTestTableBody);
+  }
+
+  async function runSettingsTest(manager) {
+    if (!els.settingsDialog || state.settingsTesting) return;
+    if (state.settingsDirty) {
+      const saved = await saveSettings({ silent: true });
+      if (!saved) return;
+    }
+    state.settingsTesting = manager;
+    updateSettingsControls();
+    setSettingsError('');
+    setSettingsStatus('正在测试访问…');
+    try {
+      const response = await api('/api/settings/test', {
+        method: 'POST',
+        body: { manager },
+        timeoutMs: 180000,
+      });
+      const result = response && response.result;
+      if (!result) throw new Error('服务器没有返回测试结果');
+      if (manager === 'mdc') renderMdcTestResult(result);
+      else renderDownloaderTestResult(result);
+      setSettingsStatus('');
+    } catch (error) {
+      renderSettingsTestError(manager, (error && error.message) || '测试失败');
+      setSettingsStatus('');
+    } finally {
+      state.settingsTesting = null;
+      updateSettingsControls();
     }
   }
 
@@ -3034,7 +3323,9 @@
 
   function syncBodyLock() {
     const deleteOpen = Boolean(els.deleteDialog && els.deleteDialog.open);
+    const settingsOpen = Boolean(els.settingsDialog && els.settingsDialog.open);
     const locked = deleteOpen
+      || settingsOpen
       || !els.categoryLayer.hidden
       || !els.detailLayer.hidden
       || !els.statusLayer.hidden
@@ -3045,9 +3336,9 @@
       if (node) node.inert = locked;
     }
     // 播放器打开时，详情页位于其下方，不应再接收键盘焦点。
-    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden || deleteOpen;
-    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden || deleteOpen;
-    els.statusLayer.inert = playerOpen;
+    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden || deleteOpen || settingsOpen;
+    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden || deleteOpen || settingsOpen;
+    els.statusLayer.inert = playerOpen || settingsOpen;
   }
 
   function showToast(message, duration = 3200) {
@@ -3239,6 +3530,35 @@
   function bindEvents() {
     els.gpuPill.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.updateButton.addEventListener('click', () => void runUpdate());
+    els.settingsButton.addEventListener('click', (event) => void openSettings(event.currentTarget));
+    els.settingsClose.addEventListener('click', () => closeSettings());
+    els.settingsDone.addEventListener('click', () => closeSettings());
+    els.settingsSave.addEventListener('click', () => void saveSettings());
+    els.settingsTestTr.addEventListener('click', () => void runSettingsTest('transmission'));
+    els.settingsTestQb.addEventListener('click', () => void runSettingsTest('qbittorrent'));
+    els.settingsTestMdc.addEventListener('click', () => void runSettingsTest('mdc'));
+    els.settingsForm.addEventListener('input', onSettingsEdited);
+    els.settingsForm.addEventListener('change', onSettingsEdited);
+    els.settingsDialog.addEventListener('cancel', (event) => {
+      if (!state.settingsDirty) return;
+      event.preventDefault();
+      if (window.confirm('有未保存的设置，确定关闭？')) {
+        state.settingsDirty = false;
+        els.settingsDialog.close();
+      }
+    });
+    els.settingsDialog.addEventListener('close', () => {
+      const returnFocus = state.settingsReturnFocus;
+      state.settingsReturnFocus = null;
+      state.settingsDirty = false;
+      syncBodyLock();
+      if (returnFocus && returnFocus.isConnected) {
+        window.requestAnimationFrame(() => returnFocus.focus({ preventScroll: true }));
+      }
+    });
+    els.settingsDialog.addEventListener('click', (event) => {
+      if (event.target === els.settingsDialog) closeSettings();
+    });
     els.emptyStatusBtn.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.statusClose.addEventListener('click', closeStatus);
     els.detailClose.addEventListener('click', () => closeDetail());
@@ -3625,7 +3945,9 @@
       }
       const modalOpen = !els.categoryLayer.hidden
         || !els.detailLayer.hidden
-        || !els.statusLayer.hidden;
+        || !els.statusLayer.hidden
+        || (els.deleteDialog && els.deleteDialog.open)
+        || (els.settingsDialog && els.settingsDialog.open);
       if (
         event.key === '/'
         && !event.ctrlKey && !event.metaKey && !event.altKey

@@ -66,6 +66,13 @@
         </svg>
         <span class="update-label">更新</span>
       </button>
+      <button id="settingsButton" class="settings-button" type="button" aria-label="打开设置" title="打开设置">
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+          <path d="M12 8.2a3.8 3.8 0 1 0 0 7.6 3.8 3.8 0 0 0 0-7.6Z" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M19.4 13.6a7.8 7.8 0 0 0 0-3.2l2-1.5-2-3.4-2.4.7a8.5 8.5 0 0 0-2.8-1.6L13.7 2h-3.9l-.5 2.6a8.5 8.5 0 0 0-2.8 1.6l-2.4-.7-2 3.4 2 1.5a7.8 7.8 0 0 0 0 3.2l-2 1.5 2 3.4 2.4-.7a8.5 8.5 0 0 0 2.8 1.6l.5 2.6h3.9l.5-2.6a8.5 8.5 0 0 0 2.8-1.6l2.4.7 2-3.4-2-1.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        </svg>
+        <span class="settings-label">设置</span>
+      </button>
     </div>
   </header>
 
@@ -405,6 +412,111 @@
       </div>
     </div>
   </div>
+
+  <dialog class="settings-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+    <div class="settings-dialog-content">
+      <header class="settings-head">
+        <div>
+          <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>SETTINGS</p>
+          <h2 id="settingsTitle">设置</h2>
+        </div>
+        <button class="settings-close" id="settingsClose" type="button" aria-label="关闭设置">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <p class="settings-lead">下载器和 MDC 连接信息保存在服务器的 <code>/config/settings.json</code>，不会回显密码。修改后点击“保存设置”；测试按钮会先保存当前表单再访问。</p>
+      <div class="settings-form" id="settingsForm">
+        <label class="settings-switch">
+          <input type="checkbox" id="settingsDeleteSource">
+          <span class="settings-switch-copy">
+            <strong>删除硬链接时联动删除源文件和种子</strong>
+            <small>只对硬链接视频生效；会同时检查 Transmission 和 qBittorrent。</small>
+          </span>
+        </label>
+
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <div>
+              <h3>Transmission</h3>
+              <p>RPC 地址，例如 <code>http://host.docker.internal:1311/transmission/rpc</code></p>
+            </div>
+            <button class="btn btn-secondary settings-test-btn" id="settingsTestTr" type="button">测试访问</button>
+          </div>
+          <div class="settings-grid">
+            <label>RPC 地址<input class="settings-input" id="settingsTrUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:1311/transmission/rpc"></label>
+            <label>用户名<input class="settings-input" id="settingsTrUser" type="text" autocomplete="off" spellcheck="false"></label>
+            <label>密码<input class="settings-input" id="settingsTrPass" type="password" autocomplete="new-password" placeholder="未设置"></label>
+          </div>
+          <label class="settings-clear" id="settingsTrClearWrap" hidden><input type="checkbox" id="settingsTrClear"> 清除已保存的密码</label>
+        </section>
+
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <div>
+              <h3>qBittorrent</h3>
+              <p>WebUI 地址，例如 <code>http://host.docker.internal:8080</code>；通常不需要密码。</p>
+            </div>
+            <button class="btn btn-secondary settings-test-btn" id="settingsTestQb" type="button">测试访问</button>
+          </div>
+          <div class="settings-grid">
+            <label>WebUI 地址<input class="settings-input" id="settingsQbUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:8080"></label>
+            <label>用户名<input class="settings-input" id="settingsQbUser" type="text" autocomplete="off" spellcheck="false"></label>
+            <label>密码<input class="settings-input" id="settingsQbPass" type="password" autocomplete="new-password" placeholder="未设置"></label>
+          </div>
+          <label class="settings-clear" id="settingsQbClearWrap" hidden><input type="checkbox" id="settingsQbClear"> 清除已保存的密码</label>
+        </section>
+
+        <section class="settings-card settings-card-mdc">
+          <div class="settings-card-head">
+            <div>
+              <h3>MDC</h3>
+              <p>MDC 是独立容器；这里只保存连接信息并测试登录，<strong>不会修改 MDC 容器本身的登录配置</strong>。</p>
+            </div>
+            <button class="btn btn-secondary settings-test-btn" id="settingsTestMdc" type="button">测试 MDC 登录</button>
+          </div>
+          <div class="settings-grid">
+            <label>WebUI 地址<input class="settings-input" id="settingsMdcUrl" type="url" autocomplete="off" spellcheck="false" placeholder="http://host.docker.internal:9208"></label>
+            <label>用户名<input class="settings-input" id="settingsMdcUser" type="text" autocomplete="off" spellcheck="false"></label>
+            <label>密码<input class="settings-input" id="settingsMdcPass" type="password" autocomplete="new-password" placeholder="未设置"></label>
+          </div>
+          <label class="settings-clear" id="settingsMdcClearWrap" hidden><input type="checkbox" id="settingsMdcClear"> 清除已保存的密码</label>
+        </section>
+      </div>
+      <p class="settings-note" id="settingsSourceInfo"></p>
+      <p class="settings-error" id="settingsError" role="alert" hidden></p>
+      <p class="settings-status" id="settingsStatus" hidden></p>
+      <div class="settings-actions">
+        <button class="btn btn-primary" id="settingsSave" type="button">保存设置</button>
+        <button class="btn btn-secondary" id="settingsDone" type="button">关闭</button>
+      </div>
+      <section class="settings-test" id="settingsTestSection" hidden>
+        <div class="settings-test-head">
+          <div>
+            <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>ACCESS CHECK</p>
+            <h3 id="settingsTestTitle">种子 / 视频关系</h3>
+          </div>
+        </div>
+        <p class="settings-test-summary" id="settingsTestSummary"></p>
+        <div class="settings-test-table-wrap" id="settingsTestTableWrap">
+          <table class="settings-test-table" id="settingsTestTable">
+            <thead>
+              <tr>
+                <th>下载器</th>
+                <th>种子</th>
+                <th>种子中的文件</th>
+                <th>源文件</th>
+                <th>库内视频</th>
+                <th>硬链接关系</th>
+                <th>大小</th>
+              </tr>
+            </thead>
+            <tbody id="settingsTestTableBody"></tbody>
+          </table>
+          <p class="settings-test-empty" id="settingsTestEmpty" hidden></p>
+        </div>
+      </section>
+    </div>
+  </dialog>
 
   <dialog class="delete-dialog" id="deleteDialog" aria-labelledby="deleteDialogTitle" aria-describedby="deleteDialogFile deleteDialogNote">
     <div class="delete-dialog-content">

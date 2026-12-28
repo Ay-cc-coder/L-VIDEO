@@ -12,7 +12,7 @@
 - 网页播放器支持双击暂停、长按画面 2 倍速，顶部标题栏和底部控制栏会一起自动隐藏；右下角提供字幕菜单；
 - 播放器右上角的转码标签可点击，查看播放方式、转码引擎、输出规格和源文件信息；
 - 详情页的时长、分辨率、编码、音频、年份、评分、类型等标签可点击，打开同分类列表；左上角返回回到上一个详情；
-- 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；默认只删除库内硬链接，网页删除可勾选联动删除源文件和 Transmission / qBittorrent 种子（整包清理，带多重校验）；
+- 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；默认只删除库内硬链接，网页删除可勾选联动删除源文件和 Transmission / qBittorrent 种子（整包清理，带多重校验）；页面设置页可配置下载器/MDC 并测试种子与库内视频的映射；
 - 播放进度保存在服务器的 `playback.json`，网页端和 iOS 客户端共享并自动续播；
 - 自动发现同目录 / Subs 目录的 MDC 外挂字幕（SRT / ASS / SSA / VTT）和视频内嵌文本字幕；网页端和 iOS 播放器都会自动选择中文字幕，支持关闭字幕、切换字幕轨道和 ±0.1/0.5 秒时间校准；
 - 支持未加密的 Blu-ray ISO 原盘：扫描 `.iso`，自动选择主播放列表并转码为 HLS；不能原画直连，AACS/BD+ 加密、DVD ISO 和蓝光菜单不支持；
@@ -25,7 +25,7 @@
 - 原生 iOS 播放器使用分段的 VOD HLS：GPU 每次生成约 300 秒窗口（CPU 约 120 秒），窗口末尾自动续播，解决 AVPlayer 把增长中的 EVENT 节目单当直播导致的拖动回退，也避免整段重封装长时间占用 NAS 磁盘。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.13.0`
+版本：`0.14.0`
 
 ## 界面预览
 
@@ -52,6 +52,28 @@ http://192.168.5.221:18888/
 把已经硬链接好的视频直接放进这个目录（任意子目录也可以）。程序会实时监听目录，等文件写入完成后再读取；成功后页面会自动出现卡片，不需要点击刷新。自动读取不会修改任何源文件；硬链接文件会在海报右上角显示链条标记。只有详情页或卡片菜单手动确认删除时，才会删除本地视频文件并清理空文件夹；开启联动后，网页删除还可按勾选同步删除对应源文件和 Transmission / qBittorrent 种子。
 
 > 只想测试识别时，可以放一个视频，再在旁边放一个 `poster.jpg`；不需要海报时，程序会读取视频内嵌封面，或者自动截一帧作为封面。
+
+## 设置页（下载器 / 联动删除 / MDC）
+
+页面右上角的 **设置** 按钮集中管理运行期配置，不需要再改 `.env`：
+
+- **Transmission**：RPC 地址、用户名、密码；
+- **qBittorrent**：WebUI 地址、用户名、密码（当前 qB 的免认证网段通常可留空密码）；
+- **MDC**：WebUI 地址、用户名、密码；
+- **联动删除开关**：删除硬链接视频时是否同时清理源文件和种子。
+
+设置保存在服务器 `/config/settings.json`（0600，密码不回显给浏览器）。环境变量中的旧下载器/MDC 配置只作为首次启动的默认值；一旦在 WebUI 保存，就以设置文件为准。修改后点击 **保存设置**；测试按钮会自动先保存当前表单，再访问对应服务。
+
+每个下载器卡片有 **测试访问**：
+
+- 显示种子数、文件数、库内硬链接数和同 inode 匹配数；
+- 下方表格列出“种子 / 种子中的文件 / 源文件 / 库内视频 / 硬链接关系 / 大小”；
+- 硬链接关系用源文件和库内文件是否同 inode 判定，区分“同 inode 硬链接”和“仅大小相同（非硬链接）”；
+- 只要源目录 `/source` 只读挂载可用，就能看到映射；源目录不可用时会提示，不会伪造硬链接关系。
+
+MDC 是独立容器；**这个设置页只保存连接信息并测试登录，不会修改 MDC 容器的 `MDC_USERNAME` / `MDC_PASSWORD`**。MDC 自身的登录配置仍需在其启动环境（compose/.env）中设置；设置页的 MDC 账号应与 MDC 实际登录账号一致，否则测试会报用户名或密码错误。
+
+媒体路径、端口、PUID/PGID、显卡运行时和挂载点属于容器启动参数，仍由 `.env` / compose 决定，修改后需要重建容器，不能从 WebUI 热修改。
 
 ## 更新机制：不再每 4 秒扫描
 
@@ -323,29 +345,24 @@ LVIDEO_NVIDIA_LIB_DIR=/实际包含 libcuda.so.1 的宿主机目录
 
 **两个下载器都配置时都会检查；只要其中一个下载器检查失败（连接、认证、API 错误），整次联动删除会中止**，避免删了 Transmission 却留下 qBittorrent 的种子。
 
-### 开启方法
+### 配置方法
 
-在 `.env` 增加（Transmission 的 `PASS` 以你自己的 compose 为准，不要提交）：
+打开页面右上角 **设置**：
 
-```dotenv
-LVIDEO_DELETE_SOURCE=true
-LVIDEO_TRANSMISSION_URL=http://host.docker.internal:1311/transmission/rpc
-LVIDEO_TRANSMISSION_USERNAME=admin
-LVIDEO_TRANSMISSION_PASSWORD=<Transmission docker-compose 里的 PASS>
-LVIDEO_QBITTORRENT_URL=http://host.docker.internal:8080
-LVIDEO_QBITTORRENT_USERNAME=admin
-LVIDEO_QBITTORRENT_PASSWORD=
-```
-
-`LVIDEO_QBITTORRENT_PASSWORD` 可以留空：当前 qBittorrent 的 `bypass_auth_subnet_whitelist` 包含 `172.16/12` 和 `192.168/16`，L-VIDEO 容器访问时通常不需要登录。如果实际开启了 qB WebUI 认证，再填账号密码。留空 `LVIDEO_QBITTORRENT_URL` 可以只使用 Transmission；留空 Transmission 密码可以只使用 qBittorrent。
+1. 填写 Transmission / qBittorrent 地址和账号；
+2. 勾选 **删除硬链接时联动删除源文件和种子**；
+3. 点击 **保存设置**；
+4. 点击对应下载器的 **测试访问**，确认能看到种子/文件/库内视频的映射关系。
 
 `docker-compose.yml` 已为 L-VIDEO 增加：
 
-- `extra_hosts: host.docker.internal:host-gateway`，用于访问宿主机发布的 Transmission RPC / qBittorrent WebAPI；
+- `extra_hosts: host.docker.internal:host-gateway`，用于访问宿主机发布的 Transmission RPC / qBittorrent WebAPI / MDC WebUI；
 - `/vol1/1000/media` → `/source` 只读挂载，用于校验源文件 inode（不直接删除源文件）；挂载目标可用 `LVIDEO_SOURCE_MOUNT` 修改，程序和 compose 默认均为 `/source`；
 - `/api/status` 返回 `delete_source: true`（至少一个下载器已配置且源目录可用）时，网页删除弹窗才会显示“同时删除源文件和 Transmission / qBittorrent 种子”的勾选框。
 
-FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`，qBittorrent 映射到 `8080`；Transmission 用户名 `admin`，qB 用户名 `admin`。如果实际端口、路径或认证不同，修改上述环境变量即可。Transmission RPC 和 qB WebAPI 必须可从 L-VIDEO 容器访问。
+FNOS 当前示例中的 Transmission 把 `9091` 映射到宿主机 `1311`，qBittorrent 映射到 `8080`，MDC 映射到 `9208`。这些地址都只是设置页里的默认值；端口、路径或认证不同时直接在设置页修改即可。
+
+升级兼容：旧的 `LVIDEO_DELETE_SOURCE`、`LVIDEO_TRANSMISSION_*`、`LVIDEO_QBITTORRENT_*` 环境变量仍可作为首次启动默认值；保存设置后由 `/config/settings.json` 覆盖。MDC 容器自己的登录仍由 `MDC_USERNAME` / `MDC_PASSWORD` 决定。
 
 > App 删除目前只删除库内硬链接，不发送 `delete_source`；联动删除在网页删除弹窗中勾选后生效。这样 App 原有确认文案不会误导。
 
@@ -390,7 +407,7 @@ FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`�
 
 这是一个自用、局域网工具，**没有登录认证**，任何能访问该端口的人都可以看到媒体库、文件路径，并通过详情页删除视频文件。请不要直接暴露到公网；如确需远程访问，请使用 VPN / 反向代理并增加认证。
 
-自动扫描和读取保持只读；只有用户在详情页二次确认删除时才会删除媒体目录中的视频文件并清理空文件夹。缓存写入和播放记录仍然只发生在缓存目录（默认 `.fnplayer/`）；测试使用临时目录。
+自动扫描和读取保持只读；只有用户在详情页二次确认删除时才会删除媒体目录中的视频文件并清理空文件夹。缓存写入、播放记录和 WebUI 设置写入只发生在缓存目录（默认 `.fnplayer/`，容器内 `/config`）；测试使用临时目录。设置文件含下载器/MDC 密码，权限为 0600；设置接口不回显密码，但本程序没有登录认证，任何能访问页面的人都可以修改设置和测试连接，请只在可信局域网使用。
 
 ## 目录结构
 
@@ -411,10 +428,10 @@ FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`�
 │   ├── app.js             # 前端逻辑
 │   ├── favicon.svg
 │   └── vendor/hls.min.js  # hls.js 1.5.20 + 许可证
-├── tests/test_core.py     # 核心识别逻辑测试
+├── tests/test_core.py     # 核心识别逻辑测试（含设置、映射、下载器）
 ├── README.md
 ├── .gitignore
-└── .fnplayer/             # 运行时生成：缓存、检测片段、HLS 分片
+└── .fnplayer/             # 运行时生成：缓存、HLS 分片、播放记录、settings.json
 ```
 
 ## 测试
@@ -423,7 +440,7 @@ FNOS 当前示例中的 Transmission 容器把 `9091` 映射到宿主机 `1311`�
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission/qBittorrent 种子匹配、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、硬链接 inode 校验与 Transmission/qBittorrent 种子匹配、WebUI 设置持久化/密码掩码、MDC 登录测试、种子/视频映射关系、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -432,6 +449,9 @@ python3 -m unittest discover -s tests -v
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | GET | `/api/status` | 运行状态、GPU 检测结果、FFmpeg 信息 |
+| GET | `/api/settings` | 读取运行期设置；密码只返回 `password_set`，不返回明文 |
+| POST | `/api/settings` | 保存 Transmission / qBittorrent / MDC 连接信息和联动删除开关；密码留空表示保持，`clear_password:true` 清除 |
+| POST | `/api/settings/test` | 测试访问：`{"manager":"transmission"|"qbittorrent"|"mdc"}`；下载器返回连接统计和种子/源文件/库内视频映射，MDC 返回登录测试结果 |
 | GET | `/api/library` | 当前媒体库快照 |
 | GET | `/api/progress` | 所有播放记录（也随媒体项 `progress` 字段返回） |
 | GET | `/api/progress/<id>` | 单个视频的播放记录 |

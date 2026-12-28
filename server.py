@@ -53,7 +53,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.13.0"
+APP_VERSION = "0.14.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -239,7 +239,24 @@ class Config:
     qbittorrent_url: str = ""
     qbittorrent_username: str = ""
     qbittorrent_password: str = ""
+    mdc_url: str = ""
+    mdc_username: str = ""
+    mdc_password: str = ""
     source_mount: str = "/source"
+
+
+@dataclass
+class RuntimeSettings:
+    delete_source: bool = False
+    transmission_url: str = ""
+    transmission_username: str = ""
+    transmission_password: str = ""
+    qbittorrent_url: str = ""
+    qbittorrent_username: str = ""
+    qbittorrent_password: str = ""
+    mdc_url: str = ""
+    mdc_username: str = ""
+    mdc_password: str = ""
 
 
 @dataclass(frozen=True)
@@ -3749,6 +3766,85 @@ class CodeUpdater:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+class SettingsStore:
+    """将 WebUI 中保存的运行期设置写入 /config/settings.json（0600）。
+
+    环境变量只作为首次启动的默认值；一旦 WebUI 保存了设置文件，就以文件为准。
+    """
+
+    _STRING_FIELDS = (
+        "transmission_url", "transmission_username", "transmission_password",
+        "qbittorrent_url", "qbittorrent_username", "qbittorrent_password",
+        "mdc_url", "mdc_username", "mdc_password",
+    )
+
+    def __init__(self, path: Path, defaults: RuntimeSettings) -> None:
+        self.path = Path(path)
+        self.defaults = defaults
+        self._lock = threading.Lock()
+        self._settings = self._load()
+
+    def _load(self) -> RuntimeSettings:
+        settings = RuntimeSettings(**{
+            "delete_source": bool(self.defaults.delete_source),
+            **{name: str(getattr(self.defaults, name) or "") for name in self._STRING_FIELDS},
+        })
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return settings
+        except OSError as exc:
+            _log(f"读取设置文件失败，使用环境变量默认值：{exc}")
+            return settings
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            _log(f"设置文件不是有效 JSON，使用环境变量默认值：{self.path}")
+            return settings
+        if not isinstance(data, dict):
+            _log(f"设置文件内容格式错误，使用环境变量默认值：{self.path}")
+            return settings
+        if isinstance(data.get("delete_source"), bool):
+            settings.delete_source = data["delete_source"]
+        for name in self._STRING_FIELDS:
+            value = data.get(name)
+            if isinstance(value, str):
+                setattr(settings, name, value)
+        return settings
+
+    def snapshot(self) -> RuntimeSettings:
+        with self._lock:
+            return RuntimeSettings(**{
+                "delete_source": bool(self._settings.delete_source),
+                **{name: str(getattr(self._settings, name) or "") for name in self._STRING_FIELDS},
+            })
+
+    def save(self, settings: RuntimeSettings) -> None:
+        payload = {
+            "version": 1,
+            "delete_source": bool(settings.delete_source),
+            **{name: str(getattr(settings, name) or "") for name in self._STRING_FIELDS},
+        }
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}.tmp")
+                with open(temp_path, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(temp_path, 0o600)
+                os.replace(temp_path, self.path)
+            except OSError as exc:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except (UnboundLocalError, OSError):
+                    pass
+                raise ApiError(500, f"保存设置失败：{exc.strerror or exc}") from exc
+            self._settings = settings
+
+
 class PlaybackProgressStore:
     """持久化跨客户端共享的播放位置。"""
 
@@ -4061,6 +4157,108 @@ class QBittorrentRpc:
         self._request("/api/v2/torrents/delete", data=payload, method="POST")
 
 
+class MDCClient:
+    """MDC-NG 登录测试客户端；只验证账号密码，不修改 MDC 配置。"""
+
+    def __init__(self, url: str, username: str, password: str, timeout: float = 15.0) -> None:
+        self.base = (url or "").strip().rstrip("/")
+        self.username = username
+        self.password = password
+        self.timeout = timeout
+        self._cookie_jar = http.cookiejar.CookieJar()
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._cookie_jar)
+        )
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Accept": "application/json",
+            "Referer": self.base + "/",
+            "Origin": self.base,
+        }
+
+    def _error_message(self, exc: urllib.error.HTTPError) -> str:
+        try:
+            data = json.loads(exc.read().decode("utf-8", "replace"))
+            if isinstance(data, dict) and data.get("error"):
+                return str(data["error"])
+        except Exception:
+            pass
+        return f"HTTP {exc.code}"
+
+    def _session(self) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self.base + "/api/auth/session",
+            headers=self._headers(),
+            method="GET",
+        )
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            raise ApiError(502, f"MDC 登录状态接口失败：{self._error_message(exc)}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ApiError(502, f"无法连接 MDC：{exc}") from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(502, "MDC 返回的登录状态无法解析") from exc
+        if not isinstance(data, dict):
+            raise ApiError(502, "MDC 返回的登录状态格式错误")
+        return data
+
+    def test_login(self) -> dict[str, Any]:
+        if not self.base:
+            raise ApiError(400, "请先填写 MDC 地址")
+        session = self._session()
+        if session.get("noAuth") is True:
+            return {
+                "ok": True,
+                "auth": "none",
+                "message": "MDC 当前未启用登录鉴权",
+            }
+        if not self.username or not self.password:
+            raise ApiError(400, "MDC 启用了登录鉴权，请填写用户名和密码")
+        csrf = session.get("csrfToken")
+        if not isinstance(csrf, str) or not csrf:
+            raise ApiError(502, "MDC 未返回安全令牌")
+        payload = json.dumps({
+            "username": self.username,
+            "password": self.password,
+        }).encode("utf-8")
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        headers["X-CSRF-Token"] = csrf
+        request = urllib.request.Request(
+            self.base + "/api/auth/login",
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            message = self._error_message(exc)
+            raise ApiError(401, message) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ApiError(502, f"无法连接 MDC：{exc}") from exc
+        verify = self._session()
+        if verify.get("authenticated") is not True and verify.get("noAuth") is not True:
+            raise ApiError(401, "MDC 登录后仍未通过认证")
+        user = None
+        if isinstance(verify.get("user"), dict):
+            candidate = verify["user"].get("username") or verify["user"].get("name")
+            if isinstance(candidate, str):
+                user = candidate
+        return {
+            "ok": True,
+            "auth": "password",
+            "message": "MDC 登录成功",
+            "username": user,
+        }
+
+
 class App:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -4095,21 +4293,137 @@ class App:
         self._poster_locks_guard = threading.Lock()
         self._subtitle_cache_dir = self.cache_dir / "subtitles"
         self.source_root = Path(config.source_mount or "/source")
-        self.transmission_url = (config.transmission_url or "").strip()
-        self.transmission_username = (config.transmission_username or "").strip()
-        self.transmission_password = config.transmission_password or ""
-        self.qbittorrent_url = (config.qbittorrent_url or "").strip()
-        self.qbittorrent_username = (config.qbittorrent_username or "").strip()
-        self.qbittorrent_password = config.qbittorrent_password or ""
-        self.transmission_ready = bool(
-            self.transmission_url and self.transmission_username and self.transmission_password
+        self._settings_lock = threading.RLock()
+        defaults = RuntimeSettings(
+            delete_source=bool(config.delete_source),
+            transmission_url=(config.transmission_url or "").strip(),
+            transmission_username=(config.transmission_username or "").strip(),
+            transmission_password=config.transmission_password or "",
+            qbittorrent_url=(config.qbittorrent_url or "").strip(),
+            qbittorrent_username=(config.qbittorrent_username or "").strip(),
+            qbittorrent_password=config.qbittorrent_password or "",
+            mdc_url=(config.mdc_url or "").strip(),
+            mdc_username=(config.mdc_username or "").strip(),
+            mdc_password=config.mdc_password or "",
         )
-        self.qbittorrent_ready = bool(self.qbittorrent_url)
-        self.delete_source_enabled = bool(
-            config.delete_source
-            and self.source_root.is_dir()
-            and (self.transmission_ready or self.qbittorrent_ready)
-        )
+        self.settings_store = SettingsStore(self.cache_dir / "settings.json", defaults)
+        self.runtime_settings = self.settings_store.snapshot()
+        self._apply_runtime_settings(self.runtime_settings)
+
+    def _apply_runtime_settings(self, settings: RuntimeSettings) -> None:
+        with self._settings_lock:
+            self.runtime_settings = settings
+            self.transmission_url = (settings.transmission_url or "").strip()
+            self.transmission_username = (settings.transmission_username or "").strip()
+            self.transmission_password = settings.transmission_password or ""
+            self.qbittorrent_url = (settings.qbittorrent_url or "").strip()
+            self.qbittorrent_username = (settings.qbittorrent_username or "").strip()
+            self.qbittorrent_password = settings.qbittorrent_password or ""
+            self.mdc_url = (settings.mdc_url or "").strip()
+            self.mdc_username = (settings.mdc_username or "").strip()
+            self.mdc_password = settings.mdc_password or ""
+            self.transmission_ready = bool(
+                self.transmission_url and self.transmission_username and self.transmission_password
+            )
+            self.qbittorrent_ready = bool(self.qbittorrent_url)
+            self.delete_source_enabled = bool(
+                settings.delete_source
+                and self.source_root.is_dir()
+                and (self.transmission_ready or self.qbittorrent_ready)
+            )
+
+    def settings_public(self) -> dict[str, Any]:
+        with self._settings_lock:
+            settings = self.runtime_settings
+            return {
+                "delete_source": bool(settings.delete_source),
+                "transmission": {
+                    "url": self.transmission_url,
+                    "username": self.transmission_username,
+                    "password_set": bool(self.transmission_password),
+                },
+                "qbittorrent": {
+                    "url": self.qbittorrent_url,
+                    "username": self.qbittorrent_username,
+                    "password_set": bool(self.qbittorrent_password),
+                },
+                "mdc": {
+                    "url": self.mdc_url,
+                    "username": self.mdc_username,
+                    "password_set": bool(self.mdc_password),
+                },
+                "source": {
+                    "mount": str(self.source_root),
+                    "available": self.source_root.is_dir(),
+                },
+                "ready": {
+                    "transmission": self.transmission_ready,
+                    "qbittorrent": self.qbittorrent_ready,
+                    "delete_source": self.delete_source_enabled,
+                },
+            }
+
+    @staticmethod
+    def _validate_setting_url(label: str, value: str) -> None:
+        if not value:
+            return
+        if any(ch.isspace() for ch in value):
+            raise ApiError(400, f"{label} 不能包含空白字符")
+        parsed = urllib.parse.urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ApiError(400, f"{label} 必须是 http:// 或 https:// 地址")
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ApiError(400, "设置内容格式错误")
+        with self._settings_lock:
+            current = self.runtime_settings
+            updated = RuntimeSettings(**{
+                "delete_source": bool(current.delete_source),
+                "transmission_url": current.transmission_url,
+                "transmission_username": current.transmission_username,
+                "transmission_password": current.transmission_password,
+                "qbittorrent_url": current.qbittorrent_url,
+                "qbittorrent_username": current.qbittorrent_username,
+                "qbittorrent_password": current.qbittorrent_password,
+                "mdc_url": current.mdc_url,
+                "mdc_username": current.mdc_username,
+                "mdc_password": current.mdc_password,
+            })
+            if isinstance(payload.get("delete_source"), bool):
+                updated.delete_source = payload["delete_source"]
+            sections = (
+                ("transmission", "transmission", "Transmission"),
+                ("qbittorrent", "qbittorrent", "qBittorrent"),
+                ("mdc", "mdc", "MDC"),
+            )
+            for section_name, prefix, label in sections:
+                section = payload.get(section_name)
+                if section is None:
+                    continue
+                if not isinstance(section, dict):
+                    raise ApiError(400, f"{label} 设置格式错误")
+                for field_name, attr_suffix, field_label in (
+                    ("url", "url", "地址"),
+                    ("username", "username", "用户名"),
+                ):
+                    if field_name not in section:
+                        continue
+                    value = section.get(field_name)
+                    if not isinstance(value, str):
+                        raise ApiError(400, f"{label} {field_label}必须是文本")
+                    setattr(updated, f"{prefix}_{attr_suffix}", value.strip())
+                password = section.get("password")
+                if password is not None and not isinstance(password, str):
+                    raise ApiError(400, f"{label} 密码格式错误")
+                if section.get("clear_password") is True:
+                    setattr(updated, f"{prefix}_password", "")
+                elif isinstance(password, str) and password != "":
+                    setattr(updated, f"{prefix}_password", password)
+                self._validate_setting_url(f"{label} 地址", getattr(updated, f"{prefix}_url"))
+            self.settings_store.save(updated)
+            self._apply_runtime_settings(updated)
+            return self.settings_public()
 
     def _source_candidate_path(self, base_dir: str, name: str) -> Optional[Path]:
         """把下载器容器内 /media/... 的文件路径映射到本容器的 /source/...。"""
@@ -4144,6 +4458,171 @@ class App:
             str(torrent.get("save_path") or ""),
             str(file_entry.get("name") or ""),
         )
+
+    def _library_hardlink_index(self) -> tuple[dict[int, list[tuple[dict[str, Any], os.stat_result]]], int]:
+        by_size: dict[int, list[tuple[dict[str, Any], os.stat_result]]] = {}
+        count = 0
+        items = list((self.library.snapshot() or {}).get("items") or [])
+        for item in items:
+            if not item.get("hardlinked"):
+                continue
+            path = Path(str(item.get("path") or ""))
+            try:
+                file_stat = path.stat()
+            except OSError:
+                continue
+            if not stat_module.S_ISREG(file_stat.st_mode):
+                continue
+            by_size.setdefault(file_stat.st_size, []).append((item, file_stat))
+            count += 1
+        return by_size, count
+
+    def _mapping_rows_for_file(
+        self,
+        manager: str,
+        torrent_id: Any,
+        torrent_name: str,
+        file_entry: dict[str, Any],
+        base_dir: str,
+        by_size: dict[int, list[tuple[dict[str, Any], os.stat_result]]],
+    ) -> list[dict[str, Any]]:
+        size = _safe_int(file_entry.get("length") or file_entry.get("size")) or 0
+        if size <= 0 or size not in by_size:
+            return []
+        candidate = self._source_candidate_path(base_dir, str(file_entry.get("name") or ""))
+        if candidate is None:
+            return []
+        try:
+            source_stat = candidate.stat()
+        except OSError:
+            return []
+        if not stat_module.S_ISREG(source_stat.st_mode):
+            return []
+        rows = []
+        for item, library_stat in by_size[size]:
+            hardlinked = (
+                source_stat.st_dev == library_stat.st_dev
+                and source_stat.st_ino == library_stat.st_ino
+            )
+            rows.append({
+                "manager": manager,
+                "torrent_id": torrent_id,
+                "torrent_name": torrent_name,
+                "file_name": str(file_entry.get("name") or ""),
+                "source_path": str(candidate),
+                "library_id": item.get("id"),
+                "library_title": item.get("title") or item.get("filename") or "",
+                "library_filename": item.get("filename") or "",
+                "library_path": item.get("path") or "",
+                "size": size,
+                "hardlink": hardlinked,
+                "source_inode": source_stat.st_ino,
+                "library_inode": library_stat.st_ino,
+                "source_links": source_stat.st_nlink,
+                "library_links": library_stat.st_nlink,
+            })
+        return rows
+
+    @staticmethod
+    def _download_test_result(
+        manager: str,
+        torrent_count: int,
+        file_count: int,
+        library_hardlink_count: int,
+        rows: list[dict[str, Any]],
+        mapping_available: bool,
+        mapping_error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        hardlink_rows = [row for row in rows if row.get("hardlink")]
+        size_only_rows = [row for row in rows if not row.get("hardlink")]
+        matched_items = {row.get("library_id") for row in hardlink_rows}
+        return {
+            "manager": manager,
+            "ok": True,
+            "torrent_count": torrent_count,
+            "file_count": file_count,
+            "library_hardlink_count": library_hardlink_count,
+            "matched_library_count": len(matched_items),
+            "matched_hardlinks": len(hardlink_rows),
+            "size_only_matches": len(size_only_rows),
+            "mapping_available": mapping_available,
+            "mapping_error": mapping_error,
+            "links": rows,
+        }
+
+    def test_transmission(self) -> dict[str, Any]:
+        with self._settings_lock:
+            url = self.transmission_url
+            username = self.transmission_username
+            password = self.transmission_password
+        if not url:
+            raise ApiError(400, "请先在设置中填写 Transmission RPC 地址")
+        rpc = TransmissionRpc(url, username, password)
+        torrents = rpc.list_torrents()
+        mapping_available = self.source_root.is_dir()
+        mapping_error = None if mapping_available else "源目录只读挂载不可用，无法校验硬链接关系"
+        rows: list[dict[str, Any]] = []
+        file_count = 0
+        by_size: dict[int, list[tuple[dict[str, Any], os.stat_result]]] = {}
+        library_count = 0
+        if mapping_available:
+            by_size, library_count = self._library_hardlink_index()
+        for torrent in torrents:
+            torrent_id = torrent.get("id")
+            torrent_name = str(torrent.get("name") or torrent_id)
+            base_dir = str(torrent.get("downloadDir") or "")
+            for file_entry in torrent.get("files") or []:
+                file_count += 1
+                if by_size:
+                    rows.extend(self._mapping_rows_for_file(
+                        "Transmission", torrent_id, torrent_name, file_entry, base_dir, by_size
+                    ))
+        return self._download_test_result(
+            "Transmission", len(torrents), file_count, library_count, rows,
+            mapping_available, mapping_error,
+        )
+
+    def test_qbittorrent(self) -> dict[str, Any]:
+        with self._settings_lock:
+            url = self.qbittorrent_url
+            username = self.qbittorrent_username
+            password = self.qbittorrent_password
+        if not url:
+            raise ApiError(400, "请先在设置中填写 qBittorrent WebUI 地址")
+        qb = QBittorrentRpc(url, username, password)
+        torrents = qb.list_torrents()
+        mapping_available = self.source_root.is_dir()
+        mapping_error = None if mapping_available else "源目录只读挂载不可用，无法校验硬链接关系"
+        rows: list[dict[str, Any]] = []
+        file_count = 0
+        by_size: dict[int, list[tuple[dict[str, Any], os.stat_result]]] = {}
+        library_count = 0
+        if mapping_available:
+            by_size, library_count = self._library_hardlink_index()
+        for torrent in torrents:
+            torrent_hash = str(torrent.get("hash") or "").strip()
+            if not torrent_hash:
+                continue
+            torrent_name = str(torrent.get("name") or torrent_hash)
+            files = qb.list_files(torrent_hash)
+            base_dir = str(torrent.get("save_path") or "")
+            for file_entry in files:
+                file_count += 1
+                if by_size:
+                    rows.extend(self._mapping_rows_for_file(
+                        "qBittorrent", torrent_hash, torrent_name, file_entry, base_dir, by_size
+                    ))
+        return self._download_test_result(
+            "qBittorrent", len(torrents), file_count, library_count, rows,
+            mapping_available, mapping_error,
+        )
+
+    def test_downloader(self, manager: str) -> dict[str, Any]:
+        if manager == "transmission":
+            return self.test_transmission()
+        if manager == "qbittorrent":
+            return self.test_qbittorrent()
+        raise ApiError(400, f"不支持的下载器：{manager}")
 
     def _verified_transmission_matches(
         self,
@@ -4340,6 +4819,18 @@ class App:
             "torrent_ids": transmission_ids,
             "qbittorrent_hashes": qbittorrent_hashes,
         }
+
+    def test_mdc(self) -> dict[str, Any]:
+        with self._settings_lock:
+            url = self.mdc_url
+            username = self.mdc_username
+            password = self.mdc_password
+        if not url:
+            raise ApiError(400, "请先在设置中填写 MDC 地址")
+        client = MDCClient(url, username, password)
+        result = client.test_login()
+        result["url"] = url
+        return result
 
     def start(self) -> None:
         self.library.start()
@@ -4838,6 +5329,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             self._send_json(200, app.status())
             return
+        if path == "/api/settings":
+            self._send_json(200, app.settings_public())
+            return
         if path == "/api/library":
             self._send_json(200, app.library_payload())
             return
@@ -4912,6 +5406,32 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_post(self, path: str) -> None:
         app = self.app
         body = self._read_body()
+        if path == "/api/settings":
+            if not body:
+                raise ApiError(400, "设置请求缺少内容")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "设置请求不是有效的 JSON")
+            settings = app.update_settings(payload)
+            self._send_json(200, {"ok": True, "settings": settings})
+            return
+        if path == "/api/settings/test":
+            if not body:
+                raise ApiError(400, "测试请求缺少内容")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "测试请求不是有效的 JSON")
+            if not isinstance(payload, dict):
+                raise ApiError(400, "测试请求格式错误")
+            manager = str(payload.get("manager") or "").strip().lower()
+            if manager == "mdc":
+                result = app.test_mdc()
+            else:
+                result = app.test_downloader(manager)
+            self._send_json(200, {"ok": True, "result": result})
+            return
         if path == "/api/scan":
             try:
                 snapshot = app.library.request_scan()
@@ -5195,6 +5715,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     qbittorrent_url = (os.environ.get("LVIDEO_QBITTORRENT_URL") or "").strip()
     qbittorrent_username = (os.environ.get("LVIDEO_QBITTORRENT_USERNAME") or "").strip()
     qbittorrent_password = os.environ.get("LVIDEO_QBITTORRENT_PASSWORD") or ""
+    mdc_url = (os.environ.get("LVIDEO_MDC_URL") or "").strip()
+    mdc_username = (os.environ.get("LVIDEO_MDC_USERNAME") or "").strip()
+    mdc_password = os.environ.get("LVIDEO_MDC_PASSWORD") or ""
     source_mount = (os.environ.get("LVIDEO_SOURCE_MOUNT") or "/source").strip() or "/source"
     config = Config(
         roots=roots,
@@ -5215,6 +5738,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         qbittorrent_url=qbittorrent_url,
         qbittorrent_username=qbittorrent_username,
         qbittorrent_password=qbittorrent_password,
+        mdc_url=mdc_url,
+        mdc_username=mdc_username,
+        mdc_password=mdc_password,
         source_mount=source_mount,
     )
 

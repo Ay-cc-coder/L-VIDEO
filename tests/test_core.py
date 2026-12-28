@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -678,6 +680,172 @@ class VodHlsTests(unittest.TestCase):
                 self.assertEqual(result["window_end"], 120.0)
             finally:
                 manager.shutdown()
+
+
+class MDCClientTests(unittest.TestCase):
+    def test_login_uses_csrf_token_and_cookie(self) -> None:
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        state = {"login": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, data, status=200):
+                payload = json.dumps(data).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                if self.path == "/api/auth/session":
+                    cookie = self.headers.get("Cookie") or ""
+                    if "mdc_sid=ok" in cookie:
+                        self._json({"authenticated": True, "noAuth": False, "user": {"username": "admin"}})
+                    else:
+                        self.send_response(200)
+                        self.send_header("Set-Cookie", "mdc_csrf=csrf; Path=/")
+                        payload = json.dumps({
+                            "authenticated": False,
+                            "noAuth": False,
+                            "csrfToken": "csrf-token",
+                        }).encode("utf-8")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/api/auth/login":
+                    state["login"] += 1
+                    if (
+                        self.headers.get("X-CSRF-Token") == "csrf-token"
+                        and body == {"username": "admin", "password": "pass"}
+                    ):
+                        self.send_response(200)
+                        self.send_header("Set-Cookie", "mdc_sid=ok; Path=/")
+                        self.send_header("Content-Type", "application/json")
+                        payload = b'{"ok":true}'
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        self._json({"error": "用户名或密码错误"}, 401)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = server.MDCClient(f"http://127.0.0.1:{httpd.server_port}", "admin", "pass")
+            result = client.test_login()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(result["ok"], True)
+        self.assertEqual(result["username"], "admin")
+        self.assertEqual(state["login"], 1)
+
+
+class SettingsStoreTests(unittest.TestCase):
+    def test_persist_masks_passwords_and_allows_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source = base / "source"
+            source.mkdir()
+            defaults = server.RuntimeSettings(
+                delete_source=True,
+                transmission_url="http://tr:1311/transmission/rpc",
+                transmission_username="admin",
+                transmission_password="tr-secret",
+                qbittorrent_url="http://qb:8080",
+                qbittorrent_username="admin",
+                qbittorrent_password="qb-secret",
+                mdc_url="http://mdc:9208",
+                mdc_username="admin",
+                mdc_password="mdc-secret",
+            )
+            store = server.SettingsStore(base / "settings.json", defaults)
+            app = object.__new__(server.App)
+            app._settings_lock = threading.RLock()
+            app.source_root = source
+            app.settings_store = store
+            app.runtime_settings = store.snapshot()
+            app._apply_runtime_settings(app.runtime_settings)
+            public = app.settings_public()
+            self.assertTrue(public["transmission"]["password_set"])
+            self.assertTrue(public["qbittorrent"]["password_set"])
+            self.assertTrue(public["delete_source"])
+            for section in ("transmission", "qbittorrent", "mdc"):
+                self.assertNotIn("password", public[section])
+            updated = app.update_settings({
+                "delete_source": False,
+                "transmission": {"password": "", "clear_password": False},
+                "qbittorrent": {"password": "", "clear_password": True},
+                "mdc": {"password": "new-mdc"},
+            })
+            self.assertFalse(updated["delete_source"])
+            self.assertTrue(updated["transmission"]["password_set"])
+            self.assertFalse(updated["qbittorrent"]["password_set"])
+            self.assertTrue(updated["mdc"]["password_set"])
+            self.assertFalse(app.delete_source_enabled)
+            saved = json.loads((base / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["transmission_password"], "tr-secret")
+            self.assertEqual(saved["qbittorrent_password"], "")
+            self.assertEqual(saved["mdc_password"], "new-mdc")
+            self.assertEqual((base / "settings.json").stat().st_mode & 0o777, 0o600)
+            reloaded = server.SettingsStore(base / "settings.json", defaults)
+            self.assertEqual(reloaded.snapshot().mdc_password, "new-mdc")
+
+    def test_mapping_reports_hardlink_and_size_only_rows(self) -> None:
+        class FakeLibrary:
+            def __init__(self, items):
+                self.items = items
+            def snapshot(self):
+                return {"items": self.items}
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source_root = base / "source"
+            download = source_root / "download"
+            download.mkdir(parents=True)
+            source = download / "movie.mp4"
+            source.write_bytes(b"same-size-video")
+            library = base / "library"
+            library.mkdir()
+            linked = library / "movie.mp4"
+            os.link(source, linked)
+            other = library / "other.mp4"
+            other.write_bytes(b"same-size-video")
+            items = [
+                {"id": "a", "title": "Movie", "filename": "movie.mp4", "path": str(linked), "hardlinked": True},
+                {"id": "b", "title": "Other", "filename": "other.mp4", "path": str(other), "hardlinked": True},
+            ]
+            app = object.__new__(server.App)
+            app.source_root = source_root
+            app.library = FakeLibrary(items)
+            by_size, count = app._library_hardlink_index()
+            self.assertEqual(count, 2)
+            rows = app._mapping_rows_for_file(
+                "Transmission", 7, "Torrent",
+                {"name": "movie.mp4", "length": source.stat().st_size},
+                "/media/download", by_size,
+            )
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(sum(1 for row in rows if row["hardlink"]), 1)
+            self.assertEqual(sum(1 for row in rows if not row["hardlink"]), 1)
 
 
 class TransmissionRpcTests(unittest.TestCase):

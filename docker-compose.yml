@@ -66,7 +66,7 @@ services:
       LVIDEO_GITHUB_TOKEN: "${LVIDEO_GITHUB_TOKEN:-}"
       LVIDEO_UPDATE_REPO: "${LVIDEO_UPDATE_REPO:-Ay-cc-coder/L-VIDEO}"
       LVIDEO_UPDATE_REF: "${LVIDEO_UPDATE_REF:-main}"
-      # 联动删除：只对库内硬链接生效；通过 Transmission / qBittorrent 删除源种子及其数据。
+      # 以下为 WebUI 设置页的首次启动兼容默认值；保存设置后以 /config/settings.json 为准。
       LVIDEO_DELETE_SOURCE: "${LVIDEO_DELETE_SOURCE:-false}"
       LVIDEO_TRANSMISSION_URL: "${LVIDEO_TRANSMISSION_URL:-http://host.docker.internal:1311/transmission/rpc}"
       LVIDEO_TRANSMISSION_USERNAME: "${LVIDEO_TRANSMISSION_USERNAME:-admin}"
@@ -74,6 +74,10 @@ services:
       LVIDEO_QBITTORRENT_URL: "${LVIDEO_QBITTORRENT_URL:-http://host.docker.internal:8080}"
       LVIDEO_QBITTORRENT_USERNAME: "${LVIDEO_QBITTORRENT_USERNAME:-admin}"
       LVIDEO_QBITTORRENT_PASSWORD: "${LVIDEO_QBITTORRENT_PASSWORD:-}"
+      # MDC 连接测试用；MDC 容器自己的登录账号仍由 MDC 服务的环境变量决定。
+      LVIDEO_MDC_URL: "${LVIDEO_MDC_URL:-http://host.docker.internal:9208}"
+      LVIDEO_MDC_USERNAME: "${MDC_USERNAME:-admin}"
+      LVIDEO_MDC_PASSWORD: "${MDC_PASSWORD:-}"
       LVIDEO_SOURCE_MOUNT: "${LVIDEO_SOURCE_MOUNT:-/source}"
       # NVIDIA 硬解：需要宿主机安装并配置 nvidia-container-toolkit。
       NVIDIA_VISIBLE_DEVICES: "${LVIDEO_NVIDIA_VISIBLE_DEVICES:-all}"
