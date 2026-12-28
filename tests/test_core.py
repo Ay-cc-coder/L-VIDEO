@@ -658,6 +658,47 @@ class PlaybackProgressTests(unittest.TestCase):
             self.assertTrue(record["finished"])
 
 
+class SubtitleTests(unittest.TestCase):
+    def test_srt_to_webvtt(self) -> None:
+        srt = "1\n00:00:01,000 --> 00:00:02,500\n<i>Hello</i> &amp; world\n\n2\n00:00:03,000 --> 00:00:04,000\n第二行\n"
+        vtt = server._srt_to_webvtt(srt)
+        self.assertTrue(vtt.startswith("WEBVTT\n\n"))
+        self.assertIn("00:00:01.000 --> 00:00:02.500", vtt)
+        self.assertIn("Hello & world", vtt)
+        self.assertIn("第二行", vtt)
+        self.assertNotIn("<i>", vtt)
+
+    def test_external_subtitle_discovery_matches_media_code(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "ABP-123 Title.mkv").write_bytes(b"")
+            (root / "XYZ-999 Other.mkv").write_bytes(b"")
+            (root / "ABP-123.chs.srt").write_text("", encoding="utf-8")
+            (root / "ABP-123-C.1080p.srt").write_text("", encoding="utf-8")
+            (root / "XYZ-999.en.srt").write_text("", encoding="utf-8")
+            listing = server.inspect_directory(str(root))
+            entries = server._external_subtitle_entries(
+                "item", str(root / "ABP-123 Title.mkv"), root, listing
+            )
+            labels = {entry["label"] for entry in entries}
+            self.assertEqual(labels, {"简体中文", "中文字幕"})
+            self.assertTrue(all(entry["id"].startswith("ext-") for entry in entries))
+            self.assertTrue(all("_path" in entry for entry in entries))
+
+    def test_embedded_subtitles_filter_bitmap(self) -> None:
+        media = {
+            "subtitles": [
+                {"index": 2, "codec": "subrip", "language": "chi", "title": "中文", "default": True, "forced": False},
+                {"index": 3, "codec": "hdmv_pgs_subtitle", "language": "eng", "title": "", "default": False, "forced": False},
+            ],
+        }
+        tracks = server._embedded_subtitle_tracks("item", media)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["language"], "zh")
+        self.assertIn("内嵌", tracks[0]["label"])
+        self.assertTrue(tracks[0]["default"])
+
+
 @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg 与 ffprobe")
 class DeleteTests(unittest.TestCase):
     def test_delete_local_file_and_empty_parent_folders(self) -> None:

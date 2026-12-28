@@ -38,6 +38,7 @@ struct MediaItem: Decodable, Identifiable {
     let playable: Bool?
     let media: MediaInfo?
     let progress: PlaybackProgress?
+    let subtitles: [SubtitleTrack]?
 
     var displayTitle: String {
         let value = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -111,6 +112,30 @@ extension MediaItem {
         guard total > 0 else { return nil }
         return max(0, total - progress.position)
     }
+}
+
+struct SubtitleTrack: Decodable, Identifiable, Equatable {
+    let id: String
+    let label: String
+    let language: String?
+    let format: String?
+    let source: String?
+    let isDefault: Bool?
+    let forced: Bool?
+    let filename: String?
+    let url: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, language, format, source, forced, filename, url
+        case isDefault = "default"
+    }
+}
+
+struct SubtitleCue: Identifiable {
+    let id: Int
+    let start: Double
+    let end: Double
+    let text: String
 }
 
 struct PlaybackProgress: Decodable {

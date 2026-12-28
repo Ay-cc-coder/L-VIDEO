@@ -21,6 +21,17 @@ struct PlayerScreen: View {
         isScrubbing ? sliderValue : model.displayTime
     }
 
+    private var currentSubtitleText: String? {
+        model.subtitleText(at: displayedTime)
+    }
+
+    private var subtitleOffsetLabel: String {
+        let value = model.subtitleOffset
+        if abs(value) < 0.05 { return "同步" }
+        let amount = String(format: "%.1f", abs(value))
+        return value > 0 ? "延后 \(amount) 秒" : "提前 \(amount) 秒"
+    }
+
     private var canScrub: Bool {
         !model.isLoading && model.errorMessage == nil && model.duration > 0
     }
@@ -64,6 +75,11 @@ struct PlayerScreen: View {
                     controls
                         .transition(.opacity)
                 }
+            }
+
+            if let text = currentSubtitleText {
+                subtitleView(text)
+                    .transition(.opacity)
             }
 
             if isScrubbing {
@@ -191,6 +207,94 @@ struct PlayerScreen: View {
         )
     }
 
+    private func subtitleView(_ text: String) -> some View {
+        VStack {
+            Spacer(minLength: 0)
+            Text(text)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.58))
+                .cornerRadius(7)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, controlsVisible ? 124 : 26)
+        .allowsHitTesting(false)
+    }
+
+    private var subtitleMenu: some View {
+        Menu {
+            Button {
+                model.selectSubtitle(nil)
+            } label: {
+                if model.selectedSubtitleID == nil {
+                    Label("关闭字幕", systemImage: "checkmark")
+                } else {
+                    Text("关闭字幕")
+                }
+            }
+            Divider()
+            ForEach(model.subtitleTracks) { track in
+                Button {
+                    model.selectSubtitle(track)
+                } label: {
+                    if model.selectedSubtitleID == track.id {
+                        Label(track.label, systemImage: "checkmark")
+                    } else {
+                        Text(track.label)
+                    }
+                }
+            }
+            if model.subtitleLoading {
+                Divider()
+                Text("字幕加载中…")
+            }
+            if let error = model.subtitleError {
+                Divider()
+                Text(error)
+            }
+            if model.selectedSubtitleID != nil {
+                Divider()
+                Text("字幕时间：\(subtitleOffsetLabel)")
+                Button("字幕提前 0.1 秒") {
+                    model.adjustSubtitleOffset(by: -0.1)
+                }
+                Button("字幕延后 0.1 秒") {
+                    model.adjustSubtitleOffset(by: 0.1)
+                }
+                Button("字幕提前 0.5 秒") {
+                    model.adjustSubtitleOffset(by: -0.5)
+                }
+                Button("字幕延后 0.5 秒") {
+                    model.adjustSubtitleOffset(by: 0.5)
+                }
+                Button("恢复字幕同步") {
+                    model.resetSubtitleOffset()
+                }
+            }
+        } label: {
+            Group {
+                if model.subtitleLoading {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        .scaleEffect(0.7)
+                } else {
+                    Image(systemName: model.selectedSubtitleID == nil ? "captions.bubble" : "captions.bubble.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(model.selectedSubtitleID == nil ? Color.white : Color.accentColor)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(Color.white.opacity(0.14))
+            .cornerRadius(8)
+        }
+        .accessibilityLabel("字幕")
+    }
+
     private var controls: some View {
         VStack(spacing: 10) {
             ScrubberView(
@@ -201,7 +305,7 @@ struct PlayerScreen: View {
                 onScrubEnded: commitScrub
             )
 
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 Button {
                     showControls()
                     model.togglePlay()
@@ -263,6 +367,10 @@ struct PlayerScreen: View {
                         .frame(width: 38, height: 38)
                 }
                 .accessibilityLabel(model.isMuted ? "取消静音" : "静音")
+
+                if !model.subtitleTracks.isEmpty {
+                    subtitleMenu
+                }
             }
         }
         .padding(.horizontal, 14)

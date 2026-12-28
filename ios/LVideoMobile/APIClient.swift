@@ -107,6 +107,28 @@ final class APIClient {
         request(url: url, method: "POST", body: data, completion: completion)
     }
 
+    func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
+        request.setValue("text/vtt", forHTTPHeaderField: "Accept")
+        request.setValue("LVideoMobile/0.3.5", forHTTPHeaderField: "X-LVideo-Client")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            let result: Result<String, Error>
+            if let error = error {
+                result = .failure(error)
+            } else if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let message = Self.errorMessage(from: data) ?? "字幕加载失败（HTTP \(http.statusCode)）"
+                result = .failure(APIClientError(message: message))
+            } else if let data = data, let text = String(data: data, encoding: .utf8) {
+                result = .success(text)
+            } else {
+                result = .failure(APIClientError(message: "字幕内容无法读取"))
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }.resume()
+    }
+
     func delete(itemID: String, completion: @escaping (Result<Void, Error>) -> Void) {
         guard let url = resolveURL("/api/item/\(itemID)/delete") else {
             completion(.failure(APIClientError(message: "服务器地址无效")))

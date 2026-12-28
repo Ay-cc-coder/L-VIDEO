@@ -21,6 +21,12 @@ final class PlayerModel: ObservableObject {
     @Published var isFullscreen = false
     @Published var isFastForwarding = false
     @Published var displayTime: Double = 0
+    @Published var subtitleTracks: [SubtitleTrack]
+    @Published var selectedSubtitleID: String?
+    @Published var subtitleCues: [SubtitleCue] = []
+    @Published var subtitleOffset: Double = 0
+    @Published var subtitleLoading = false
+    @Published var subtitleError: String?
     @Published var duration: Double
     @Published var errorMessage: String?
 
@@ -38,6 +44,7 @@ final class PlayerModel: ObservableObject {
     private var stopped = false
     private var lastProgressSaveAt = Date.distantPast
     private var backgroundObserver: NSObjectProtocol?
+    private var subtitleRequestSerial = 0
 
     init(item: MediaItem, client: APIClient, initialQuality: String, allowDirectPlay: Bool) {
         self.item = item
@@ -45,6 +52,7 @@ final class PlayerModel: ObservableObject {
         self.allowDirectPlay = allowDirectPlay
         self.quality = initialQuality
         self.duration = max(0, item.media?.duration ?? 0)
+        self.subtitleTracks = item.subtitles ?? []
         player.automaticallyWaitsToMinimizeStalling = true
         configureAudio()
         addObservers()
@@ -79,6 +87,7 @@ final class PlayerModel: ObservableObject {
         guard !hasStarted else { return }
         hasStarted = true
         isLoading = true
+        autoSelectSubtitleIfNeeded()
         client.progress(itemID: item.id) { [weak self] result in
             guard let self = self, !self.stopped else { return }
             let record: PlaybackProgress?
@@ -174,6 +183,94 @@ final class PlayerModel: ObservableObject {
         guard isFastForwarding else { return }
         isFastForwarding = false
         player.rate = 1.0
+    }
+
+    func selectSubtitle(_ track: SubtitleTrack?) {
+        subtitleRequestSerial += 1
+        let serial = subtitleRequestSerial
+        subtitleError = nil
+        guard let track = track else {
+            selectedSubtitleID = nil
+            subtitleCues = []
+            subtitleLoading = false
+            return
+        }
+        guard let url = client.resolveURL(track.url) else {
+            selectedSubtitleID = nil
+            subtitleCues = []
+            subtitleLoading = false
+            subtitleError = "字幕地址无效"
+            return
+        }
+        selectedSubtitleID = track.id
+        subtitleCues = []
+        subtitleLoading = true
+        client.fetchSubtitle(url: url) { [weak self] result in
+            guard let self = self, serial == self.subtitleRequestSerial else { return }
+            switch result {
+            case .success(let text):
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let cues = SubtitleParser.parse(text)
+                    DispatchQueue.main.async {
+                        guard let self = self, serial == self.subtitleRequestSerial else { return }
+                        self.subtitleLoading = false
+                        self.subtitleCues = cues
+                        if cues.isEmpty {
+                            self.subtitleError = "字幕为空或格式无法解析"
+                        }
+                    }
+                }
+            case .failure(let error):
+                self.subtitleLoading = false
+                self.subtitleCues = []
+                self.subtitleError = error.localizedDescription
+            }
+        }
+    }
+
+    func adjustSubtitleOffset(by delta: Double) {
+        let next = min(60, max(-60, subtitleOffset + delta))
+        subtitleOffset = (next * 10).rounded() / 10
+    }
+
+    func resetSubtitleOffset() {
+        subtitleOffset = 0
+    }
+
+    func subtitleText(at time: Double) -> String? {
+        guard selectedSubtitleID != nil, !subtitleCues.isEmpty else { return nil }
+        let adjusted = time - subtitleOffset
+        var lines: [String] = []
+        for cue in subtitleCues {
+            if cue.start > adjusted { break }
+            if adjusted <= cue.end {
+                lines.append(cue.text)
+            }
+        }
+        guard !lines.isEmpty else { return nil }
+        return lines.joined(separator: "\n")
+    }
+
+    private func autoSelectSubtitleIfNeeded() {
+        guard selectedSubtitleID == nil, !subtitleTracks.isEmpty else { return }
+        guard let track = preferredSubtitleTrack() else { return }
+        selectSubtitle(track)
+    }
+
+    private func preferredSubtitleTrack() -> SubtitleTrack? {
+        if let chinese = subtitleTracks.first(where: { track in
+            if let language = track.language?.lowercased(), language.hasPrefix("zh") {
+                return true
+            }
+            let label = track.label
+            return label.contains("中文") || label.contains("简体") || label.contains("繁体")
+        }) {
+            return chinese
+        }
+        if let defaultTrack = subtitleTracks.first(where: { $0.isDefault == true }) {
+            return defaultTrack
+        }
+        return subtitleTracks.first
     }
 
     func setQuality(_ value: String) {

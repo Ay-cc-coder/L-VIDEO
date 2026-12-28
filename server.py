@@ -19,6 +19,7 @@ import ctypes
 import ctypes.util
 import errno
 import hashlib
+import html
 import io
 import json
 import mimetypes
@@ -50,7 +51,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.10.1"
+APP_VERSION = "0.10.2"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -62,6 +63,36 @@ VIDEO_EXTS = {
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif"}
 IMAGE_PRIORITY = {".jpg": 0, ".jpeg": 1, ".png": 2, ".webp": 3, ".avif": 4, ".bmp": 5, ".gif": 6}
+
+SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+SUBTITLE_DIR_NAMES = {"subs", "subtitles", "sub", "字幕"}
+TEXT_SUBTITLE_CODECS = {
+    "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+    "microdvd", "sami", "subviewer", "subviewer1", "jacosub",
+    "realtext", "mpl2", "pjs", "stl", "vplayer",
+}
+SUBTITLE_LANGUAGE_ALIASES = {
+    "chs": ("简体中文", "zh-Hans"), "zhcn": ("简体中文", "zh-Hans"),
+    "hans": ("简体中文", "zh-Hans"), "sc": ("简体中文", "zh-Hans"),
+    "cht": ("繁体中文", "zh-Hant"), "zhtw": ("繁体中文", "zh-Hant"),
+    "hant": ("繁体中文", "zh-Hant"), "tc": ("繁体中文", "zh-Hant"),
+    "zh": ("中文", "zh"), "zho": ("中文", "zh"), "chi": ("中文", "zh"),
+    "cn": ("中文", "zh"), "chinese": ("中文", "zh"), "c": ("中文字幕", "zh"),
+    "en": ("English", "en"), "eng": ("English", "en"), "english": ("English", "en"),
+    "ja": ("日本語", "ja"), "jp": ("日本語", "ja"), "jpn": ("日本語", "ja"),
+    "japanese": ("日本語", "ja"),
+    "ko": ("한국어", "ko"), "kor": ("한국어", "ko"), "korean": ("한국어", "ko"),
+    "es": ("Español", "es"), "spa": ("Español", "es"),
+    "fr": ("Français", "fr"), "fre": ("Français", "fr"), "fra": ("Français", "fr"),
+    "de": ("Deutsch", "de"), "ger": ("Deutsch", "de"), "deu": ("Deutsch", "de"),
+    "it": ("Italiano", "it"), "ita": ("Italiano", "it"),
+    "pt": ("Português", "pt"), "por": ("Português", "pt"),
+    "ru": ("Русский", "ru"), "rus": ("Русский", "ru"),
+    "th": ("ไทย", "th"), "tha": ("ไทย", "th"),
+    "vi": ("Tiếng Việt", "vi"), "vie": ("Tiếng Việt", "vi"),
+    "ar": ("العربية", "ar"), "ara": ("العربية", "ar"),
+    "hi": ("हिन्दी", "hi"), "hin": ("हिन्दी", "hi"),
+}
 
 EXCLUDED_DIRS = {
     "@eaDir", "#recycle", "$RECYCLE.BIN", "System Volume Information",
@@ -77,7 +108,7 @@ PENDING_RETRY_SECONDS = 2.0
 # inotify 不可用时的备用轮询间隔。
 FALLBACK_POLL_SECONDS = 30.0
 
-WATCH_FILE_EXTS = VIDEO_EXTS | IMAGE_EXTS | {".nfo"}
+WATCH_FILE_EXTS = VIDEO_EXTS | IMAGE_EXTS | SUBTITLE_EXTS | {".nfo"}
 
 # inotify constants（Linux）。
 IN_CLOSE_WRITE = 0x00000008
@@ -658,6 +689,219 @@ def _lookup_image(image_map: dict[str, str], keys: Iterable[str]) -> Optional[st
     return None
 
 
+_VIDEO_CODE_RE = re.compile(r"(?i)\b([a-z]{2,10})[-_ ]?(\d{2,6})\b")
+_NUMERIC_CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+_SUBTITLE_TIME_RE = re.compile(r"(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,](\d{3})")
+
+
+def _normalize_media_code(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def _video_code_hints(stem: str) -> set[str]:
+    hints: set[str] = set()
+    for match in _VIDEO_CODE_RE.finditer(stem):
+        hints.add(_normalize_media_code(match.group(0)))
+    for match in _NUMERIC_CODE_RE.finditer(stem):
+        hints.add(match.group(1))
+    return hints
+
+
+def _subtitle_language_info(stem: str) -> tuple[Optional[str], Optional[str]]:
+    tokens = [token for token in re.split(r"[^a-z0-9]+", stem.casefold()) if token]
+    for token in reversed(tokens):
+        info = SUBTITLE_LANGUAGE_ALIASES.get(token)
+        if info:
+            return info
+    return None, None
+
+
+def _subtitle_language_from_tag(tag: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    if not tag:
+        return None, None
+    return _subtitle_language_info(str(tag))
+
+
+def _subtitle_matches_video(video_stem: str, subtitle_stem: str, video_codes: set[str]) -> bool:
+    video_lower = video_stem.casefold()
+    subtitle_lower = subtitle_stem.casefold()
+    if subtitle_lower == video_lower:
+        return True
+    for separator in (".", "-", "_", " ", "[", "("):
+        if subtitle_lower.startswith(video_lower + separator):
+            return True
+    if video_codes and video_codes & _video_code_hints(subtitle_stem):
+        return True
+    return False
+
+
+def _external_subtitle_entries(
+    item_id: str,
+    video_path: str,
+    root: Path,
+    listing: dict[str, Any],
+) -> list[dict[str, Any]]:
+    video_stem = Path(video_path).stem
+    candidates = listing.get("subtitles") or []
+    if not candidates:
+        return []
+    videos = listing.get("videos") or []
+    single_video = len(videos) == 1
+    video_codes = _video_code_hints(video_stem)
+    matched = []
+    for subtitle_path in candidates:
+        if single_video or _subtitle_matches_video(video_stem, Path(subtitle_path).stem, video_codes):
+            matched.append(subtitle_path)
+    entries: list[dict[str, Any]] = []
+    for index, subtitle_path in enumerate(matched):
+        subtitle_stem = Path(subtitle_path).stem
+        label, language = _subtitle_language_info(subtitle_stem)
+        if not label:
+            label = f"字幕 {index + 1}"
+        relative = os.path.relpath(subtitle_path, str(root))
+        track_id = "ext-" + hashlib.sha1(
+            f"{item_id}:{relative}".encode("utf-8", "surrogateescape")
+        ).hexdigest()[:12]
+        extension = Path(subtitle_path).suffix.lower().lstrip(".")
+        entries.append({
+            "id": track_id,
+            "label": label,
+            "language": language,
+            "format": extension,
+            "source": "external",
+            "default": False,
+            "forced": False,
+            "filename": os.path.basename(subtitle_path),
+            "url": f"/api/subtitle/{item_id}/{track_id}",
+            "_path": subtitle_path,
+        })
+    return entries
+
+
+def _embedded_subtitle_tracks(item_id: str, media: dict[str, Any]) -> list[dict[str, Any]]:
+    tracks: list[dict[str, Any]] = []
+    for index, stream in enumerate(media.get("subtitles") or []):
+        stream_index = _safe_int(stream.get("index"))
+        codec = str(stream.get("codec") or "").lower()
+        if stream_index is None or codec not in TEXT_SUBTITLE_CODECS:
+            continue
+        language_label, language = _subtitle_language_from_tag(stream.get("language"))
+        title = str(stream.get("title") or "").strip()
+        if title and language_label and title.casefold() != language_label.casefold():
+            label = f"{language_label} · {title}"
+        else:
+            label = title or language_label or f"内嵌字幕 {index + 1}"
+        label = f"{label}（内嵌）"
+        track_id = f"emb-{stream_index}"
+        tracks.append({
+            "id": track_id,
+            "label": label,
+            "language": language,
+            "format": codec,
+            "source": "embedded",
+            "default": bool(stream.get("default")),
+            "forced": bool(stream.get("forced")),
+            "url": f"/api/subtitle/{item_id}/{track_id}",
+        })
+    return tracks
+
+
+def _build_subtitle_tracks(
+    item_id: str,
+    video_path: str,
+    root: Path,
+    listing: dict[str, Any],
+    media: dict[str, Any],
+) -> list[dict[str, Any]]:
+    external = []
+    for entry in _external_subtitle_entries(item_id, video_path, root, listing):
+        public = {key: value for key, value in entry.items() if key != "_path"}
+        external.append(public)
+    embedded = _embedded_subtitle_tracks(item_id, media)
+    return external + embedded
+
+
+def _read_subtitle_text(path: str) -> str:
+    data = Path(path).read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "big5", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def _clean_subtitle_text(value: str) -> str:
+    text = value.replace("\\N", "\n").replace("\\n", "\n")
+    text = re.sub(r"\{\\[^}]*\}", "", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).strip()
+
+
+def _subtitle_time_seconds(value: str) -> Optional[float]:
+    match = _SUBTITLE_TIME_RE.search(value)
+    if not match:
+        return None
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    milliseconds = int(match.group(4))
+    return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000.0
+
+
+def _seconds_to_vtt(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours, remainder = divmod(total_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    secs, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{millis:03d}"
+
+
+def _srt_to_webvtt(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    if normalized.lstrip().startswith("WEBVTT"):
+        return normalized
+    lines = normalized.split("\n")
+    output = ["WEBVTT", ""]
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        if not line:
+            index += 1
+            continue
+        if line.isdigit() and index + 1 < len(lines) and "-->" in lines[index + 1]:
+            index += 1
+            line = lines[index].strip()
+        if "-->" not in line:
+            index += 1
+            continue
+        start_text, end_text = line.split("-->", 1)
+        start = _subtitle_time_seconds(start_text)
+        end = _subtitle_time_seconds(end_text)
+        index += 1
+        cue_lines: list[str] = []
+        while index < len(lines) and lines[index].strip():
+            cleaned = _clean_subtitle_text(lines[index])
+            if cleaned:
+                cue_lines.append(cleaned)
+            index += 1
+        if start is not None and end is not None and end > start and cue_lines:
+            output.append(f"{_seconds_to_vtt(start)} --> {_seconds_to_vtt(end)}")
+            output.extend(cue_lines)
+            output.append("")
+    return "\n".join(output).rstrip() + "\n"
+
+
+def _subtitle_text_to_webvtt(text: str) -> str:
+    stripped = text.lstrip("\ufeff")
+    if stripped.lstrip().startswith("WEBVTT"):
+        return stripped
+    return _srt_to_webvtt(text)
+
+
 def _poster_stem_keys(stem: str) -> list[str]:
     keys: list[str] = []
     for suffix in ("poster", "cover", "folder", "thumb", "poster-art", "cover-art"):
@@ -918,6 +1162,21 @@ def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int
         "hdr": _hdr_label(video_stream),
         "index": _safe_int(video_stream.get("index")),
     }
+    subtitle_streams: list[dict[str, Any]] = []
+    for stream in streams:
+        if stream.get("codec_type") != "subtitle":
+            continue
+        tags = stream.get("tags") or {}
+        disposition = stream.get("disposition") or {}
+        subtitle_streams.append({
+            "index": _safe_int(stream.get("index")),
+            "codec": stream.get("codec_name"),
+            "language": tags.get("language"),
+            "title": tags.get("title"),
+            "forced": bool(disposition.get("forced")),
+            "default": bool(disposition.get("default")),
+        })
+
     audio = None
     if audio_stream is not None:
         tags = audio_stream.get("tags") or {}
@@ -942,7 +1201,8 @@ def probe_media(path: str, ffprobe: str, container_hint: str, fallback_size: int
         "error": None,
         "video": video,
         "audio": audio,
-        "subtitle_count": sum(1 for stream in streams if stream.get("codec_type") == "subtitle"),
+        "subtitle_count": len(subtitle_streams),
+        "subtitles": subtitle_streams,
         "embedded": embedded,
     }
 
@@ -959,6 +1219,7 @@ def _unreadable_media(container_hint: str, size: int, error: str) -> dict[str, A
         "video": None,
         "audio": None,
         "subtitle_count": 0,
+        "subtitles": [],
         "embedded": [],
     }
 
@@ -1032,6 +1293,7 @@ def inspect_directory(path: str) -> dict[str, Any]:
     videos: list[dict[str, Any]] = []
     images: list[str] = []
     nfos: dict[str, str] = {}
+    subtitles: list[str] = []
     try:
         with os.scandir(path) as iterator:
             entries = list(iterator)
@@ -1042,6 +1304,20 @@ def inspect_directory(path: str) -> dict[str, Any]:
         if name.startswith("."):
             continue
         try:
+            if entry.is_dir(follow_symlinks=False):
+                if name.casefold() in SUBTITLE_DIR_NAMES:
+                    try:
+                        with os.scandir(entry.path) as nested:
+                            for subentry in nested:
+                                if subentry.name.startswith("."):
+                                    continue
+                                if not subentry.is_file(follow_symlinks=False):
+                                    continue
+                                if Path(subentry.name).suffix.lower() in SUBTITLE_EXTS:
+                                    subtitles.append(subentry.path)
+                    except OSError:
+                        pass
+                continue
             if not entry.is_file(follow_symlinks=False):
                 continue
             stat = entry.stat(follow_symlinks=False)
@@ -1052,6 +1328,8 @@ def inspect_directory(path: str) -> dict[str, Any]:
             videos.append({"name": name, "path": entry.path, "stat": stat})
         elif extension in IMAGE_EXTS:
             images.append(entry.path)
+        elif extension in SUBTITLE_EXTS:
+            subtitles.append(entry.path)
         elif extension == ".nfo":
             nfos[name.lower()] = entry.path
     videos.sort(key=lambda item: item["name"].lower())
@@ -1059,11 +1337,13 @@ def inspect_directory(path: str) -> dict[str, Any]:
         IMAGE_PRIORITY.get(Path(item).suffix.lower(), 99),
         os.path.basename(item).lower(),
     ))
+    subtitles.sort(key=lambda item: os.path.basename(item).lower())
     return {
         "videos": videos,
         "images": images,
         "image_map": _image_map(images),
         "nfos": nfos,
+        "subtitles": subtitles,
     }
 
 
@@ -2919,6 +3199,7 @@ class Library:
 
         direct_playable = _direct_playable(extension, media)
         playable = bool(not media.get("unreadable") and media.get("video"))
+        subtitle_tracks = _build_subtitle_tracks(item_id, video_path, root, listing, media)
         unique_nfo_names: list[str] = []
         for name in nfo_names:
             if name not in unique_nfo_names:
@@ -2952,6 +3233,7 @@ class Library:
             "iso": extension == ".iso",
             "direct_playable": direct_playable,
             "playable": playable,
+            "subtitles": subtitle_tracks,
             "media": media,
         }
         return item, poster_asset, backdrop_asset
@@ -3476,6 +3758,7 @@ class App:
         self.started_at = _now()
         self._poster_locks: dict[str, threading.Lock] = {}
         self._poster_locks_guard = threading.Lock()
+        self._subtitle_cache_dir = self.cache_dir / "subtitles"
 
     def start(self) -> None:
         self.library.start()
@@ -3544,6 +3827,98 @@ class App:
             copied_items.append(copied)
         payload["items"] = copied_items
         return payload
+
+    def subtitle_vtt(self, item: dict[str, Any], track_id: str) -> str:
+        tracks = item.get("subtitles") or []
+        track = next((entry for entry in tracks if entry.get("id") == track_id), None)
+        if not track:
+            raise ApiError(404, "字幕不存在")
+        source = track.get("source")
+        if source == "external":
+            listing = inspect_directory(os.path.dirname(item["path"]))
+            entries = _external_subtitle_entries(
+                item["id"], item["path"], Path(item["root"]), listing
+            )
+            entry = next((entry for entry in entries if entry.get("id") == track_id), None)
+            if not entry or not entry.get("_path"):
+                raise ApiError(404, "字幕源文件不存在")
+            return self._subtitle_webvtt(item, track, str(entry["_path"]), None)
+        if source == "embedded":
+            index_text = track_id[4:] if track_id.startswith("emb-") else ""
+            stream_index = _safe_int(index_text)
+            if stream_index is None:
+                raise ApiError(404, "内嵌字幕序号无效")
+            return self._subtitle_webvtt(item, track, item["path"], stream_index)
+        raise ApiError(404, "字幕来源无效")
+
+    def _subtitle_webvtt(
+        self,
+        item: dict[str, Any],
+        track: dict[str, Any],
+        source_path: str,
+        embedded_index: Optional[int],
+    ) -> str:
+        try:
+            source_mtime = os.path.getmtime(source_path)
+        except OSError as exc:
+            raise ApiError(404, "字幕源文件不存在") from exc
+        try:
+            self._subtitle_cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ApiError(500, f"无法创建字幕缓存目录：{exc}") from exc
+        cache_path = self._subtitle_cache_dir / f"{item['id']}-{track['id']}.vtt"
+        try:
+            if cache_path.is_file() and cache_path.stat().st_mtime >= source_mtime:
+                return cache_path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+
+        extension = Path(source_path).suffix.lower()
+        if embedded_index is None and extension in (".srt", ".vtt"):
+            try:
+                text = _read_subtitle_text(source_path)
+            except OSError as exc:
+                raise ApiError(404, "字幕源文件不存在") from exc
+            vtt = _subtitle_text_to_webvtt(text)
+            try:
+                temp = cache_path.with_name(f".{cache_path.name}.{secrets.token_hex(4)}.tmp")
+                temp.write_text(vtt, encoding="utf-8")
+                os.replace(temp, cache_path)
+            except OSError:
+                pass
+            return vtt
+
+        if not self.ffmpeg:
+            raise ApiError(415, "字幕转换需要 ffmpeg")
+        temp = cache_path.with_name(f".{cache_path.name}.{secrets.token_hex(4)}.tmp")
+        cmd = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", _media_input_url(source_path) if embedded_index is not None else source_path,
+            "-map", f"0:{embedded_index}" if embedded_index is not None else "0:s:0",
+            "-f", "webvtt", str(temp),
+        ]
+        code, _, stderr = _run_command(cmd, timeout=180)
+        if code != 0 or not temp.is_file() or temp.stat().st_size <= 0:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            reason = _process_tail(stderr, "ffmpeg 未能生成 WebVTT")
+            _log(f"字幕转换失败：{item.get('title')} / {track.get('label')} — {reason}")
+            raise ApiError(422, f"字幕转换失败：{reason}")
+        try:
+            text = temp.read_text(encoding="utf-8", errors="replace")
+            if not text.lstrip("\ufeff").lstrip().startswith("WEBVTT"):
+                text = _subtitle_text_to_webvtt(text)
+            temp.write_text(text, encoding="utf-8")
+            os.replace(temp, cache_path)
+        except OSError as exc:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise ApiError(500, f"无法保存字幕缓存：{exc}") from exc
+        return text
 
     def poster_path_for(self, item: dict[str, Any], asset: dict[str, Any], variant: str) -> Optional[Path]:
         kind = asset.get("kind")
@@ -3703,6 +4078,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_error_json(self, status: int, message: str) -> None:
         self._send_json(status, {"error": message})
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        cache_control: str = "no-cache",
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache_control)
+        self._common_headers()
+        self.end_headers()
+        if self.command != "HEAD" and body:
+            self.wfile.write(body)
 
     def _serve_file(
         self,
@@ -3877,6 +4268,14 @@ class Handler(BaseHTTPRequestHandler):
             if not app.library.get_item(item_id):
                 raise ApiError(404, "媒体项不存在")
             self._send_json(200, {"item": app.playback_progress.get(item_id)})
+            return
+        match = re.fullmatch(r"/api/subtitle/([0-9a-f]{8,32})/([A-Za-z0-9_-]{1,40})", path)
+        if match:
+            item = app.library.get_item(match.group(1))
+            if not item:
+                raise ApiError(404, "媒体项不存在")
+            body = app.subtitle_vtt(item, match.group(2)).encode("utf-8")
+            self._send_bytes(200, body, "text/vtt; charset=utf-8", "no-cache")
             return
         match = re.fullmatch(r"/api/item/([0-9a-f]{8,32})", path)
         if match:

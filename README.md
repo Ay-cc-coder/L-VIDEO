@@ -13,6 +13,7 @@
 - 详情页的时长、分辨率、编码、音频、年份、评分、类型等标签可点击，打开同分类列表；左上角返回回到上一个详情；
 - 详情页和卡片菜单支持确认后删除实际挂载目录中的视频文件，并向上清理因此变空的文件夹；不删除同目录的 NFO、海报、字幕等其他文件；
 - 播放进度保存在服务器的 `playback.json`，网页端和 iOS 客户端共享并自动续播；
+- 自动发现同目录 / Subs 目录的 MDC 外挂字幕（SRT / ASS / SSA / VTT）和视频内嵌文本字幕；iOS 播放器默认自动选择中文字幕，支持关闭字幕、切换字幕轨道和 ±0.1/0.5 秒时间校准；
 - 支持未加密的 Blu-ray ISO 原盘：扫描 `.iso`，自动选择主播放列表并转码为 HLS；不能原画直连，AACS/BD+ 加密、DVD ISO 和蓝光菜单不支持；
 - 读取显示矩阵/旋转元数据；竖屏视频在宽屏窗口中自动切换为竖向播放器，HLS 转码目标尺寸也按旋转后的显示尺寸计算；带旋转元数据的视频使用 CPU 转码以避免硬件帧跳过旋转，原画直连仍由浏览器处理旋转；
 - Docker 部署配置好更新口令后，页面顶部提供远程更新按钮，可从 GitHub 拉取最新应用代码，不需要每次手动拉取仓库；
@@ -21,7 +22,7 @@
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.10.1`
+版本：`0.10.2`
 
 ## 界面预览
 
@@ -256,7 +257,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 - 前端使用原生 JavaScript，无构建步骤；HLS 播放使用随项目附带的开源 `hls.js 1.5.20`（`static/vendor/`，Apache-2.0，许可证文件一并提供）。
 - 直连播放使用原生 `<video>`，支持拖动；选中“原画”时按浏览器实际能力判断（MP4 H.264/AAC、WebM、OGV 等通常可用，MKV / HEVC 差异较大），失败时会提示并可改为转码。
 - GPU / CPU 转码输出为 EVENT 类型的 HLS。首段 HLS 分片生成后即可播放；播放器使用媒体总时长生成完整进度条，跳到尚未生成的位置会自动以目标时间重新开始转码，因此不需要等整段转码完成。
-- 暂不支持多音轨选择、内封/外挂字幕显示，以及在线海报刮削。
+- 字幕支持外挂 SRT / ASS / SSA / VTT 与内嵌文本字幕，不保留 ASS 样式，暂不支持图形字幕（PGS/VobSub）；暂不支持多音轨选择与在线海报刮削。
 - 浏览器需要支持 H.264/AAC 和 Media Source Extensions；Chrome / Edge / Safari 均可。Firefox 也支持，但需系统编解码器条件满足。
 
 ## iPhone / iPad
@@ -264,7 +265,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
 - 仓库的 `ios/` 目录包含一个原生 Swift 客户端，直接调用 L-VIDEO API 并使用自定义 AVPlayer 播放器，不再使用 WebView。GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
-  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.4`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏顶部和底部控制条，左右滑动画面或进度条即可跳转，双击画面暂停/继续，长按画面 2 倍速播放，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.5`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏顶部和底部控制条，左右滑动画面或进度条即可跳转，双击画面暂停/继续，长按画面 2 倍速播放，拖动时显示目标时间和总时长；全屏后再次点全屏按钮会恢复竖屏继续播放。播放器右下角提供字幕菜单，自动选择中文字幕，也可关闭、切换轨道或调整字幕提前/延后。
 - 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；退出播放器后会强制恢复竖屏。播放界面使用 App 自己的控制条，不调用系统默认播放器。
 - 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 
@@ -324,7 +325,7 @@ sudo usermod -aG video,render <运行本程序的用户>
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、Blu-ray ISO 输入协议、播放进度持久化、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
+测试覆盖文件名解析、NFO 解析与本地图片校验、HTTP Range、旋转元数据、竖屏转码尺寸、海报优先级、硬链接检测、inotify 事件监听（写入完成前不读取、完成后自动出现、空闲时不扫描）、删除本地文件与清理空文件夹、Blu-ray ISO 输入协议、播放进度持久化、字幕发现与 WebVTT 转换、跳转后 HLS 时间戳归零，以及各显卡/CPU 转码命令、目标时间跳转、代码更新包校验与显式原画直连的参数构造。集成测试需要本机有 `ffmpeg` 和 `ffprobe`，不存在时自动跳过。
 
 ## 接口
 
@@ -339,7 +340,8 @@ python3 -m unittest discover -s tests -v
 | POST | `/api/progress/<id>` | 保存播放位置：`{"position":秒数,"duration":秒数,"finished":false}` |
 | GET | `/api/events` | SSE：媒体库快照与监听状态更新（页面实时刷新） |
 | POST | `/api/scan` | 立即重新读取，等待完成后返回快照 |
-| GET | `/api/item/<id>` | 单个媒体项 |
+| GET | `/api/item/<id>` | 单个媒体项（含 `subtitles` 字幕轨道） |
+| GET | `/api/subtitle/<id>/<track>` | 字幕 WebVTT；iOS 播放器用此接口加载外挂或内嵌文本字幕 |
 | GET | `/api/poster/<id>` | 海报（必要时提取内嵌封面 / 截帧） |
 | GET | `/api/backdrop/<id>` | 独立背景图（如有） |
 | GET | `/api/stream/<id>` | 原始视频流，支持 Range |
