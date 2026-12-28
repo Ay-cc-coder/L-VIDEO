@@ -22,9 +22,10 @@
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
 - NVIDIA 支持 NVIDIA Container Toolkit 和 FNOS 应用商店驱动的手动 N 卡模式；后者不需要 nvidia-container-toolkit，直接透传设备并载入宿主机驱动库。
+- 原生 iOS 播放器使用 VOD HLS：H.264/AAC 直接复用整段（不重编码），其他格式以有限窗口 VOD 自动续播，解决 AVPlayer 把增长中的 EVENT 节目单当直播导致的拖动回退。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.10.4`
+版本：`0.11.0`
 
 ## 界面预览
 
@@ -311,7 +312,8 @@ LVIDEO_NVIDIA_LIB_DIR=/实际包含 libcuda.so.1 的宿主机目录
 
 - 前端使用原生 JavaScript，无构建步骤；HLS 播放使用随项目附带的开源 `hls.js 1.5.20`（`static/vendor/`，Apache-2.0，许可证文件一并提供）。
 - 直连播放使用原生 `<video>`，支持拖动；选中“原画”时按浏览器实际能力判断（MP4 H.264/AAC、WebM、OGV 等通常可用，MKV / HEVC 差异较大），失败时会提示并可改为转码。
-- GPU / CPU 转码输出为 EVENT 类型的 HLS。首段 HLS 分片生成后即可播放；播放器使用媒体总时长生成完整进度条，当前会话范围内的跳转直接在当前 HLS 会话内完成，跳到会话起点之前才会从目标时间重新开始转码，因此不需要等整段转码完成。
+- GPU / CPU 转码输出为 EVENT 类型的 HLS。首段 HLS 分片生成后即可播放；网页播放器使用媒体总时长生成完整进度条，当前会话范围内的跳转直接在当前 HLS 会话内完成，跳到会话起点之前才会从目标时间重新开始转码，因此不需要等整段转码完成。
+- 原生 iOS 播放器请求 `vod: true`：H.264 8bit/AAC 源从 0 开始整段直通复用为 VOD HLS，再由 AVPlayer seek 到续播/拖动位置；不满足复用条件的源（HEVC、4K 降分辨率、旋转等）按 300 秒窗口生成带 `ENDLIST` 的 VOD HLS，窗口末尾自动请求下一段。这样 AVPlayer 始终看到可拖动的 VOD，而不是持续增长的直播时间轴。首次加载 VOD 需要等待整段直通或当前窗口生成完成。
 - 字幕支持外挂 SRT / ASS / SSA / VTT 与内嵌文本字幕，不保留 ASS 样式，暂不支持图形字幕（PGS/VobSub）；暂不支持多音轨选择与在线海报刮削。
 - 浏览器需要支持 H.264/AAC 和 Media Source Extensions；Chrome / Edge / Safari 均可。Firefox 也支持，但需系统编解码器条件满足。
 
@@ -320,7 +322,7 @@ LVIDEO_NVIDIA_LIB_DIR=/实际包含 libcuda.so.1 的宿主机目录
 - WebUI 已提供 PWA manifest 和主屏幕图标，可以在 Safari 里“添加到主屏幕”。
 - 也可以下载并安装 WebClip 描述文件：`/static/l-video.mobileconfig`。安装后主屏幕会出现“L-VIDEO”图标，点开直接连接本服务器。该描述文件未签名，iOS 会提示在“设置 → 已下载描述文件”中确认；它不是 IPA。
 - 仓库的 `ios/` 目录包含一个原生 Swift 客户端，直接调用 L-VIDEO API 并使用自定义 AVPlayer 播放器，不再使用 WebView。GitHub Actions 会自动构建未签名 IPA 并发布到 GitHub Releases：
-  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.6`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏顶部和底部控制条，左右滑动画面或进度条即可跳转，双击画面暂停/继续，长按画面 2 倍速播放，拖动时显示目标时间和总时长；拖动优先在当前 HLS 会话内跳转，减少重新建立转码会话造成的回退。全屏后再次点全屏按钮会恢复竖屏继续播放。播放器右下角提供字幕菜单，自动选择中文字幕，也可关闭、切换轨道或调整字幕提前/延后。
+  `https://github.com/Ay-cc-coder/L-VIDEO/releases/tag/ios-v0.3.7`。IPA 默认连接 `http://192.168.5.221:18888/`，App 内左上角齿轮可修改服务器地址；目标系统 iOS 14.0 及以上，适用于越狱设备；播放进度会保存到服务器并跨设备续播。iOS App 顶部提供“继续播放”横向列表，下方媒体库按文件夹分类并展示海报墙；图片会预取并下采样。App 默认始终请求服务器转码，可在设置里关闭；服务器负责转码，手机仍由 AVPlayer 本地解码 H.264/AAC。播放器播放时自动隐藏顶部和底部控制条，左右滑动画面或进度条即可跳转，双击画面暂停/继续，长按画面 2 倍速播放，拖动时显示目标时间和总时长；拖动由服务端 VOD HLS 支撑：H.264/AAC 整段直通后由 AVPlayer 精确 seek，其他格式以 300 秒 VOD 窗口自动续播，避免把增长中的 EVENT HLS 当直播而回退。全屏后再次点全屏按钮会恢复竖屏继续播放。播放器右下角提供字幕菜单，自动选择中文字幕，也可关闭、切换轨道或调整字幕提前/延后。
 - 播放器全屏按钮会主动请求横屏，不依赖手机自动旋转；退出播放器后会强制恢复竖屏。播放界面使用 App 自己的控制条，不调用系统默认播放器。
 - 构建用 macOS runner 完成；FNOS 的 Linux 容器本身不能直接编译 iOS App。源码、安装说明和本地构建步骤见 `ios/README.md`。
 
@@ -400,7 +402,7 @@ python3 -m unittest discover -s tests -v
 | GET | `/api/poster/<id>` | 海报（必要时提取内嵌封面 / 截帧） |
 | GET | `/api/backdrop/<id>` | 独立背景图（如有） |
 | GET | `/api/stream/<id>` | 原始视频流，支持 Range |
-| POST | `/api/play/<id>` | 创建播放：`{"mode":"auto|direct|transcode|gpu|software","quality":"auto|original|1080|720|480","start":秒数}`；`start` 仅用于转码 HLS，原画直连由浏览器自行跳转 |
+| POST | `/api/play/<id>` | 创建播放：`{"mode":"auto|direct|transcode|gpu|software","quality":"auto|original|1080|720|480","start":秒数,"vod":true}`；`vod` 仅由原生 iOS 播放器使用，返回带 `window_end` / `seek` 的 VOD HLS；网页端不传 `vod`，保持 EVENT HLS |
 | POST | `/api/session/<session>/stop` | 停止一个 HLS 转码会话 |
 | POST | `/api/item/<id>/delete` | 删除实际视频文件并向上清理空文件夹；`Content-Type: application/json`，请求体 `{"confirm":true}`；返回删除结果和最新媒体库快照 |
 | GET | `/hls/<session>/<file>` | HLS 播放列表 / 分片 |

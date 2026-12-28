@@ -199,6 +199,8 @@ struct PlaybackResponse: Decodable {
     let start: Double?
     let fallback: Bool?
     let note: String?
+    let windowEnd: Double?
+    let seek: Double?
 }
 
 struct APIErrorResponse: Decodable {

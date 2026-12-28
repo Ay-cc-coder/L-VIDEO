@@ -38,6 +38,7 @@ final class PlayerModel: ObservableObject {
     private var sessionToken: String?
     private var requestSerial = 0
     private var startOffset: Double = 0
+    private var hlsWindowEnd: Double?
     private var pendingSeek: Double?
     private var autoPlayOnReady = true
     private var hasStarted = false
@@ -291,9 +292,10 @@ final class PlayerModel: ObservableObject {
         if mode == "hls" {
             let shouldResume = isPlaying || player.timeControlStatus != .paused
             let sessionStart = max(0, startOffset)
-            // 如果目标仍在当前 HLS 会话范围内，直接在当前会话内跳转，
-            // 避免重新创建服务端会话后 AVPlayer 回到会话起点。
-            if clamped >= sessionStart - 0.05 {
+            let sessionEnd = hlsWindowEnd ?? duration
+            // 如果目标仍在当前 VOD 窗口内，直接在当前会话内跳转；
+            // 超出窗口或早于窗口起点时才需要向服务端请求新窗口。
+            if clamped >= sessionStart - 0.05 && clamped <= sessionEnd - 0.05 {
                 let relative = max(0, clamped - sessionStart)
                 displayTime = clamped
                 player.seek(
@@ -389,10 +391,18 @@ final class PlayerModel: ObservableObject {
         mode = data.kind
         let resolvedStart = data.start ?? requestedStart
         startOffset = data.kind == "hls" ? max(0, resolvedStart) : 0
+        hlsWindowEnd = nil
         pendingSeek = data.kind == "direct" && requestedStart > 0 ? requestedStart : nil
         sessionToken = data.session
         autoPlayOnReady = autoPlay
         displayTime = data.kind == "hls" ? startOffset : requestedStart
+        if data.kind == "hls" {
+            hlsWindowEnd = data.windowEnd
+            if let seek = data.seek, seek > 0.05 {
+                pendingSeek = max(0, seek - startOffset)
+                displayTime = seek
+            }
+        }
         isLoading = true
 
         guard let url = client.resolveURL(data.url) else {
@@ -416,13 +426,24 @@ final class PlayerModel: ObservableObject {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            self?.endFastForward()
-            self?.isPlaying = false
-            self?.isBuffering = false
-            if let self = self, self.duration > 0 {
+            guard let self = self else { return }
+            self.endFastForward()
+            self.isPlaying = false
+            self.isBuffering = false
+            if self.mode == "hls",
+               let windowEnd = self.hlsWindowEnd,
+               windowEnd < self.duration - 0.5,
+               !self.stopped {
+                // 原生端使用有限 VOD 窗口：窗口末尾自动接下一段，不能当成整个视频结束。
+                self.displayTime = windowEnd
+                self.saveProgress(finished: false, force: true)
+                self.load(quality: self.quality, start: windowEnd, autoPlay: true)
+                return
+            }
+            if self.duration > 0 {
                 self.displayTime = self.duration
             }
-            self?.saveProgress(finished: true, force: true)
+            self.saveProgress(finished: true, force: true)
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
@@ -432,18 +453,25 @@ final class PlayerModel: ObservableObject {
         guard currentItem === item else { return }
         switch status {
         case .readyToPlay:
-            isLoading = false
             if let seek = pendingSeek {
                 pendingSeek = nil
+                // 初始 VOD 从 0 生成、应用再 seek 到续播位置；seek 完成前保持 loading，
+                // 避免进度条先闪到 0 再跳回目标时间。
+                isLoading = true
                 let time = CMTime(seconds: seek, preferredTimescale: 600)
                 player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                     DispatchQueue.main.async {
-                        guard let self = self, self.autoPlayOnReady else { return }
+                        guard let self = self else { return }
+                        self.isLoading = false
+                        guard self.autoPlayOnReady else { return }
                         self.player.play()
                     }
                 }
-            } else if autoPlayOnReady {
-                player.play()
+            } else {
+                isLoading = false
+                if autoPlayOnReady {
+                    player.play()
+                }
             }
         case .failed:
             isLoading = false

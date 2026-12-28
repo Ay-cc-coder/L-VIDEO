@@ -98,19 +98,22 @@ final class APIClient {
         let body: [String: Any] = [
             "mode": mode,
             "quality": quality,
-            "start": start
+            "start": start,
+            // 新服务端会用 VOD HLS（带 ENDLIST）避免 AVPlayer 把增长中的 EVENT 节目单当直播。
+            // 旧服务端会忽略该字段，仍按原方式播放。
+            "vod": true
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: body) else {
             completion(.failure(APIClientError(message: "无法构造播放请求")))
             return
         }
-        request(url: url, method: "POST", body: data, completion: completion)
+        request(url: url, method: "POST", body: data, timeout: 1800, completion: completion)
     }
 
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.3.6", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.3.7", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {
@@ -162,9 +165,10 @@ final class APIClient {
         url: URL,
         method: String,
         body: Data?,
+        timeout: TimeInterval = 20,
         completion: @escaping (Result<T, Error>) -> Void
     ) {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body = body {

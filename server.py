@@ -51,7 +51,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.10.4"
+APP_VERSION = "0.11.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -254,6 +254,14 @@ CPU_METHOD = TranscodeMethod(
     label="软件转码（libx264）",
     short="CPU",
     decoder="软件转码 → H.264",
+)
+
+# 原生播放器使用 HLS VOD；H.264 8bit 源可以直接复用视频流，避免整段重编码。
+REMUX_METHOD = TranscodeMethod(
+    id="copy",
+    label="直接复用 H.264 视频",
+    short="REMUX",
+    decoder="H.264 直通 + AAC",
 )
 
 
@@ -1698,6 +1706,8 @@ class PlaybackManager:
         quality: str,
         session_dir: Path,
         start: float = 0.0,
+        vod: bool = False,
+        window: Optional[float] = None,
     ) -> tuple[list[str], int, int, int, int]:
         media = item.get("media") or {}
         video = media.get("video")
@@ -1731,9 +1741,36 @@ class PlaybackManager:
         if start > 0.001:
             cmd += ["-ss", f"{start:.3f}"]
         cmd += ["-i", _media_input_url(item["path"])]
+        if window and window > 0:
+            cmd += ["-t", f"{window:.3f}"]
         cmd += ["-map", f"0:{video_index}"]
         if audio and _safe_int(audio.get("index")) is not None:
             cmd += ["-map", f"0:{_safe_int(audio.get('index'))}"]
+
+        if method.id == "copy":
+            cmd += ["-c:v", "copy"]
+            if audio and _safe_int(audio.get("index")) is not None:
+                if str(audio.get("codec") or "").lower() == "aac":
+                    cmd += ["-c:a", "copy"]
+                else:
+                    cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
+            else:
+                cmd += ["-an"]
+            cmd += [
+                "-sn", "-dn", "-map_metadata", "-1",
+                "-max_muxing_queue_size", "4096",
+                "-muxdelay", "0",
+                "-muxpreload", "0",
+                "-f", "hls",
+                "-hls_time", "3",
+                "-hls_list_size", "0",
+                "-hls_playlist_type", "vod" if vod else "event",
+                "-hls_segment_type", "mpegts",
+                "-hls_flags", "independent_segments",
+                "-hls_segment_filename", str(session_dir / "seg_%05d.ts"),
+                str(session_dir / "index.m3u8"),
+            ]
+            return cmd, width, height, video_index, (_safe_int(audio.get("index")) if audio else -1) or -1
 
         if method.id == "cuda":
             filter_expr = f"scale_cuda=w={width}:h={height}:format=nv12"
@@ -1793,7 +1830,7 @@ class PlaybackManager:
             "-f", "hls",
             "-hls_time", "3",
             "-hls_list_size", "0",
-            "-hls_playlist_type", "event",
+            "-hls_playlist_type", "vod" if vod else "event",
             "-hls_segment_type", "mpegts",
             "-hls_flags", "independent_segments",
             "-hls_segment_filename", str(session_dir / "seg_%05d.ts"),
@@ -1814,6 +1851,17 @@ class PlaybackManager:
             return False
         return any(segment.stat().st_size > 0 for segment in directory.glob("seg_*.ts"))
 
+    @staticmethod
+    def _hls_vod_ready(directory: Path) -> bool:
+        playlist = directory / "index.m3u8"
+        if not playlist.is_file():
+            return False
+        try:
+            text = playlist.read_text(errors="replace")
+        except OSError:
+            return False
+        return "#EXT-X-ENDLIST" in text and "#EXTINF" in text
+
     def _start_hls(
         self,
         item: dict[str, Any],
@@ -1821,13 +1869,15 @@ class PlaybackManager:
         quality: str,
         quality_label: str,
         start: float = 0.0,
+        vod: bool = False,
+        window: Optional[float] = None,
     ) -> Session:
         if not self.ffmpeg:
             raise PlaybackError("未找到 ffmpeg，无法转码")
         token = secrets.token_urlsafe(18)
         session_dir = self._hls_root / token
         session_dir.mkdir(parents=True, exist_ok=False)
-        cmd, width, height, _, _ = self._build_command(item, method, quality, session_dir, start)
+        cmd, width, height, _, _ = self._build_command(item, method, quality, session_dir, start, vod=vod, window=window)
         log_path = session_dir / "ffmpeg.log"
         try:
             log_handle = open(log_path, "wb")
@@ -1854,11 +1904,15 @@ class PlaybackManager:
             except Exception:
                 pass
 
-        timeout = 25.0 if method.id != "cpu" else 180.0
+        if vod:
+            # 整段复用或一个有限窗口需要等 ENDLIST 才能作为可拖动 VOD。
+            timeout = 1200.0 if method.id == "copy" else 900.0
+        else:
+            timeout = 25.0 if method.id != "cpu" else 180.0
         deadline = time.monotonic() + timeout
         ready = False
         while time.monotonic() < deadline:
-            if self._hls_ready(session_dir):
+            if self._hls_vod_ready(session_dir) if vod else self._hls_ready(session_dir):
                 ready = True
                 break
             if proc.poll() is not None:
@@ -1870,7 +1924,7 @@ class PlaybackManager:
             shutil.rmtree(session_dir, ignore_errors=True)
             reason = _process_tail(log_text, "未生成 HLS 分片")
             if proc.poll() is None:
-                reason = "生成首个 HLS 分片超时"
+                reason = "生成完整 HLS 分片超时"
             raise PlaybackError(f"{method.label} 启动失败：{reason}")
 
         now = time.monotonic()
@@ -1919,12 +1973,139 @@ class PlaybackManager:
             except subprocess.TimeoutExpired:
                 pass
 
+    def _remux_eligible(self, item: dict[str, Any], quality: str) -> bool:
+        media = item.get("media") or {}
+        video = media.get("video") or {}
+        if str(video.get("codec") or "").lower() != "h264":
+            return False
+        if (_safe_int(video.get("rotation")) or 0) != 0:
+            return False
+        if _safe_int(video.get("bit_depth")) not in (None, 8):
+            return False
+        pix_fmt = str(video.get("pix_fmt") or "").lower()
+        if pix_fmt and pix_fmt not in ("yuv420p", "yuvj420p"):
+            return False
+        if video.get("hdr"):
+            return False
+        source_width = _safe_int(video.get("display_width")) or _safe_int(video.get("width")) or 0
+        source_height = _safe_int(video.get("display_height")) or _safe_int(video.get("height")) or 0
+        if source_width <= 0 or source_height <= 0:
+            return False
+        try:
+            target_width, target_height = self._target_dimensions(video, quality)
+        except PlaybackError:
+            return False
+        return target_width == source_width and target_height == source_height
+
+    @staticmethod
+    def _vod_window_end(item: dict[str, Any], start: float, window: Optional[float]) -> Optional[float]:
+        duration = _safe_float(((item.get("media") or {}).get("duration")))
+        if duration and duration > 0:
+            if not window:
+                return duration
+            return min(duration, max(start, 0.0) + window)
+        if window:
+            return max(start, 0.0) + window
+        return None
+
+    def _vod_response(
+        self,
+        session: Session,
+        method: TranscodeMethod,
+        failures: list[str],
+        item: dict[str, Any],
+        window: Optional[float],
+        seek: Optional[float] = None,
+    ) -> dict[str, Any]:
+        response = {
+            "kind": "hls",
+            "url": f"/hls/{session.token}/index.m3u8",
+            "session": session.token,
+            "method": method.id,
+            "decoder": method.decoder,
+            "hardware": method.id in ("cuda", "vaapi", "qsv"),
+            "quality": session.dimensions,
+            "start": session.start,
+            "fallback": bool(failures),
+            "note": None,
+            "vod": True,
+            "window_end": self._vod_window_end(item, session.start, window),
+        }
+        if seek is not None:
+            response["seek"] = seek
+        if failures:
+            if method.id == "cpu":
+                response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
+            elif method.id == "copy":
+                response["note"] = "直接复用失败，已回退为转码。"
+            else:
+                response["note"] = "首选 GPU 硬解启动失败，已尝试其他显卡/编码路径。"
+        return response
+
+    def _play_vod(
+        self,
+        item: dict[str, Any],
+        mode: str,
+        quality: str,
+        start: float,
+    ) -> dict[str, Any]:
+        video_info = (item.get("media") or {}).get("video") or {}
+        rotation = _safe_int(video_info.get("rotation")) or 0
+        hardware_methods = [] if rotation else list(self.hardware.methods)
+        if mode == "gpu" and not hardware_methods:
+            raise ApiError(400, "未检测到可用 GPU，无法强制 GPU 硬解")
+        if mode == "gpu":
+            candidates = list(hardware_methods)
+        elif mode == "software":
+            candidates = [CPU_METHOD]
+        else:
+            candidates = list(hardware_methods)
+            candidates.append(CPU_METHOD)
+
+        failures: list[str] = []
+        if mode in ("auto", "transcode") and self._remux_eligible(item, quality):
+            try:
+                # 视频直接复用必须从文件开头开始，否则 H.264 copy 会落在当前 GOP 的关键帧、
+                # 实际内容早于请求时间。完整 VOD 只生成一次，之后由 AVPlayer 在 VOD 内精确 seek。
+                session = self._start_hls(
+                    item, REMUX_METHOD, quality, quality, 0.0, vod=True
+                )
+            except PlaybackError as exc:
+                failures.append(str(exc))
+                _log(f"VOD 复用尝试失败：{exc}")
+            else:
+                return self._vod_response(
+                    session, REMUX_METHOD, failures, item, None, seek=start
+                )
+
+        # 无法直接复用或复用失败时，生成有限的 VOD 窗口；原生端在窗口末尾自动请求下一段，
+        # 这样 AVPlayer 始终看到带 ENDLIST 的可拖动节目单，而不是仍在增长的直播流。
+        window = 300.0
+        for method in candidates:
+            try:
+                session = self._start_hls(
+                    item, method, quality, quality, start, vod=True, window=window
+                )
+            except PlaybackError as exc:
+                failures.append(str(exc))
+                _log(f"VOD 转码尝试失败（{method.id}）：{exc}")
+                continue
+            response = self._vod_response(session, method, failures, item, window)
+            if failures and method.id != "cpu":
+                response["note"] = "首选播放路径失败，已尝试硬件转码。"
+            return response
+
+        if failures:
+            raise PlaybackError("无法开始播放：" + failures[-1])
+        raise PlaybackError("没有可用的播放方式")
+
     def play(
         self,
         item: dict[str, Any],
         mode: str = "auto",
         quality: str = "auto",
         start: float = 0.0,
+        vod: bool = False,
     ) -> dict[str, Any]:
         if mode not in ("auto", "direct", "transcode", "gpu", "software"):
             raise ApiError(400, f"不支持的播放模式：{mode}")
@@ -1944,6 +2125,9 @@ class PlaybackManager:
             # 原画直连是用户的明确选择：即使服务端判断浏览器通常不支持这个封装，
             # 也把原始文件交给浏览器尝试；失败后页面会提供“改为转码播放”。
             return self._direct_response(item, start)
+
+        if vod:
+            return self._play_vod(item, mode, quality, start)
 
         video_info = (item.get("media") or {}).get("video") or {}
         rotation = _safe_int(video_info.get("rotation")) or 0
@@ -4376,13 +4560,14 @@ class Handler(BaseHTTPRequestHandler):
             mode = str(payload.get("mode") or "auto")
             quality = str(payload.get("quality") or "auto")
             start = _safe_float(payload.get("start")) or 0.0
+            vod = bool(payload.get("vod"))
             item = app.library.get_item(item_id)
             if not item:
                 raise ApiError(404, "媒体项不存在")
             if not item.get("playable"):
                 raise ApiError(400, "该文件无法读取视频流：" + str(((item.get("media") or {}).get("error")) or "未知错误"))
             try:
-                result = app.playback.play(item, mode, quality, start)
+                result = app.playback.play(item, mode, quality, start, vod=vod)
             except PlaybackError as exc:
                 _log(f"播放创建失败：{item.get('title')} — {exc}")
                 raise ApiError(500, str(exc))
