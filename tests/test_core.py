@@ -641,31 +641,7 @@ class VodHlsTests(unittest.TestCase):
             },
         }
 
-    def test_remux_command_is_vod_and_copies_video(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cache = pathlib.Path(td)
-            manager = server.PlaybackManager(
-                ffmpeg=FFMPEG or "ffmpeg",
-                cache_dir=cache,
-                hardware=server.HardwareDetector(FFMPEG, cache),
-            )
-            try:
-                item = self._item(cache)
-                self.assertTrue(manager._remux_eligible(item, "1080"))
-                self.assertFalse(manager._remux_eligible(item, "720"))
-                cmd, width, height, _, _ = manager._build_command(
-                    item, server.REMUX_METHOD, "1080", cache / "out", vod=True
-                )
-                self.assertEqual((width, height), (1920, 1080))
-                self.assertIn("-c:v", cmd)
-                self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
-                self.assertNotIn("-vf", cmd)
-                self.assertIn("-hls_playlist_type", cmd)
-                self.assertEqual(cmd[cmd.index("-hls_playlist_type") + 1], "vod")
-            finally:
-                manager.shutdown()
-
-    def test_vod_copy_starts_at_zero_and_signals_seek(self) -> None:
+    def test_vod_uses_bounded_window(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache = pathlib.Path(td)
             manager = server.PlaybackManager(None, cache, self.FakeHardware())
@@ -695,45 +671,6 @@ class VodHlsTests(unittest.TestCase):
             try:
                 result = manager.play(
                     self._item(cache), mode="transcode", quality="1080", start=30.0, vod=True
-                )
-                self.assertEqual(calls, [("copy", 0.0, True, None)])
-                self.assertTrue(result["vod"])
-                self.assertEqual(result["start"], 0.0)
-                self.assertEqual(result["seek"], 30.0)
-                self.assertEqual(result["window_end"], 120.0)
-            finally:
-                manager.shutdown()
-
-    def test_vod_transcode_uses_window_when_not_copyable(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cache = pathlib.Path(td)
-            manager = server.PlaybackManager(None, cache, self.FakeHardware())
-            calls: list[tuple] = []
-
-            def fake_start_hls(
-                item, method, quality, quality_label, start=0.0, vod=False, window=None
-            ):
-                calls.append((method.id, start, vod, window))
-                return server.Session(
-                    token="vod",
-                    item_id=item["id"],
-                    method=method,
-                    directory=cache / "hls" / "vod",
-                    process=None,  # type: ignore[arg-type]
-                    log_path=cache / "hls" / "vod" / "ffmpeg.log",
-                    started_at=0.0,
-                    last_access=0.0,
-                    quality=quality_label,
-                    start=start,
-                    dimensions="1920x1080",
-                    width=1920,
-                    height=1080,
-                )
-
-            manager._start_hls = fake_start_hls  # type: ignore[method-assign]
-            try:
-                result = manager.play(
-                    self._item(cache, codec="hevc"), mode="transcode", quality="1080", start=30.0, vod=True
                 )
                 self.assertEqual(calls, [("cuda", 30.0, True, 300.0)])
                 self.assertTrue(result["vod"])

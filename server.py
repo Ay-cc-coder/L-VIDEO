@@ -51,7 +51,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.11.1"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -254,14 +254,6 @@ CPU_METHOD = TranscodeMethod(
     label="软件转码（libx264）",
     short="CPU",
     decoder="软件转码 → H.264",
-)
-
-# 原生播放器使用 HLS VOD；H.264 8bit 源可以直接复用视频流，避免整段重编码。
-REMUX_METHOD = TranscodeMethod(
-    id="copy",
-    label="直接复用 H.264 视频",
-    short="REMUX",
-    decoder="H.264 直通 + AAC",
 )
 
 
@@ -1747,31 +1739,6 @@ class PlaybackManager:
         if audio and _safe_int(audio.get("index")) is not None:
             cmd += ["-map", f"0:{_safe_int(audio.get('index'))}"]
 
-        if method.id == "copy":
-            cmd += ["-c:v", "copy"]
-            if audio and _safe_int(audio.get("index")) is not None:
-                if str(audio.get("codec") or "").lower() == "aac":
-                    cmd += ["-c:a", "copy"]
-                else:
-                    cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
-            else:
-                cmd += ["-an"]
-            cmd += [
-                "-sn", "-dn", "-map_metadata", "-1",
-                "-max_muxing_queue_size", "4096",
-                "-muxdelay", "0",
-                "-muxpreload", "0",
-                "-f", "hls",
-                "-hls_time", "3",
-                "-hls_list_size", "0",
-                "-hls_playlist_type", "vod" if vod else "event",
-                "-hls_segment_type", "mpegts",
-                "-hls_flags", "independent_segments",
-                "-hls_segment_filename", str(session_dir / "seg_%05d.ts"),
-                str(session_dir / "index.m3u8"),
-            ]
-            return cmd, width, height, video_index, (_safe_int(audio.get("index")) if audio else -1) or -1
-
         if method.id == "cuda":
             filter_expr = f"scale_cuda=w={width}:h={height}:format=nv12"
         elif method.id == "vaapi":
@@ -1905,8 +1872,8 @@ class PlaybackManager:
                 pass
 
         if vod:
-            # 整段复用或一个有限窗口需要等 ENDLIST 才能作为可拖动 VOD。
-            timeout = 1200.0 if method.id == "copy" else 900.0
+            # 一个有限窗口需要等 ENDLIST 才能作为可拖动 VOD。
+            timeout = 900.0
         else:
             timeout = 25.0 if method.id != "cpu" else 180.0
         deadline = time.monotonic() + timeout
@@ -1973,30 +1940,6 @@ class PlaybackManager:
             except subprocess.TimeoutExpired:
                 pass
 
-    def _remux_eligible(self, item: dict[str, Any], quality: str) -> bool:
-        media = item.get("media") or {}
-        video = media.get("video") or {}
-        if str(video.get("codec") or "").lower() != "h264":
-            return False
-        if (_safe_int(video.get("rotation")) or 0) != 0:
-            return False
-        if _safe_int(video.get("bit_depth")) not in (None, 8):
-            return False
-        pix_fmt = str(video.get("pix_fmt") or "").lower()
-        if pix_fmt and pix_fmt not in ("yuv420p", "yuvj420p"):
-            return False
-        if video.get("hdr"):
-            return False
-        source_width = _safe_int(video.get("display_width")) or _safe_int(video.get("width")) or 0
-        source_height = _safe_int(video.get("display_height")) or _safe_int(video.get("height")) or 0
-        if source_width <= 0 or source_height <= 0:
-            return False
-        try:
-            target_width, target_height = self._target_dimensions(video, quality)
-        except PlaybackError:
-            return False
-        return target_width == source_width and target_height == source_height
-
     @staticmethod
     def _vod_window_end(item: dict[str, Any], start: float, window: Optional[float]) -> Optional[float]:
         duration = _safe_float(((item.get("media") or {}).get("duration")))
@@ -2015,7 +1958,6 @@ class PlaybackManager:
         failures: list[str],
         item: dict[str, Any],
         window: Optional[float],
-        seek: Optional[float] = None,
     ) -> dict[str, Any]:
         response = {
             "kind": "hls",
@@ -2031,13 +1973,9 @@ class PlaybackManager:
             "vod": True,
             "window_end": self._vod_window_end(item, session.start, window),
         }
-        if seek is not None:
-            response["seek"] = seek
         if failures:
             if method.id == "cpu":
                 response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
-            elif method.id == "copy":
-                response["note"] = "直接复用失败，已回退为转码。"
             else:
                 response["note"] = "首选 GPU 硬解启动失败，已尝试其他显卡/编码路径。"
         return response
@@ -2063,25 +2001,11 @@ class PlaybackManager:
             candidates.append(CPU_METHOD)
 
         failures: list[str] = []
-        if mode in ("auto", "transcode") and self._remux_eligible(item, quality):
-            try:
-                # 视频直接复用必须从文件开头开始，否则 H.264 copy 会落在当前 GOP 的关键帧、
-                # 实际内容早于请求时间。完整 VOD 只生成一次，之后由 AVPlayer 在 VOD 内精确 seek。
-                session = self._start_hls(
-                    item, REMUX_METHOD, quality, quality, 0.0, vod=True
-                )
-            except PlaybackError as exc:
-                failures.append(str(exc))
-                _log(f"VOD 复用尝试失败：{exc}")
-            else:
-                return self._vod_response(
-                    session, REMUX_METHOD, failures, item, None, seek=start
-                )
-
-        # 无法直接复用或复用失败时，生成有限的 VOD 窗口；原生端在窗口末尾自动请求下一段，
-        # 这样 AVPlayer 始终看到带 ENDLIST 的可拖动节目单，而不是仍在增长的直播流。
-        window = 300.0
+        # 原生端始终使用有限 VOD 窗口。整段直通复用会一次性读取并写出整个大文件，
+        # 在 NAS 磁盘上可能非常慢且无法中途取消；窗口化转码让首屏和每次续段都有明确上限。
+        # 原生端在窗口末尾自动请求下一段，AVPlayer 始终看到带 ENDLIST 的可拖动节目单。
         for method in candidates:
+            window = 300.0 if method.id != "cpu" else 120.0
             try:
                 session = self._start_hls(
                     item, method, quality, quality, start, vod=True, window=window
