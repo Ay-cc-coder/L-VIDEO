@@ -682,6 +682,241 @@ class VodHlsTests(unittest.TestCase):
                 manager.shutdown()
 
 
+class LinkSyncMonitorTests(unittest.TestCase):
+    class FakeLibrary:
+        def __init__(self, root):
+            self.roots = [root]
+
+    def _app(self, base, current_groups, snapshot):
+        app = object.__new__(server.App)
+        app._link_sync_lock = threading.RLock()
+        app._link_sync_path = base / "link_sync.json"
+        app.source_root = base / "source"
+        app.delete_source_enabled = True
+        app.transmission_url = "http://tr/transmission/rpc"
+        app.transmission_username = "admin"
+        app.transmission_password = "pass"
+        app.qbittorrent_url = "http://qb:8080"
+        app.qbittorrent_username = "admin"
+        app.qbittorrent_password = ""
+        app.library = self.FakeLibrary(base / "library")
+        app._link_current_groups = lambda: (current_groups, [])
+        app._link_manager_snapshot = lambda: (snapshot, [])
+        return app
+
+    @staticmethod
+    def _group(source, library, pending=None):
+        file_stat = source.stat()
+        identity = server.App._link_task_identity("Transmission", 1, "taskhash")
+        now = server._now()
+        return {
+            "key": f"{file_stat.st_dev}:{file_stat.st_ino}",
+            "source_dev": file_stat.st_dev,
+            "source_inode": file_stat.st_ino,
+            "size": file_stat.st_size,
+            "source_paths": {str(source)},
+            "libraries": {"lib-a": str(library)},
+            "torrents": {
+                identity: {
+                    "manager": "Transmission",
+                    "id": 1,
+                    "hash": "taskhash",
+                    "name": "Torrent",
+                    "identity": identity,
+                }
+            },
+            "first_seen": now,
+            "last_seen": now,
+            "pending_since": pending,
+        }
+
+    @staticmethod
+    def _snapshot(size, present=True):
+        identity = server.App._link_task_identity("Transmission", 1, "taskhash")
+        if not present:
+            return {"Transmission": {}}
+        return {
+            "Transmission": {
+                identity: {
+                    "manager": "Transmission",
+                    "id": 1,
+                    "hash": "taskhash",
+                    "name": "Torrent",
+                    "files": [{"name": "movie.mp4", "length": size}],
+                }
+            }
+        }
+
+    def _files(self, base):
+        source_root = base / "source"
+        library_root = base / "library"
+        source_root.mkdir()
+        library_root.mkdir()
+        source = source_root / "movie.mp4"
+        source.write_bytes(b"video-data")
+        library = library_root / "movie.mp4"
+        os.link(source, library)
+        return source, library, source_root, library_root
+
+    def test_initial_cycle_only_builds_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, source_root, library_root = self._files(base)
+            source_root.mkdir(exist_ok=True)
+            group = self._group(source, library)
+            snapshot = self._snapshot(source.stat().st_size)
+            app = self._app(base, {group["key"]: group}, snapshot)
+            app._link_sync_cycle()
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            saved = app._link_load_map()
+            self.assertIsNotNone(saved)
+            self.assertEqual(len(saved), 1)
+
+    def test_library_missing_deletes_source_and_task_after_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            library.unlink()
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+
+            class FakeRpc:
+                removed = []
+                def __init__(self, *args, **kwargs):
+                    pass
+                def remove(self, ids, delete_data=True):
+                    FakeRpc.removed.append((ids, delete_data))
+
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                app._link_sync_cycle()
+                self.assertTrue(source.exists())
+                self.assertIsNotNone(app._link_load_map()[0]["pending_since"])
+                group = app._link_load_map()[0]
+                group["pending_since"] = server._now() - 120
+                app._link_save_map([group])
+                app._link_sync_cycle()
+            finally:
+                server.TransmissionRpc = original
+            self.assertFalse(source.exists())
+            self.assertEqual(FakeRpc.removed, [([1], True)])
+            self.assertEqual(app._link_load_map(), [])
+
+    def test_source_missing_deletes_library(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            size = source.stat().st_size
+            group = self._group(source, library, pending=server._now() - 120)
+            source.unlink()
+            app = self._app(base, {}, self._snapshot(size))
+            app._link_save_map([group])
+
+            class FakeRpc:
+                def __init__(self, *args, **kwargs):
+                    pass
+                def remove(self, ids, delete_data=True):
+                    return None
+
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                app._link_sync_cycle()
+            finally:
+                server.TransmissionRpc = original
+            self.assertFalse(library.exists())
+
+    def test_task_missing_deletes_local_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            group = self._group(source, library, pending=server._now() - 120)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size, present=False))
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            self.assertFalse(source.exists())
+            self.assertFalse(library.exists())
+            self.assertEqual(app._link_load_map(), [])
+
+    def test_library_rename_is_updated_not_deleted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, old_library, _, library_root = self._files(base)
+            new_library = library_root / "renamed.mp4"
+            os.link(source, new_library)
+            old_library.unlink()
+            group = self._group(source, old_library)
+            current = self._group(source, new_library)
+            snapshot = self._snapshot(source.stat().st_size)
+            app = self._app(base, {current["key"]: current}, snapshot)
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            self.assertTrue(source.exists())
+            self.assertTrue(new_library.exists())
+            saved = app._link_load_map()
+            self.assertEqual(len(saved), 1)
+            self.assertIn(str(new_library), saved[0]["libraries"].values())
+
+    def test_multi_large_video_torrent_is_not_auto_deleted(self) -> None:
+        class FakeRpc:
+            removed = []
+            def __init__(self, *args, **kwargs):
+                pass
+            def remove(self, ids, delete_data=True):
+                FakeRpc.removed.append((ids, delete_data))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, source_root, _ = self._files(base)
+            with source.open("wb") as handle:
+                handle.truncate(60 * 1024 * 1024)
+            # Recreate the library hardlink so the inode record has the large size.
+            library = library.parent / "movie.mp4"
+            library.unlink()
+            os.link(source, library)
+            group = self._group(source, library, pending=server._now() - 120)
+            library.unlink()
+            identity = server.App._link_task_identity("Transmission", 1, "taskhash")
+            snapshot = {
+                "Transmission": {
+                    identity: {
+                        "manager": "Transmission",
+                        "id": 1,
+                        "hash": "taskhash",
+                        "name": "Pack",
+                        "files": [
+                            {"name": "movie.mp4", "length": 60 * 1024 * 1024},
+                            {"name": "bonus.mp4", "length": 60 * 1024 * 1024},
+                        ],
+                    }
+                }
+            }
+            app = self._app(base, {}, snapshot)
+            app._link_save_map([group])
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                app._link_sync_cycle()
+            finally:
+                server.TransmissionRpc = original
+            self.assertTrue(source.exists())
+            self.assertEqual(FakeRpc.removed, [])
+            self.assertIsNotNone(app._link_load_map())
+
+    def test_forget_link_library_removes_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            app.forget_link_library("lib-a")
+            self.assertEqual(app._link_load_map(), [])
+
+
 class DiscoveryProbeTests(unittest.TestCase):
     def test_service_signatures(self) -> None:
         import threading
@@ -838,10 +1073,13 @@ class SettingsStoreTests(unittest.TestCase):
             store = server.SettingsStore(base / "settings.json", defaults)
             app = object.__new__(server.App)
             app._settings_lock = threading.RLock()
+            app._link_sync_lock = threading.RLock()
+            app._link_sync_path = base / "link_sync.json"
             app.source_root = source
             app.settings_store = store
             app.runtime_settings = store.snapshot()
             app._apply_runtime_settings(app.runtime_settings)
+            (base / "link_sync.json").write_text('{"groups": []}', encoding="utf-8")
             public = app.settings_public()
             self.assertTrue(public["transmission"]["password_set"])
             self.assertTrue(public["qbittorrent"]["password_set"])
@@ -859,6 +1097,7 @@ class SettingsStoreTests(unittest.TestCase):
             self.assertFalse(updated["qbittorrent"]["password_set"])
             self.assertTrue(updated["mdc"]["password_set"])
             self.assertFalse(app.delete_source_enabled)
+            self.assertFalse((base / "link_sync.json").exists())
             saved = json.loads((base / "settings.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["transmission_password"], "tr-secret")
             self.assertEqual(saved["qbittorrent_password"], "")

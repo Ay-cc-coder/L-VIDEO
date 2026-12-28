@@ -53,7 +53,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.16.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -4032,7 +4032,7 @@ class TransmissionRpc:
         raise ApiError(502, "Transmission RPC 会话初始化失败")
 
     def list_torrents(self) -> list[dict[str, Any]]:
-        data = self._post("torrent-get", {"fields": ["id", "name", "files", "downloadDir"]})
+        data = self._post("torrent-get", {"fields": ["id", "name", "files", "downloadDir", "hashString"]})
         torrents = ((data.get("arguments") or {}).get("torrents") or [])
         return torrents if isinstance(torrents, list) else []
 
@@ -4309,6 +4309,11 @@ class App:
         self.settings_store = SettingsStore(self.cache_dir / "settings.json", defaults)
         self.runtime_settings = self.settings_store.snapshot()
         self._apply_runtime_settings(self.runtime_settings)
+        self._link_sync_lock = threading.RLock()
+        self.link_sync_lock = self._link_sync_lock
+        self._link_sync_stop = threading.Event()
+        self._link_sync_thread: Optional[threading.Thread] = None
+        self._link_sync_path = self.cache_dir / "link_sync.json"
 
     def _apply_runtime_settings(self, settings: RuntimeSettings) -> None:
         with self._settings_lock:
@@ -4374,6 +4379,10 @@ class App:
             raise ApiError(400, f"{label} 必须是 http:// 或 https:// 地址")
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._link_sync_lock:
+            return self._update_settings_locked(payload)
+
+    def _update_settings_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ApiError(400, "设置内容格式错误")
         with self._settings_lock:
@@ -4423,6 +4432,7 @@ class App:
                 self._validate_setting_url(f"{label} 地址", getattr(updated, f"{prefix}_url"))
             self.settings_store.save(updated)
             self._apply_runtime_settings(updated)
+            self._link_reset_map_locked()
             return self.settings_public()
 
     def _source_candidate_path(self, base_dir: str, name: str) -> Optional[Path]:
@@ -4485,6 +4495,7 @@ class App:
         file_entry: dict[str, Any],
         base_dir: str,
         by_size: dict[int, list[tuple[dict[str, Any], os.stat_result]]],
+        torrent_hash: str = "",
     ) -> list[dict[str, Any]]:
         size = _safe_int(file_entry.get("length") or file_entry.get("size")) or 0
         if size <= 0 or size not in by_size:
@@ -4507,6 +4518,7 @@ class App:
             rows.append({
                 "manager": manager,
                 "torrent_id": torrent_id,
+                "torrent_hash": torrent_hash,
                 "torrent_name": torrent_name,
                 "file_name": str(file_entry.get("name") or ""),
                 "source_path": str(candidate),
@@ -4518,6 +4530,8 @@ class App:
                 "hardlink": hardlinked,
                 "source_inode": source_stat.st_ino,
                 "library_inode": library_stat.st_ino,
+                "source_dev": source_stat.st_dev,
+                "library_dev": library_stat.st_dev,
                 "source_links": source_stat.st_nlink,
                 "library_links": library_stat.st_nlink,
             })
@@ -4737,6 +4751,573 @@ class App:
             "message": f"未自动识别到 {label}；请确认服务已启动、端口已发布，或手动填写地址",
         }
 
+    @staticmethod
+    def _link_task_identity(manager: str, torrent_id: Any, torrent_hash: Any) -> str:
+        hash_value = str(torrent_hash or "").strip()
+        if hash_value:
+            return f"{manager}:{hash_value}"
+        return f"{manager}:id:{torrent_id}"
+
+    def _link_group_from_json(self, raw: Any) -> Optional[dict[str, Any]]:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            source_dev = int(raw.get("source_dev"))
+            source_inode = int(raw.get("source_inode"))
+            size = int(raw.get("size") or 0)
+        except (TypeError, ValueError):
+            return None
+        key = str(raw.get("key") or f"{source_dev}:{source_inode}")
+        source_paths = {
+            str(path) for path in (raw.get("source_paths") or [])
+            if isinstance(path, str) and path
+        }
+        libraries: dict[str, str] = {}
+        for entry in raw.get("libraries") or []:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "")
+            if not path:
+                continue
+            libraries[str(entry.get("id") or path)] = path
+        torrents: dict[str, dict[str, Any]] = {}
+        for entry in raw.get("torrents") or []:
+            if not isinstance(entry, dict):
+                continue
+            manager = str(entry.get("manager") or "")
+            if manager not in ("Transmission", "qBittorrent"):
+                continue
+            identity = str(entry.get("identity") or self._link_task_identity(
+                manager, entry.get("id"), entry.get("hash")
+            ))
+            torrents[identity] = {
+                "manager": manager,
+                "id": entry.get("id"),
+                "hash": str(entry.get("hash") or ""),
+                "name": str(entry.get("name") or ""),
+                "identity": identity,
+            }
+        return {
+            "key": key,
+            "source_dev": source_dev,
+            "source_inode": source_inode,
+            "size": size,
+            "source_paths": source_paths,
+            "libraries": libraries,
+            "torrents": torrents,
+            "first_seen": float(raw.get("first_seen") or 0),
+            "last_seen": float(raw.get("last_seen") or 0),
+            "pending_since": (
+                float(raw.get("pending_since"))
+                if isinstance(raw.get("pending_since"), (int, float))
+                else None
+            ),
+        }
+
+    def _link_group_to_json(self, group: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "key": group.get("key"),
+            "source_dev": group.get("source_dev"),
+            "source_inode": group.get("source_inode"),
+            "size": group.get("size"),
+            "source_paths": sorted(group.get("source_paths") or []),
+            "libraries": [
+                {"id": key, "path": path}
+                for key, path in sorted((group.get("libraries") or {}).items())
+            ],
+            "torrents": sorted(
+                (dict(value) for value in (group.get("torrents") or {}).values()),
+                key=lambda item: str(item.get("identity") or ""),
+            ),
+            "first_seen": group.get("first_seen"),
+            "last_seen": group.get("last_seen"),
+            "pending_since": group.get("pending_since"),
+        }
+
+    def _link_root_signature(self) -> list[dict[str, Any]]:
+        roots: list[Path] = [self.source_root]
+        roots.extend(list(getattr(self.library, "roots", []) or []))
+        signature = []
+        for root in roots:
+            entry: dict[str, Any] = {"path": str(root)}
+            try:
+                root_stat = Path(root).stat()
+            except OSError:
+                entry["available"] = False
+            else:
+                entry["available"] = True
+                entry["dev"] = root_stat.st_dev
+                entry["ino"] = root_stat.st_ino
+            signature.append(entry)
+        return signature
+
+    def _link_load_root_signature(self) -> Optional[list[dict[str, Any]]]:
+        try:
+            raw = self._link_sync_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("roots"), list):
+            return None
+        return data["roots"]
+
+    def _link_load_map(self) -> Optional[list[dict[str, Any]]]:
+        try:
+            raw = self._link_sync_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            _log(f"读取三方监控映射失败，将重建基线：{exc}")
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            _log("三方监控映射不是有效 JSON，将重建基线")
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+            _log("三方监控映射格式错误，将重建基线")
+            return None
+        groups = []
+        for entry in data["groups"]:
+            group = self._link_group_from_json(entry)
+            if group is not None:
+                groups.append(group)
+        return groups
+
+    def _link_save_map(self, groups: list[dict[str, Any]]) -> None:
+        payload = {
+            "version": 1,
+            "updated_at": _now(),
+            "roots": self._link_root_signature(),
+            "groups": [self._link_group_to_json(group) for group in groups],
+        }
+        try:
+            self._link_sync_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = self._link_sync_path.with_name(
+                f".{self._link_sync_path.name}.{secrets.token_hex(4)}.tmp"
+            )
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, self._link_sync_path)
+        except OSError as exc:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except (UnboundLocalError, OSError):
+                pass
+            _log(f"保存三方监控映射失败：{exc}")
+            raise
+
+    def _link_reset_map_locked(self) -> None:
+        try:
+            self._link_sync_path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            _log(f"清除三方监控基线失败：{exc}")
+
+    def _link_sync_loop(self) -> None:
+        if self._link_sync_stop.wait(2.0):
+            return
+        while not self._link_sync_stop.is_set():
+            try:
+                self._link_sync_cycle()
+            except Exception:
+                _log("三方监控出现未预期错误：\n" + traceback.format_exc())
+            if self._link_sync_stop.wait(30.0):
+                break
+
+    def _link_manager_snapshot(self) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
+        snapshot: dict[str, dict[str, dict[str, Any]]] = {}
+        errors: list[str] = []
+        if self.transmission_ready:
+            try:
+                torrents = TransmissionRpc(
+                    self.transmission_url,
+                    self.transmission_username,
+                    self.transmission_password,
+                ).list_torrents()
+            except ApiError as exc:
+                errors.append(f"Transmission：{exc.message}")
+            else:
+                index: dict[str, dict[str, Any]] = {}
+                for torrent in torrents:
+                    identity = self._link_task_identity(
+                        "Transmission", torrent.get("id"), torrent.get("hashString")
+                    )
+                    index[identity] = {
+                        "manager": "Transmission",
+                        "id": torrent.get("id"),
+                        "hash": str(torrent.get("hashString") or ""),
+                        "name": str(torrent.get("name") or ""),
+                        "files": list(torrent.get("files") or []),
+                    }
+                snapshot["Transmission"] = index
+        if self.qbittorrent_ready:
+            try:
+                torrents = QBittorrentRpc(
+                    self.qbittorrent_url,
+                    self.qbittorrent_username,
+                    self.qbittorrent_password,
+                ).list_torrents()
+            except ApiError as exc:
+                errors.append(f"qBittorrent：{exc.message}")
+            else:
+                index = {}
+                for torrent in torrents:
+                    torrent_hash = str(torrent.get("hash") or "")
+                    if not torrent_hash:
+                        continue
+                    identity = self._link_task_identity("qBittorrent", torrent_hash, torrent_hash)
+                    index[identity] = {
+                        "manager": "qBittorrent",
+                        "id": torrent_hash,
+                        "hash": torrent_hash,
+                        "name": str(torrent.get("name") or ""),
+                        "files": [],
+                    }
+                snapshot["qBittorrent"] = index
+        return snapshot, errors
+
+    def _link_current_groups(self) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        groups: dict[str, dict[str, Any]] = {}
+        errors: list[str] = []
+        testers: list[tuple[str, Callable[[], dict[str, Any]]]] = []
+        if self.transmission_ready:
+            testers.append(("Transmission", self.test_transmission))
+        if self.qbittorrent_ready:
+            testers.append(("qBittorrent", self.test_qbittorrent))
+        for label, tester in testers:
+            try:
+                result = tester()
+            except ApiError as exc:
+                errors.append(f"{label}：{exc.message}")
+                continue
+            if not result.get("mapping_available"):
+                errors.append(f"{label}：{result.get('mapping_error') or '无法校验源文件'}")
+                continue
+            for row in result.get("links") or []:
+                if not row.get("hardlink"):
+                    continue
+                try:
+                    source_dev = int(row.get("source_dev"))
+                    source_inode = int(row.get("source_inode"))
+                    size = int(row.get("size") or 0)
+                except (TypeError, ValueError):
+                    continue
+                key = f"{source_dev}:{source_inode}"
+                group = groups.get(key)
+                if group is None:
+                    now = _now()
+                    group = {
+                        "key": key,
+                        "source_dev": source_dev,
+                        "source_inode": source_inode,
+                        "size": size,
+                        "source_paths": set(),
+                        "libraries": {},
+                        "torrents": {},
+                        "first_seen": now,
+                        "last_seen": now,
+                        "pending_since": None,
+                    }
+                    groups[key] = group
+                source_path = str(row.get("source_path") or "")
+                if source_path:
+                    group["source_paths"].add(source_path)
+                library_path = str(row.get("library_path") or "")
+                library_id = str(row.get("library_id") or library_path)
+                if library_path:
+                    group["libraries"][library_id] = library_path
+                manager = str(row.get("manager") or label)
+                identity = self._link_task_identity(
+                    manager, row.get("torrent_id"), row.get("torrent_hash")
+                )
+                group["torrents"][identity] = {
+                    "manager": manager,
+                    "id": row.get("torrent_id"),
+                    "hash": str(row.get("torrent_hash") or ""),
+                    "name": str(row.get("torrent_name") or ""),
+                    "identity": identity,
+                }
+        return groups, errors
+
+    @staticmethod
+    def _link_path_state(path: str, source_dev: int, source_inode: int) -> str:
+        try:
+            file_stat = Path(path).lstat()
+        except FileNotFoundError:
+            return "missing"
+        except OSError:
+            return "changed"
+        if not stat_module.S_ISREG(file_stat.st_mode):
+            return "changed"
+        if file_stat.st_dev != source_dev or file_stat.st_ino != source_inode:
+            return "changed"
+        return "ok"
+
+    def _link_group_anomaly(
+        self,
+        group: dict[str, Any],
+        current: Optional[dict[str, Any]],
+        snapshot: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        changed: list[str] = []
+        missing = False
+        source_missing = False
+        library_missing = False
+        for path in group["source_paths"]:
+            state = self._link_path_state(path, group["source_dev"], group["source_inode"])
+            if state == "missing":
+                source_missing = True
+            elif state != "ok":
+                changed.append(path)
+        for path in group["libraries"].values():
+            state = self._link_path_state(path, group["source_dev"], group["source_inode"])
+            if state == "missing":
+                library_missing = True
+            elif state != "ok":
+                changed.append(path)
+        # A library/source path may be renamed by MDC while the same inode is still
+        # discoverable at another current path. Treat that as a move, not a deletion.
+        if source_missing:
+            if current and current.get("source_paths"):
+                source_missing = False
+            else:
+                missing = True
+        if library_missing:
+            if current and current.get("libraries"):
+                library_missing = False
+            else:
+                missing = True
+        for identity, task in group["torrents"].items():
+            manager = str(task.get("manager") or "")
+            if manager not in snapshot:
+                continue
+            if identity not in snapshot[manager]:
+                missing = True
+        return {"missing": missing, "changed": changed}
+
+    def _link_merge_group(self, previous: dict[str, Any], current: dict[str, Any]) -> None:
+        for path in list(previous["source_paths"]):
+            if self._link_path_state(path, previous["source_dev"], previous["source_inode"]) == "missing":
+                previous["source_paths"].discard(path)
+        for library_id, path in list(previous["libraries"].items()):
+            if self._link_path_state(path, previous["source_dev"], previous["source_inode"]) == "missing":
+                previous["libraries"].pop(library_id, None)
+        previous["source_paths"].update(current.get("source_paths") or set())
+        previous["libraries"].update(current.get("libraries") or {})
+        previous["torrents"].update(current.get("torrents") or {})
+        previous["size"] = current.get("size") or previous.get("size") or 0
+        previous["last_seen"] = _now()
+        previous["pending_since"] = None
+
+    def _link_cleanup_parents(self, path: Path, roots: list[Path]) -> None:
+        try:
+            current = path.parent.resolve()
+        except (OSError, RuntimeError):
+            return
+        resolved_roots = []
+        for root in roots:
+            try:
+                resolved_roots.append(root.resolve())
+            except (OSError, RuntimeError):
+                continue
+        boundary: Optional[Path] = None
+        for root in resolved_roots:
+            if current == root or root in current.parents:
+                boundary = root
+                break
+        if boundary is None:
+            return
+        while current != boundary and boundary in current.parents:
+            try:
+                current.rmdir()
+            except OSError:
+                break
+            current = current.parent
+
+    def _link_task_file_entries(
+        self,
+        manager: str,
+        task: dict[str, Any],
+    ) -> Optional[list[dict[str, Any]]]:
+        if manager == "Transmission":
+            return list(task.get("files") or [])
+        if manager == "qBittorrent":
+            try:
+                return QBittorrentRpc(
+                    self.qbittorrent_url,
+                    self.qbittorrent_username,
+                    self.qbittorrent_password,
+                ).list_files(str(task.get("hash") or ""))
+            except ApiError:
+                return None
+        return []
+
+    def _link_delete_group(
+        self,
+        group: dict[str, Any],
+        current: Optional[dict[str, Any]],
+        snapshot: dict[str, dict[str, dict[str, Any]]],
+    ) -> bool:
+        tasks: dict[str, dict[str, Any]] = dict(group["torrents"])
+        if current:
+            tasks.update(current.get("torrents") or {})
+        present: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for identity, task in tasks.items():
+            manager = str(task.get("manager") or "")
+            manager_snapshot = snapshot.get(manager) or {}
+            current_task = manager_snapshot.get(identity)
+            if current_task is not None:
+                present.append((identity, task, current_task))
+        # Safety guard: never wipe a multi-large-video pack automatically.
+        target_size = int(group.get("size") or 0)
+        for _, task, current_task in present:
+            files = self._link_task_file_entries(str(task.get("manager") or ""), current_task)
+            if files is None:
+                _log("三方监控：读取 qBittorrent 文件列表失败，跳过本轮")
+                return False
+            large = [
+                entry for entry in files
+                if (_safe_int(entry.get("length") or entry.get("size")) or 0) >= 50 * 1024 * 1024
+                and Path(str(entry.get("name") or "")).suffix.lower() in VIDEO_EXTS
+            ]
+            if (target_size >= 50 * 1024 * 1024 and len(large) > 1) or (
+                target_size < 50 * 1024 * 1024 and large
+            ):
+                _log("三方监控：对应种子包含其他较大视频，跳过自动清理")
+                return False
+        transmission_ids: list[int] = []
+        qbittorrent_hashes: list[str] = []
+        for _, task, current_task in present:
+            manager = str(task.get("manager") or "")
+            if manager == "Transmission":
+                torrent_id = _safe_int(current_task.get("id"))
+                if torrent_id is not None:
+                    transmission_ids.append(torrent_id)
+            elif manager == "qBittorrent":
+                torrent_hash = str(current_task.get("hash") or task.get("hash") or "")
+                if torrent_hash:
+                    qbittorrent_hashes.append(torrent_hash)
+        try:
+            if transmission_ids:
+                TransmissionRpc(
+                    self.transmission_url,
+                    self.transmission_username,
+                    self.transmission_password,
+                ).remove(transmission_ids, delete_data=True)
+            if qbittorrent_hashes:
+                QBittorrentRpc(
+                    self.qbittorrent_url,
+                    self.qbittorrent_username,
+                    self.qbittorrent_password,
+                ).remove(qbittorrent_hashes, delete_data=True)
+        except ApiError as exc:
+            _log(f"三方监控：删除种子任务失败：{exc.message}")
+            return False
+        source_paths = set(group["source_paths"])
+        libraries = dict(group["libraries"])
+        if current:
+            source_paths.update(current.get("source_paths") or set())
+            libraries.update(current.get("libraries") or {})
+        failed = False
+        for path in source_paths | set(libraries.values()):
+            state = self._link_path_state(path, group["source_dev"], group["source_inode"])
+            if state != "ok":
+                if state == "changed":
+                    _log(f"三方监控：路径 inode 已变化，跳过文件：{path}")
+                continue
+            try:
+                Path(path).unlink()
+            except OSError as exc:
+                failed = True
+                _log(f"三方监控：删除文件失败 {path}：{exc}")
+        if failed:
+            return False
+        for path in source_paths:
+            self._link_cleanup_parents(Path(path), [self.source_root])
+        for path in libraries.values():
+            self._link_cleanup_parents(Path(path), list(getattr(self.library, "roots", [])))
+        _log(f"三方监控：已同步删除 {len(source_paths)} 个源路径、{len(libraries)} 个库内硬链接和 {len(present)} 个种子任务")
+        return True
+
+    def _link_sync_cycle(self) -> None:
+        with self._link_sync_lock:
+            if not self.delete_source_enabled or not self.source_root.is_dir():
+                return
+            current_groups, mapping_errors = self._link_current_groups()
+            if mapping_errors:
+                _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
+                return
+            snapshot, task_errors = self._link_manager_snapshot()
+            if task_errors:
+                _log("三方监控：读取种子任务失败，跳过本轮：" + "；".join(task_errors))
+                return
+            previous_list = self._link_load_map()
+            if previous_list is None:
+                for group in current_groups.values():
+                    if not group.get("first_seen"):
+                        group["first_seen"] = _now()
+                    group["last_seen"] = _now()
+                    group["pending_since"] = None
+                self._link_save_map(list(current_groups.values()))
+                _log(f"三方监控已建立基线：{len(current_groups)} 组硬链接")
+                return
+            saved_roots = self._link_load_root_signature()
+            if saved_roots != self._link_root_signature():
+                for group in current_groups.values():
+                    if not group.get("first_seen"):
+                        group["first_seen"] = _now()
+                    group["last_seen"] = _now()
+                    group["pending_since"] = None
+                self._link_save_map(list(current_groups.values()))
+                _log("三方监控：源目录或软件库挂载点发生变化，已重建基线")
+                return
+            previous = {group["key"]: group for group in previous_list}
+            removed_keys: set[str] = set()
+            for key, group in list(previous.items()):
+                current = current_groups.get(key)
+                anomaly = self._link_group_anomaly(group, current, snapshot)
+                if anomaly["changed"]:
+                    _log(f"三方监控：记录路径 inode 已变化，跳过该组：{group.get('key')}")
+                    continue
+                if anomaly["missing"]:
+                    if group.get("pending_since") is None:
+                        group["pending_since"] = _now()
+                        _log(f"三方监控：发现文件或种子缺失，等待确认：{group.get('key')}")
+                    elif _now() - float(group["pending_since"]) >= 60.0:
+                        if self._link_delete_group(group, current, snapshot):
+                            previous.pop(key, None)
+                            removed_keys.add(key)
+                    continue
+                group["pending_since"] = None
+                if current:
+                    self._link_merge_group(group, current)
+            for key, current in current_groups.items():
+                if key in previous or key in removed_keys:
+                    continue
+                current["first_seen"] = _now()
+                current["last_seen"] = _now()
+                current["pending_since"] = None
+                previous[key] = current
+            self._link_save_map(list(previous.values()))
+
+    def forget_link_library(self, item_id: str) -> None:
+        with self._link_sync_lock:
+            previous = self._link_load_map()
+            if previous is None:
+                return
+            kept = [group for group in previous if str(item_id) not in group.get("libraries", {})]
+            if len(kept) != len(previous):
+                try:
+                    self._link_save_map(kept)
+                except OSError:
+                    pass
+
     def test_transmission(self) -> dict[str, Any]:
         with self._settings_lock:
             url = self.transmission_url
@@ -4762,7 +5343,8 @@ class App:
                 file_count += 1
                 if by_size:
                     rows.extend(self._mapping_rows_for_file(
-                        "Transmission", torrent_id, torrent_name, file_entry, base_dir, by_size
+                        "Transmission", torrent_id, torrent_name, file_entry, base_dir, by_size,
+                        str(torrent.get("hashString") or ""),
                     ))
         return self._download_test_result(
             "Transmission", len(torrents), file_count, library_count, rows,
@@ -4797,7 +5379,8 @@ class App:
                 file_count += 1
                 if by_size:
                     rows.extend(self._mapping_rows_for_file(
-                        "qBittorrent", torrent_hash, torrent_name, file_entry, base_dir, by_size
+                        "qBittorrent", torrent_hash, torrent_name, file_entry, base_dir, by_size,
+                        torrent_hash,
                     ))
         return self._download_test_result(
             "qBittorrent", len(torrents), file_count, library_count, rows,
@@ -5021,8 +5604,19 @@ class App:
 
     def start(self) -> None:
         self.library.start()
+        if self._link_sync_thread is None:
+            self._link_sync_thread = threading.Thread(
+                target=self._link_sync_loop,
+                name="lvideo-link-sync",
+                daemon=True,
+            )
+            self._link_sync_thread.start()
 
     def shutdown(self) -> None:
+        self._link_sync_stop.set()
+        if self._link_sync_thread is not None:
+            self._link_sync_thread.join(timeout=5)
+            self._link_sync_thread = None
         self.library.stop()
         self.playback.shutdown()
         self.broker.close()
@@ -5729,14 +6323,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "删除请求需要确认")
             delete_source = payload.get("delete_source") is True
             source_result: dict[str, Any] = {}
-            if delete_source:
-                # 必须在删除库内硬链接之前完成源文件和种子清理；失败时保留媒体项，
-                # 让用户可以在 Transmission 中处理后重试。
-                source_result = app.delete_source_for_item(match.group(1))
-            result = app.library.delete_item(match.group(1))
-            if source_result:
-                result.update(source_result)
-            app.playback_progress.remove(match.group(1))
+            item_id = match.group(1)
+            # 与三方监控共用锁：先完成本次删除并清掉映射，避免监控把“仅删库内硬链接”
+            # 的明确操作误判为外部删除而反删源文件。
+            with app.link_sync_lock:
+                if delete_source:
+                    # 必须在删除库内硬链接之前完成源文件和种子清理；失败时保留媒体项，
+                    # 让用户可以在 Transmission 中处理后重试。
+                    source_result = app.delete_source_for_item(item_id)
+                result = app.library.delete_item(item_id)
+                if source_result:
+                    result.update(source_result)
+                app.forget_link_library(item_id)
+            app.playback_progress.remove(item_id)
             try:
                 snapshot = app.library.request_scan()
             except TimeoutError:

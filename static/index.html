@@ -429,8 +429,8 @@
         <label class="settings-switch">
           <input type="checkbox" id="settingsDeleteSource">
           <span class="settings-switch-copy">
-            <strong>删除硬链接时联动删除源文件和种子</strong>
-            <small>只对硬链接视频生效；会同时检查 Transmission 和 qBittorrent。</small>
+            <strong>启用联动删除与三方监控</strong>
+            <small>删除硬链接时联动清理；外部删除种子/源文件/硬链接后约 1 分钟同步其余两处。</small>
           </span>
         </label>
 
@@ -492,6 +492,7 @@
         </section>
       </div>
       <p class="settings-note" id="settingsSourceInfo"></p>
+      <p class="settings-note">三方监控每 30 秒检查一次，持续约 1 分钟确认缺失后同步。网页删除弹窗取消勾选“同时删除源文件”或 App 删除属于明确只删库内硬链接，会退出该条链路的自动监控；在 Transmission/qBittorrent 或文件系统中删除任意一处才会触发同步。</p>
       <p class="settings-error" id="settingsError" role="alert" hidden></p>
       <p class="settings-status" id="settingsStatus" hidden></p>
       <div class="settings-actions">
