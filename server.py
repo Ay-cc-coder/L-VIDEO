@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import ctypes.util
 import errno
@@ -51,7 +52,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.11.1"
+APP_VERSION = "0.12.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -230,6 +231,11 @@ class Config:
     update_repo: str = "Ay-cc-coder/L-VIDEO"
     update_ref: str = "main"
     update_api: str = "https://api.github.com"
+    delete_source: bool = False
+    transmission_url: str = ""
+    transmission_username: str = ""
+    transmission_password: str = ""
+    source_mount: str = "/source"
 
 
 @dataclass(frozen=True)
@@ -299,6 +305,11 @@ def _safe_float(value: Any) -> Optional[float]:
         return result
     except (TypeError, ValueError):
         return None
+
+
+def _env_bool(name: str) -> bool:
+    value = (os.environ.get(name) or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
 
 
 def _local_name(tag: str) -> str:
@@ -3834,6 +3845,101 @@ class PlaybackProgressStore:
             self._write_locked()
 
 
+def _release_code(text: str) -> str:
+    match = re.search(r"(?i)([a-z]{2,10}[-_ ]?\d{2,6})", text or "")
+    if not match:
+        return ""
+    return re.sub(r"[^A-Z0-9]", "", match.group(1).upper())
+
+
+def _match_transmission_torrents(
+    torrents: list[dict[str, Any]],
+    target_size: int,
+    code: str = "",
+) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """按文件字节数找出包含目标视频的 Transmission 种子。
+
+    媒体库里的硬链接和源文件 inode 相同、大小完全一致；Transmission 的 files 字段
+    提供每个文件的精确长度。大文件长度基本不会冲突；若多个种子/文件同时匹配，
+    再用文件名里的番号做一次消歧，仍不唯一时由调用方中止，避免误删。
+    """
+    matches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for torrent in torrents:
+        files = [
+            item for item in (torrent.get("files") or [])
+            if _safe_int(item.get("length")) == target_size
+        ]
+        if files:
+            matches.append((torrent, files))
+    if code and len(matches) > 1:
+        wanted = re.sub(r"[^A-Z0-9]", "", code.upper())
+        narrowed = []
+        for torrent, files in matches:
+            haystack = " ".join([
+                str(torrent.get("name") or ""),
+                " ".join(str(item.get("name") or "") for item in files),
+            ])
+            if wanted in re.sub(r"[^A-Z0-9]", "", haystack.upper()):
+                narrowed.append((torrent, files))
+        if narrowed:
+            matches = narrowed
+    return matches
+
+
+class TransmissionRpc:
+    """极简 Transmission JSON-RPC 客户端（删除硬链接对应的种子任务）。"""
+
+    def __init__(self, url: str, username: str, password: str, timeout: float = 20.0) -> None:
+        self.url = url
+        self.username = username
+        self.password = password
+        self.timeout = timeout
+        self.session_id: Optional[str] = None
+
+    def _post(self, method: str, arguments: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        payload = json.dumps({"method": method, "arguments": arguments or {}}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.username or self.password:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        for attempt in range(2):
+            request_headers = dict(headers)
+            if self.session_id:
+                request_headers["X-Transmission-Session-Id"] = self.session_id
+            request = urllib.request.Request(self.url, data=payload, headers=request_headers, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    raw = response.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 409 and attempt == 0:
+                    session = (exc.headers.get("X-Transmission-Session-Id") or "").strip()
+                    if session:
+                        self.session_id = session
+                        continue
+                if exc.code in (401, 403):
+                    raise ApiError(502, "Transmission RPC 认证失败，请检查 LVIDEO_TRANSMISSION_USERNAME / PASSWORD") from exc
+                raise ApiError(502, f"Transmission RPC 返回 HTTP {exc.code}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise ApiError(502, f"无法连接 Transmission RPC：{exc}") from exc
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ApiError(502, "Transmission RPC 返回内容无法解析") from exc
+            if not isinstance(data, dict) or data.get("result") != "success":
+                message = data.get("result") if isinstance(data, dict) else "未知错误"
+                raise ApiError(502, f"Transmission RPC 操作失败：{message}")
+            return data
+        raise ApiError(502, "Transmission RPC 会话初始化失败")
+
+    def list_torrents(self) -> list[dict[str, Any]]:
+        data = self._post("torrent-get", {"fields": ["id", "name", "files", "downloadDir"]})
+        torrents = ((data.get("arguments") or {}).get("torrents") or [])
+        return torrents if isinstance(torrents, list) else []
+
+    def remove(self, ids: list[int], delete_data: bool = True) -> None:
+        self._post("torrent-remove", {"ids": ids, "delete-local-data": bool(delete_data)})
+
+
 class App:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -3867,6 +3973,125 @@ class App:
         self._poster_locks: dict[str, threading.Lock] = {}
         self._poster_locks_guard = threading.Lock()
         self._subtitle_cache_dir = self.cache_dir / "subtitles"
+        self.source_root = Path(config.source_mount or "/source")
+        self.transmission_url = (config.transmission_url or "").strip()
+        self.transmission_username = (config.transmission_username or "").strip()
+        self.transmission_password = config.transmission_password or ""
+        self.delete_source_enabled = bool(
+            config.delete_source
+            and self.transmission_url
+            and self.transmission_username
+            and self.transmission_password
+            and self.source_root.is_dir()
+        )
+
+    def _transmission_candidate_path(self, torrent: dict[str, Any], file_entry: dict[str, Any]) -> Optional[Path]:
+        """把 Transmission 容器内 /media/... 的文件路径映射到本容器的 /source/...。"""
+        download_dir = str(torrent.get("downloadDir") or "").rstrip("/")
+        name = str(file_entry.get("name") or "")
+        if not name or name.startswith("/"):
+            return None
+        if download_dir == "/media":
+            relative = ""
+        elif download_dir.startswith("/media/"):
+            relative = download_dir[len("/media/"):]
+        else:
+            return None
+        try:
+            root = self.source_root.resolve()
+            candidate = self.source_root / relative / name
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return None
+        if resolved != root and root not in resolved.parents:
+            return None
+        return candidate
+
+    def delete_source_for_item(self, item_id: str) -> dict[str, Any]:
+        """只对硬链接媒体生效：在 Transmission 找到源文件对应种子并整包删除。
+
+        用源文件与媒体库硬链接共享 inode 来验证，不能只凭文件名；如果种子包含
+        多个大视频（剧集包、分段片），会中止并返回错误，避免误删整包。
+        """
+        if not self.delete_source_enabled:
+            raise ApiError(400, "服务器没有启用源文件和 Transmission 联动删除")
+        item = self.library.get_item(item_id)
+        if not item:
+            raise ApiError(404, "媒体项不存在")
+        if not item.get("hardlinked"):
+            raise ApiError(400, "该视频不是硬链接媒体，不能联动删除源文件")
+        target = Path(str(item.get("path") or ""))
+        try:
+            target_stat = target.stat()
+        except OSError as exc:
+            raise ApiError(404, f"无法读取媒体文件：{exc.strerror or exc}") from exc
+        if target_stat.st_nlink <= 1:
+            raise ApiError(409, "该文件当前不是硬链接，无法定位源文件")
+        if target_stat.st_size <= 0:
+            raise ApiError(400, "媒体文件大小无效")
+
+        rpc = TransmissionRpc(
+            self.transmission_url,
+            self.transmission_username,
+            self.transmission_password,
+        )
+        torrents = rpc.list_torrents()
+        candidates = _match_transmission_torrents(torrents, target_stat.st_size)
+        if not candidates:
+            raise ApiError(
+                409,
+                "没有在 Transmission 中找到这个视频对应的种子；请取消勾选“同时删除源文件和种子”后只删除库内硬链接",
+            )
+
+        verified: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        for torrent, files in candidates:
+            matched_files = []
+            for file_entry in files:
+                candidate = self._transmission_candidate_path(torrent, file_entry)
+                if candidate is None:
+                    continue
+                try:
+                    if os.path.samefile(target, candidate):
+                        matched_files.append(file_entry)
+                except OSError:
+                    continue
+            if matched_files:
+                verified.append((torrent, matched_files))
+        if not verified:
+            raise ApiError(409, "种子中的文件与这个硬链接不是同一个 inode，已中止联动删除")
+        if len(verified) > 1:
+            raise ApiError(409, "多个 Transmission 种子同时指向这个源文件，请手动处理")
+        torrent, matched_files = verified[0]
+        torrent_id = _safe_int(torrent.get("id"))
+        if torrent_id is None:
+            raise ApiError(502, "Transmission 返回的种子缺少 id")
+
+        matched_names = {str(entry.get("name") or "") for entry in matched_files}
+        other_large = []
+        for entry in torrent.get("files") or []:
+            name = str(entry.get("name") or "")
+            if name in matched_names:
+                continue
+            length = _safe_int(entry.get("length")) or 0
+            if length >= 50 * 1024 * 1024 and Path(name).suffix.lower() in VIDEO_EXTS:
+                other_large.append(name)
+        if other_large:
+            raise ApiError(
+                409,
+                "这个种子还包含其他较大的视频文件，已中止“整包删除”以避免误删；可在 Transmission 中手动确认",
+            )
+
+        torrent_name = str(torrent.get("name") or torrent_id)
+        try:
+            rpc.remove([torrent_id], delete_data=True)
+        except ApiError as exc:
+            raise ApiError(502, f"删除 Transmission 种子失败：{exc.message}") from exc
+        _log(f"联动删除源文件/Transmission 种子：{torrent_name}")
+        return {
+            "source_deleted": True,
+            "torrent_removed": [torrent_name],
+            "torrent_ids": [torrent_id],
+        }
 
     def start(self) -> None:
         self.library.start()
@@ -3894,6 +4119,7 @@ class App:
                 "path": self.ffprobe,
             },
             "update": self.updater.public(bool(self.update_token)),
+            "delete_source": self.delete_source_enabled,
             "started_at": self.started_at,
         }
 
@@ -4516,7 +4742,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "请求内容不是有效的 JSON")
             if not isinstance(payload, dict) or payload.get("confirm") is not True:
                 raise ApiError(400, "删除请求需要确认")
+            delete_source = payload.get("delete_source") is True
+            source_result: dict[str, Any] = {}
+            if delete_source:
+                # 必须在删除库内硬链接之前完成源文件和种子清理；失败时保留媒体项，
+                # 让用户可以在 Transmission 中处理后重试。
+                source_result = app.delete_source_for_item(match.group(1))
             result = app.library.delete_item(match.group(1))
+            if source_result:
+                result.update(source_result)
             app.playback_progress.remove(match.group(1))
             try:
                 snapshot = app.library.request_scan()
@@ -4527,6 +4761,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"删除视频：{result.get('title') or result.get('filename')}"
                 + ("（本地文件已删除）" if result.get("deleted") else "（本地文件原本不存在）")
                 + (f"；清理空文件夹 {len(removed)} 个" if removed else "")
+                + (f"；联动删除源文件/种子：{', '.join(source_result.get('torrent_removed') or [])}" if source_result else "")
             )
             if result.get("cleanup_errors"):
                 _log(f"清理空文件夹失败：{result['cleanup_errors']}")
@@ -4705,6 +4940,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     update_repo = (os.environ.get("LVIDEO_UPDATE_REPO") or "Ay-cc-coder/L-VIDEO").strip()
     update_ref = (os.environ.get("LVIDEO_UPDATE_REF") or "main").strip() or "main"
     update_api = (os.environ.get("LVIDEO_UPDATE_API") or "https://api.github.com").strip()
+    delete_source = _env_bool("LVIDEO_DELETE_SOURCE")
+    transmission_url = (os.environ.get("LVIDEO_TRANSMISSION_URL") or "").strip()
+    transmission_username = (os.environ.get("LVIDEO_TRANSMISSION_USERNAME") or "").strip()
+    transmission_password = os.environ.get("LVIDEO_TRANSMISSION_PASSWORD") or ""
+    source_mount = (os.environ.get("LVIDEO_SOURCE_MOUNT") or "/source").strip() or "/source"
     config = Config(
         roots=roots,
         cache_dir=cache_dir,
@@ -4717,6 +4957,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         update_repo=update_repo,
         update_ref=update_ref,
         update_api=update_api,
+        delete_source=delete_source,
+        transmission_url=transmission_url,
+        transmission_username=transmission_username,
+        transmission_password=transmission_password,
+        source_mount=source_mount,
     )
 
     _log(f"{APP_NAME} v{APP_VERSION}")

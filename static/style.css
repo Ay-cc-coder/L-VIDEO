@@ -1942,6 +1942,33 @@ kbd {
   line-height: 1.65;
 }
 
+.delete-dialog-cascade {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 14px 0 4px;
+  padding: 10px 12px;
+  border: 1px solid rgba(214, 84, 66, 0.26);
+  border-radius: 10px;
+  background: rgba(214, 84, 66, 0.06);
+  color: #4b2f28;
+  font-size: 12.5px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+.delete-dialog-cascade input {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  accent-color: #c74d38;
+  flex: none;
+}
+
+.delete-dialog-cascade[hidden] {
+  display: none;
+}
+
 .delete-dialog-error {
   margin: 10px 0 0;
   padding: 9px 11px;

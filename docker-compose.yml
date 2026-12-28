@@ -38,6 +38,9 @@ services:
     # FNOS 应用商店驱动无法被 toolkit 加载，或不想安装 toolkit 时，使用
     # docker-compose.fnos-nvidia.yml 手动 N 卡模式（runtime: runc）。
     runtime: "${LVIDEO_NVIDIA_RUNTIME:-nvidia}"
+    extra_hosts:
+      # 用于访问宿主机发布的 Transmission RPC（TR 默认 1311 -> 容器 9091）。
+      - "host.docker.internal:host-gateway"
     ports:
       # 当前 DSH 测试实例占用 18888 时，请在 .env 中把 LVIDEO_PORT 改成 9734 等空闲端口，
       # 或者先停掉旧实例。改成 9734 后浏览器/WebClip 地址也要改到 :9734。
@@ -47,6 +50,8 @@ services:
       - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
       # 可写挂载 MDC 的硬链接输出目录；详情页删除需要可写权限。
       - "${LIBRARY_DIR:-/vol1/1000/media/library}:/library"
+      # 只读挂载 MDC 源目录，用于校验硬链接对应的源文件 inode；删除由 Transmission RPC 执行。
+      - "${MEDIA_PARENT:-/vol1/1000/media}:${LVIDEO_SOURCE_MOUNT:-/source}:ro"
     environment:
       TZ: Asia/Shanghai
       # 容器内以该用户运行，/config 会自动 chown。
@@ -61,6 +66,12 @@ services:
       LVIDEO_GITHUB_TOKEN: "${LVIDEO_GITHUB_TOKEN:-}"
       LVIDEO_UPDATE_REPO: "${LVIDEO_UPDATE_REPO:-Ay-cc-coder/L-VIDEO}"
       LVIDEO_UPDATE_REF: "${LVIDEO_UPDATE_REF:-main}"
+      # 联动删除：只对库内硬链接生效；通过 Transmission RPC 删除源种子及其数据。
+      LVIDEO_DELETE_SOURCE: "${LVIDEO_DELETE_SOURCE:-false}"
+      LVIDEO_TRANSMISSION_URL: "${LVIDEO_TRANSMISSION_URL:-http://host.docker.internal:1311/transmission/rpc}"
+      LVIDEO_TRANSMISSION_USERNAME: "${LVIDEO_TRANSMISSION_USERNAME:-admin}"
+      LVIDEO_TRANSMISSION_PASSWORD: "${LVIDEO_TRANSMISSION_PASSWORD:-}"
+      LVIDEO_SOURCE_MOUNT: "${LVIDEO_SOURCE_MOUNT:-/source}"
       # NVIDIA 硬解：需要宿主机安装并配置 nvidia-container-toolkit。
       NVIDIA_VISIBLE_DEVICES: "${LVIDEO_NVIDIA_VISIBLE_DEVICES:-all}"
       NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"

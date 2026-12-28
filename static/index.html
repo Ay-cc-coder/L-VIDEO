@@ -413,6 +413,10 @@
       <p class="delete-dialog-file" id="deleteDialogFile"></p>
       <p class="delete-dialog-note" id="deleteDialogNote">将永久删除本地视频文件，并清理因此变空的上级文件夹；同目录下的 NFO、海报、字幕等其他文件不会删除。此操作无法撤销。</p>
       <p class="delete-dialog-hint" id="deleteDialogHint" hidden>这是一个硬链接。删除只移除当前库中的路径，MDC 源文件和其他硬链接不会删除。</p>
+      <label class="delete-dialog-cascade" id="deleteDialogCascadeWrap" hidden>
+        <input type="checkbox" id="deleteDialogCascade" checked>
+        <span>同时删除源文件，并从 Transmission 移除整个种子任务</span>
+      </label>
       <p class="delete-dialog-error" id="deleteDialogError" role="alert" hidden></p>
       <div class="delete-dialog-actions">
         <button class="btn btn-secondary" id="deleteCancel" type="button">取消</button>

@@ -680,6 +680,180 @@ class VodHlsTests(unittest.TestCase):
                 manager.shutdown()
 
 
+class TransmissionRpcTests(unittest.TestCase):
+    def test_session_retry_and_remove_payload(self) -> None:
+        import base64
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                received.append({
+                    "authorization": self.headers.get("Authorization"),
+                    "session": self.headers.get("X-Transmission-Session-Id"),
+                    "body": json.loads(body.decode("utf-8")),
+                })
+                if len(received) == 1:
+                    self.send_response(409)
+                    self.send_header("X-Transmission-Session-Id", "session-1")
+                    self.end_headers()
+                    return
+                payload = json.dumps({"result": "success", "arguments": {}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            rpc = server.TransmissionRpc(
+                f"http://127.0.0.1:{httpd.server_port}/transmission/rpc",
+                "admin",
+                "pass",
+            )
+            rpc.remove([5], delete_data=True)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(len(received), 2)
+        self.assertEqual(
+            received[0]["authorization"],
+            "Basic " + base64.b64encode(b"admin:pass").decode("ascii"),
+        )
+        self.assertIsNone(received[0]["session"])
+        self.assertEqual(received[1]["session"], "session-1")
+        self.assertEqual(received[1]["body"]["method"], "torrent-remove")
+        self.assertEqual(received[1]["body"]["arguments"]["ids"], [5])
+        self.assertTrue(received[1]["body"]["arguments"]["delete-local-data"])
+
+
+class CascadeDeleteTests(unittest.TestCase):
+    def test_size_match_and_code_disambiguation(self) -> None:
+        torrents = [
+            {"id": 1, "name": "START-695", "files": [{"name": "a.mp4", "length": 100}]},
+            {"id": 2, "name": "OTHER-1", "files": [{"name": "b.mp4", "length": 100}]},
+        ]
+        all_matches = server._match_transmission_torrents(torrents, 100)
+        self.assertEqual({t["id"] for t, _ in all_matches}, {1, 2})
+        narrowed = server._match_transmission_torrents(torrents, 100, "START-695")
+        self.assertEqual([t["id"] for t, _ in narrowed], [1])
+
+    def test_inode_verification_and_torrent_remove(self) -> None:
+        class FakeLibrary:
+            def __init__(self, item):
+                self.item = item
+            def get_item(self, item_id):
+                return self.item
+
+        class FakeRpc:
+            removed = []
+            def __init__(self, *args, **kwargs):
+                pass
+            def list_torrents(self):
+                return [{
+                    "id": 7,
+                    "name": "START-695",
+                    "downloadDir": "/media/download",
+                    "files": [{"name": "movie.mp4", "length": self.file.stat().st_size}],
+                }]
+            def remove(self, ids, delete_data=True):
+                FakeRpc.removed.append((ids, delete_data))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source_root = base / "source"
+            source_dir = source_root / "download"
+            source_dir.mkdir(parents=True)
+            source = source_dir / "movie.mp4"
+            source.write_bytes(b"video-data")
+            library = base / "library"
+            library.mkdir()
+            target = library / "movie.mp4"
+            os.link(source, target)
+            item = {"id": "item", "hidden": True, "path": str(target), "hardlinked": True}
+            app = object.__new__(server.App)
+            app.library = FakeLibrary(item)
+            app.source_root = source_root
+            app.transmission_url = "http://tr/transmission/rpc"
+            app.transmission_username = "admin"
+            app.transmission_password = "secret"
+            app.delete_source_enabled = True
+            FakeRpc.file = source
+            FakeRpc.removed = []
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                result = app.delete_source_for_item("item")
+            finally:
+                server.TransmissionRpc = original
+            self.assertTrue(result["source_deleted"])
+            self.assertEqual(result["torrent_removed"], ["START-695"])
+            self.assertEqual(FakeRpc.removed, [([7], True)])
+
+    def test_shared_large_video_torrent_is_rejected(self) -> None:
+        class FakeLibrary:
+            def __init__(self, item):
+                self.item = item
+            def get_item(self, item_id):
+                return self.item
+
+        class FakeRpc:
+            def __init__(self, *args, **kwargs):
+                pass
+            def list_torrents(self):
+                return [{
+                    "id": 8,
+                    "name": "PACK",
+                    "downloadDir": "/media/download",
+                    "files": [
+                        {"name": "episode1.mp4", "length": self.file.stat().st_size},
+                        {"name": "episode2.mp4", "length": 60 * 1024 * 1024},
+                    ],
+                }]
+            def remove(self, ids, delete_data=True):
+                raise AssertionError("must not remove multi-video torrent")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source_root = base / "source"
+            (source_root / "download").mkdir(parents=True)
+            source = source_root / "download" / "episode1.mp4"
+            source.write_bytes(b"episode-one")
+            library = base / "library"
+            library.mkdir()
+            target = library / "episode1.mp4"
+            os.link(source, target)
+            item = {"id": "item", "path": str(target), "hardlinked": True}
+            app = object.__new__(server.App)
+            app.library = FakeLibrary(item)
+            app.source_root = source_root
+            app.transmission_url = "http://tr/transmission/rpc"
+            app.transmission_username = "admin"
+            app.transmission_password = "secret"
+            app.delete_source_enabled = True
+            FakeRpc.file = source
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                with self.assertRaises(server.ApiError) as caught:
+                    app.delete_source_for_item("item")
+            finally:
+                server.TransmissionRpc = original
+            self.assertEqual(caught.exception.status, 409)
+
+
 class EntrypointTests(unittest.TestCase):
     def test_supplementary_groups_survive_gosu(self) -> None:
         script = (ROOT_DIR / "docker-entrypoint.sh").read_text(encoding="utf-8")

@@ -109,8 +109,8 @@
       'playerError', 'playerErrorTitle', 'playerErrorDetail', 'playerRetry',
       'playerErrorClose', 'playerBuffering', 'playerInfo', 'playerInfoClose',
       'playerInfoBody', 'toast', 'toastText',
-      'deleteDialog', 'deleteDialogFile', 'deleteDialogHint', 'deleteDialogError',
-      'deleteCancel', 'deleteConfirm',
+      'deleteDialog', 'deleteDialogFile', 'deleteDialogNote', 'deleteDialogHint', 'deleteDialogCascadeWrap',
+      'deleteDialogCascade', 'deleteDialogError', 'deleteCancel', 'deleteConfirm',
       'cardMenu', 'cardMenuPlay', 'cardMenuDetail', 'cardMenuDelete',
     ];
     for (const id of ids) {
@@ -936,15 +936,38 @@
     state.deleteBusy = false;
     state.deleteReturnFocus = document.activeElement;
     els.deleteDialogFile.textContent = item.relative_path || item.filename || '';
-    els.deleteDialogHint.hidden = !item.hardlinked;
+    const cascadeAvailable = Boolean(
+      state.status && state.status.delete_source === true && item.hardlinked
+    );
+    els.deleteDialogCascadeWrap.hidden = !cascadeAvailable;
+    els.deleteDialogCascade.checked = cascadeAvailable;
     els.deleteDialogError.hidden = true;
     els.deleteDialogError.textContent = '';
+    syncDeleteDialogCopy(item);
     syncDeleteDialogButtons();
     els.deleteDialog.showModal();
     syncBodyLock();
     window.requestAnimationFrame(() => {
       if (els.deleteDialog.open) els.deleteCancel.focus({ preventScroll: true });
     });
+  }
+
+  function syncDeleteDialogCopy(item = state.deleteTarget) {
+    if (!item) return;
+    const cascade = Boolean(
+      els.deleteDialogCascadeWrap
+      && !els.deleteDialogCascadeWrap.hidden
+      && els.deleteDialogCascade.checked
+    );
+    if (cascade) {
+      els.deleteDialogNote.textContent = '将永久删除本地视频文件、对应的源文件，并从 Transmission 移除整个种子任务（包含该种子中的其他文件）；此操作无法撤销。';
+      els.deleteDialogHint.textContent = '只对硬链接媒体生效：源文件与当前视频通过 inode 校验，种子含多个大视频时会中止，避免误删。';
+      els.deleteDialogHint.hidden = false;
+    } else {
+      els.deleteDialogNote.textContent = '将永久删除本地视频文件，并清理因此变空的上级文件夹；同目录下的 NFO、海报、字幕等其他文件不会删除。此操作无法撤销。';
+      els.deleteDialogHint.textContent = '这是一个硬链接。删除只移除当前库中的路径，MDC 源文件和其他硬链接不会删除。';
+      els.deleteDialogHint.hidden = !item.hardlinked;
+    }
   }
 
   function openDeleteForSelected() {
@@ -1007,9 +1030,14 @@
     els.deleteDialogError.textContent = '';
     syncDeleteDialogButtons();
     try {
+      const cascade = Boolean(
+        els.deleteDialogCascadeWrap
+        && !els.deleteDialogCascadeWrap.hidden
+        && els.deleteDialogCascade.checked
+      );
       const result = await api(`/api/item/${target.id}/delete`, {
         method: 'POST',
-        body: { confirm: true },
+        body: { confirm: true, delete_source: cascade },
         timeoutMs: 300000,
       });
       closeDeleteDialog({ restoreFocus: false });
@@ -1022,6 +1050,12 @@
       let message = result && result.deleted
         ? (target.hardlinked ? '已移除当前库中的硬链接' : '已删除本地视频文件')
         : '本地视频文件已不存在';
+      if (result && result.source_deleted) {
+        const torrents = Array.isArray(result.torrent_removed) ? result.torrent_removed : [];
+        message += torrents.length
+          ? `；已删除源文件并从 Transmission 移除 ${torrents.length} 个种子`
+          : '；已删除源文件';
+      }
       if (result && Array.isArray(result.cleanup_errors) && result.cleanup_errors.length) {
         message += '；部分空文件夹未能清理';
       } else if (removed > 0) {
@@ -3287,6 +3321,7 @@
       if (!els.playerInfo.hidden) positionPlayerInfo();
     });
     els.deletePrimary.addEventListener('click', openDeleteForSelected);
+    els.deleteDialogCascade.addEventListener('change', () => syncDeleteDialogCopy());
     els.deleteCancel.addEventListener('click', () => closeDeleteDialog());
     els.deleteConfirm.addEventListener('click', () => void confirmDelete());
     els.deleteDialog.addEventListener('cancel', (event) => {
