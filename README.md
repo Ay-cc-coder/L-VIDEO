@@ -21,9 +21,10 @@
 - Docker Compose 的构建上下文直接指向 GitHub `main`；重新构建即可拉取最新代码，不需要在 NAS 上 clone 源码或修改版本号；
 - 浅色界面：白底、黑字、亮黄色强调；播放器控制层保持深色以利于观影；
 - 转码时优先调用系统中的显卡：NVIDIA NVDEC + NVENC、VAAPI（Intel / AMD）、Intel QSV；不可用时自动回退。
+- NVIDIA 支持 NVIDIA Container Toolkit 和 FNOS 应用商店驱动的手动 N 卡模式；后者不需要 nvidia-container-toolkit，直接透传设备并载入宿主机驱动库。
 - 提供原生 iOS 客户端源码，GitHub Actions 自动构建适用于越狱设备的未签名 IPA，见 `ios/README.md`。
 
-版本：`0.10.3`
+版本：`0.10.4`
 
 ## 界面预览
 
@@ -154,6 +155,7 @@ docker compose up -d --build
 - 执行 `docker compose up -d --build`（或 FNOS Compose 的重新构建/启动），构建上下文会重新获取 GitHub `main` 的最新代码并构建镜像。
 - 页面右上角仍保留“更新”按钮。在 `.env` 设置 `LVIDEO_UPDATE_TOKEN` 后才会显示；首次点击会询问口令，然后下载 `main` 的最新代码，替换 `server.py` / `static/` 并自动重启进程。仓库公开时 `LVIDEO_GITHUB_TOKEN` 可以留空；只有把仓库改回私有或使用私有 fork 时才需要它。
 - 页面按钮更新的是当前容器。容器重建/重新构建后，以镜像里的最新代码为准。
+- 页面“更新”按钮只替换 `server.py` / `static/`，不会修改宿主机的 `docker-compose.yml`、Docker runtime 或设备挂载；NVIDIA / VAAPI 透传配置变更后必须重新创建容器。
 - 更新按钮范围是 `server.py`（以及后续新增的 Python 模块）和 `static/`；`Dockerfile`、FFmpeg、系统依赖等镜像内容通过重新构建镜像生效。
 
 注意：
@@ -218,7 +220,7 @@ mp4 m4v mkv avi mov wmv flv webm ts m2ts mts mpg mpeg vob rmvb rm
 
 分辨率的默认值是“原画”。选择低分辨率才会触发转码；效果和实际使用的解码方式会显示在播放器上方的标签里。播放时底部控制条也有分辨率下拉框，切换时会保留当前播放位置和暂停/播放状态，并自动切换到直连或转码。
 
-播放器使用自定义控制条：总时长来自媒体信息，打开后立即显示完整时长；进度条覆盖全片。转码播放时，如果拖到尚未生成的位置，会从目标时间重新启动一条转码 HLS 流（短暂等待），而不是只能等到转码追上。
+播放器使用自定义控制条：总时长来自媒体信息，打开后立即显示完整时长；进度条覆盖全片。转码播放时优先在当前 HLS 会话内跳转；只有拖到当前会话起点之前才会从目标时间重新启动一条转码 HLS 流（短暂等待），不需要每次拖动都等整段转码追上。
 
 ### 启用显卡硬解需要满足
 
@@ -227,7 +229,7 @@ mp4 m4v mkv avi mov wmv flv webm ts m2ts mts mpg mpeg vob rmvb rm
 **NVIDIA**
 
 - 系统已安装 NVIDIA 驱动，并且当前 FFmpeg 编译了 `cuda` / `nvdec` / `nvenc`；
-- 运行本程序的用户或容器进程可以访问 `/dev/nvidiactl`、`/dev/nvidia0`、`/dev/nvidia-uvm` 以及 `/dev/nvidia-caps`（容器需要透传 NVIDIA 设备 / 使用 NVIDIA Container Toolkit）。
+- 运行本程序的用户或容器进程可以访问 `/dev/nvidiactl`、`/dev/nvidia0`、`/dev/nvidia-uvm`；如果存在 `/dev/nvidia-caps`，还会检查其权限。容器需要透传 NVIDIA 设备，可使用 NVIDIA Container Toolkit 或下面的手动 N 卡模式。
 
 **Intel / AMD VAAPI**
 
@@ -252,6 +254,58 @@ sudo usermod -aG video,render <运行本程序的用户>
   ```
 - NVIDIA 现在由 compose 默认透传（`runtime: nvidia`、`NVIDIA_VISIBLE_DEVICES=all`、`NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`）；只映射 `/dev/dri` 不会让容器看到 `/dev/nvidia0`。
 - 重建容器后访问 `/api/status`，确认 NVIDIA 候选路径显示可用；如果 NVIDIA 仍不可用但 VAAPI 可用，服务会自动使用 VAAPI。宿主机需要 `nvidia-smi` 本身正常，且 Docker 已注册 NVIDIA runtime。
+
+#### FNOS 应用商店 NVIDIA 驱动
+
+FNOS 应用中心安装的 `Nvidia-Driver-580` / `NVIDIA CUDA Runtime`，应用目录通常在：
+
+```text
+/vol2/@appcenter/Nvidia-Driver-580/
+```
+
+这个目录里是 `.run` 安装器，不是容器要挂载的驱动库。实际安装位置是：
+
+```text
+用户态驱动库：/usr/lib/x86_64-linux-gnu/libcuda.so.*、libnvcuvid.so.*、libnvidia-*.so.*
+内核模块目录：/usr/lib/modules_trim/<内核版本>/nvidia-gpu-*
+```
+
+容器运行时不需要挂载应用目录，也不需要挂载 `modules_trim`；宿主机负责加载内核模块，容器只需要设备节点和用户态库。`nvidia-container-toolkit` 是独立组件，不包含在驱动应用里；FNOS 的应用中心可以单独安装它，或者使用下面的手动模式。
+
+**方式 A：NVIDIA Container Toolkit**
+
+1. 宿主机安装并验证 NVIDIA 驱动：`nvidia-smi`；
+2. 安装 `nvidia-container-toolkit`，执行 `nvidia-ctk runtime configure --runtime=docker`，重启 Docker；
+3. 使用仓库里的 `docker-compose.yml`，确认 `.env` 中 `LVIDEO_NVIDIA_RUNTIME=nvidia`；
+4. 必须重新创建容器：
+
+```bash
+docker compose up -d --build --force-recreate lvideo
+```
+
+**方式 B：手动 N 卡模式（不需要 toolkit，推荐用于 FNOS 应用商店驱动）**
+
+如果只装了应用的驱动、没有安装 toolkit，或者 toolkit 报 `libnvidia-ml.so.1`、驱动库路径 / 权限错误，使用手动模式。它会用 `runtime: runc`，把 `/dev/nvidia0`、`nvidiactl`、`nvidia-uvm`、`nvidia-uvm-tools`、`nvidia-modeset` 透传进容器，并在容器启动时把宿主机 `libcuda` / `libnvcuvid` / `libnvidia-encode` 等库复制到容器内。
+
+部署目录中需要有仓库最新的两个 compose 文件。先备份旧文件，再从源码仓库复制最新的 `docker-compose.yml` 和 `docker-compose.fnos-nvidia.yml` 到部署目录（不要覆盖 `.env`），然后重建：
+
+```bash
+cd /vol1/1000/L-VIDEO
+cp docker-compose.yml docker-compose.yml.bak
+# 将仓库最新的 docker-compose.yml / docker-compose.fnos-nvidia.yml 复制到当前目录
+docker compose -f docker-compose.yml -f docker-compose.fnos-nvidia.yml \
+  up -d --build --force-recreate lvideo
+```
+
+如果驱动库不在 `/usr/lib/x86_64-linux-gnu`，先在 `.env` 设置：
+
+```dotenv
+LVIDEO_NVIDIA_LIB_DIR=/实际包含 libcuda.so.1 的宿主机目录
+```
+
+然后重新执行上面的 `docker compose` 命令。
+
+启动日志里应出现 `L-VIDEO: 已载入宿主机 NVIDIA 驱动库`；状态接口 `/api/status` 的 NVIDIA 候选路径应变为可用。手动模式依赖宿主机已经正常执行 `nvidia-smi`；如果宿主机本身 `nvidia-smi` 失败，先修驱动，容器无法替代驱动。
 
 ## 浏览器与播放说明
 

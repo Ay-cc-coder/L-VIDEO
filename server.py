@@ -51,7 +51,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.10.3"
+APP_VERSION = "0.10.4"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -1437,7 +1437,7 @@ class HardwareDetector:
     def _detect_nvidia(self, probe: Path) -> None:
         label = "NVIDIA NVDEC / NVENC (CUDA)"
         if not Path("/dev/nvidia0").exists():
-            self._record("nvidia", label, False, "未发现 NVIDIA 设备（/dev/nvidia0）")
+            self._record("nvidia", label, False, "未发现 NVIDIA 设备（/dev/nvidia0）；请用 NVIDIA 运行时重建容器，FNOS 可改用手动 N 卡模式")
             return
         for device in ("/dev/nvidiactl", "/dev/nvidia0"):
             if not os.access(device, os.R_OK | os.W_OK):

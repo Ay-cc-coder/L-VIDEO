@@ -35,6 +35,8 @@ services:
     init: true
     # NVIDIA Container Toolkit 已配置时使用 nvidia 运行时；
     # 没有 NVIDIA 显卡的机器在 .env 设置 LVIDEO_NVIDIA_RUNTIME=runc。
+    # FNOS 应用商店驱动无法被 toolkit 加载，或不想安装 toolkit 时，使用
+    # docker-compose.fnos-nvidia.yml 手动 N 卡模式（runtime: runc）。
     runtime: "${LVIDEO_NVIDIA_RUNTIME:-nvidia}"
     ports:
       # 当前 DSH 测试实例占用 18888 时，请在 .env 中把 LVIDEO_PORT 改成 9734 等空闲端口，

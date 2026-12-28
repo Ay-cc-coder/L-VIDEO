@@ -1,0 +1,27 @@
+# FNOS 应用商店 NVIDIA 驱动的手动 N 卡模式。
+#
+# 适合：
+#   - 只安装了应用中心的 NVIDIA 驱动，没有 nvidia-container-toolkit；
+#   - 或者 nvidia-container-toolkit 启动时报 libnvidia-ml.so.1 / 驱动路径错误；
+#   - FNOS 应用目录 /vol2/@appcenter/Nvidia-Driver-580 里是 .run 安装器，
+#     实际用户态库通常在 /usr/lib/x86_64-linux-gnu，本文件只挂载用户态库。
+#
+# 使用：
+#   docker compose -f docker-compose.yml -f docker-compose.fnos-nvidia.yml \
+#     up -d --build --force-recreate lvideo
+#
+# 要求宿主机存在 /dev/nvidia0、/dev/nvidiactl、/dev/nvidia-uvm；
+# 如果驱动库不在标准位置，在 .env 设置 LVIDEO_NVIDIA_LIB_DIR 为包含 libcuda.so.1 的目录。
+services:
+  lvideo:
+    # 不走 nvidia-container-runtime，直接使用 Docker 默认运行时 + 手工透传设备/库。
+    runtime: runc
+    devices:
+      - /dev/nvidia0:/dev/nvidia0
+      - /dev/nvidiactl:/dev/nvidiactl
+      - /dev/nvidia-uvm:/dev/nvidia-uvm
+      - /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools
+      - /dev/nvidia-modeset:/dev/nvidia-modeset
+    volumes:
+      # 启动脚本只复制 libcuda/libnvcuvid/libnvidia* 等驱动库，不会使用宿主机 glibc。
+      - "${LVIDEO_NVIDIA_LIB_DIR:-/usr/lib/x86_64-linux-gnu}:/host-nvidia-libs:ro"

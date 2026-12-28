@@ -50,6 +50,53 @@ for node in /dev/dri/* /dev/nvidia* /dev/nvidia-caps/*; do
     add_group_gid "$(stat -c '%g' "$node" 2>/dev/null || true)"
 done
 
+# FNOS 驱动创建的 NVIDIA 设备节点在不同版本里权限不完全一致；容器内放宽权限，
+# 避免手工模式因为节点为 root-only 而检测失败。
+for node in /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset; do
+    [ -c "$node" ] || continue
+    chmod 666 "$node" 2>/dev/null || true
+done
+for node in /dev/nvidia-caps/*; do
+    [ -c "$node" ] || continue
+    chmod 666 "$node" 2>/dev/null || true
+done
+
+# FNOS 应用商店的 NVIDIA 驱动把用户态库安装在宿主机 /usr/lib/x86_64-linux-gnu，
+# 而应用目录 /vol2/@appcenter/Nvidia-Driver-580 里只是 .run 安装器。使用手动 N 卡模式
+# （docker-compose.fnos-nvidia.yml）时，把宿主机 libcuda / libnvcuvid / libnvidia-encode
+# 等驱动库复制到容器内并加入 ldconfig，不依赖 nvidia-container-toolkit 的 libnvidia-ml 检查。
+install_host_nvidia_libs() {
+    [ -d /host-nvidia-libs ] || return 0
+    dest=/opt/nvidia-host-libs
+    rm -rf "$dest"
+    mkdir -p "$dest"
+
+    for source in \
+        /host-nvidia-libs/libcuda.so* \
+        /host-nvidia-libs/libnvcuvid.so* \
+        /host-nvidia-libs/libcudadebugger.so* \
+        /host-nvidia-libs/libnvptx*.so* \
+        /host-nvidia-libs/libnvidia*.so*; do
+        [ -e "$source" ] || continue
+        name="$(basename "$source")"
+        case "$name" in
+            libnvidia-container*) continue ;;
+        esac
+        cp -a "$source" "$dest/" 2>/dev/null || true
+    done
+
+    if [ -e "$dest/libcuda.so.1" ] && [ -e "$dest/libnvidia-encode.so.1" ]; then
+        chmod -R a+rX "$dest" 2>/dev/null || true
+        printf '%s\n' "$dest" > /etc/ld.so.conf.d/lvideo-nvidia-host.conf
+        ldconfig 2>/dev/null || true
+        echo "L-VIDEO: 已载入宿主机 NVIDIA 驱动库（${dest}）"
+    else
+        echo "L-VIDEO: /host-nvidia-libs 已挂载，但没有找到 libcuda.so.1 / libnvidia-encode.so.1" >&2
+    fi
+}
+
+install_host_nvidia_libs
+
 mkdir -p /config
 chown -R "$PUID:$PGID" /config /app
 
