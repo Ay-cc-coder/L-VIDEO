@@ -7,7 +7,7 @@ enum PlaybackLauncher {
         onDismiss: (() -> Void)? = nil
     ) {
         guard item.isPlayable else { return }
-        let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? true
+        let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? false
         let model = PlayerModel(
             item: item,
             client: client,
@@ -30,7 +30,7 @@ enum PlaybackLauncher {
         let start = max(0, min(startIndex, items.count - 1))
         let first = items[start]
         guard first.isPlayable else { return }
-        let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? true
+        let alwaysTranscode = UserDefaults.standard.object(forKey: "LVideoAlwaysTranscode") as? Bool ?? false
         let model = PlayerModel(
             item: first,
             client: client,
@@ -52,7 +52,9 @@ enum PlaybackLauncher {
     }
 
     static func initialQuality(for item: MediaItem, alwaysTranscode: Bool) -> String {
-        if !alwaysTranscode && item.canDirectPlay { return "original" }
+        // 默认先请求完整原始文件；服务端拒绝或 AVPlayer 不支持该封装/编码时，
+        // PlayerModel 会自动回退到服务器转码。
+        if !alwaysTranscode { return "original" }
         let height = item.video?.displayHeight ?? item.video?.height ?? 0
         if height >= 1080 { return "1080" }
         if height >= 720 { return "720" }

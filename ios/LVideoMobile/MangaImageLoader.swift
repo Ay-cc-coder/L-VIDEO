@@ -54,7 +54,7 @@ final class MangaImageLoader {
         queue.addOperation { [weak self] in
             guard let self = self else { return }
             var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 60)
-            request.setValue("LVideoMobile/0.5.1", forHTTPHeaderField: "X-LVideo-Client")
+            request.setValue("LVideoMobile/0.5.2", forHTTPHeaderField: "X-LVideo-Client")
             let semaphore = DispatchSemaphore(value: 0)
             let box = ImageBox()
             URLSession.shared.dataTask(with: request) { data, _, _ in

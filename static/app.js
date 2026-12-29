@@ -1185,9 +1185,7 @@
   }
 
   function playbackSpecFor(item) {
-    const quality = item.direct_playable ? 'original' : defaultTranscodeQuality(item);
-    const mode = quality === 'original' ? 'direct' : 'transcode';
-    return { mode, quality };
+    return { mode: 'direct', quality: 'original' };
   }
 
   function closeSeriesDialog({ restoreFocus = true } = {}) {
@@ -1521,8 +1519,9 @@
       showToast('该文件无法识别视频流');
       return;
     }
-    const quality = item.direct_playable ? 'original' : defaultTranscodeQuality(item);
-    const mode = quality === 'original' ? 'direct' : 'transcode';
+    // 默认先尝试原始文件直连；浏览器不支持该封装/编码时，播放器会自动改成转码。
+    const quality = 'original';
+    const mode = 'direct';
     const start = await resumeStartFor(item);
     if (!findItem(item.id)) return;
     openPlayer(item, mode, quality, start);
@@ -2620,9 +2619,9 @@
     }
     const hint = makeEl('div', 'status-hint');
     if (gpu.available) {
-      hint.textContent = '自动模式会优先使用显卡硬解。直连播放由浏览器本机解码，不经过服务端 GPU。';
+      hint.textContent = '默认先由浏览器直连播放；需要转码时使用核显 VAAPI。直连由浏览器本机解码，不经过服务端 GPU。';
     } else {
-      hint.textContent = '没有检测到可用的 GPU 硬解路径。浏览器直连仍可正常播放；其他格式会使用 CPU 转码。要在 FNOS 上启用显卡硬解，请让运行本程序的用户或服务能够访问 /dev/dri（加入 video、render 组）；NVIDIA 还需要访问 /dev/nvidia* 与 /dev/nvidia-caps。修改权限后重启本程序，再刷新页面。';
+      hint.textContent = '没有检测到可用的核显 VAAPI。浏览器直连仍可正常播放；需要服务端转码时会失败，不再自动回退 CPU。要在 FNOS 上启用核显硬解，请让运行本程序的用户或服务能够访问 /dev/dri（加入 video、render 组）。修改权限后重启本程序，再刷新页面。';
     }
     gpuSection.appendChild(hint);
 
@@ -2648,7 +2647,7 @@
     const item = findItem(state.selectedId);
     if (!item || !item.playable) return;
     const quality = els.qualitySelect.value || 'original';
-    const mode = quality === 'original' && !isIsoItem(item) ? 'direct' : 'transcode';
+    const mode = quality === 'original' ? 'direct' : 'transcode';
     const start = await resumeStartFor(item);
     if (!findItem(item.id) || state.selectedId !== item.id) return;
     openPlayer(item, mode, quality, start);
@@ -3761,7 +3760,23 @@
 
   function showPlayerError(player, title, detail) {
     if (state.player !== player || player.errorShown) return;
-    const wasDirect = player.kind === 'direct';
+    const wasDirect = player.kind === 'direct' || (!player.kind && player.mode === 'direct');
+    if (wasDirect && player.item) {
+      let start = playerDisplayTime(player);
+      if (!(start > 0.01)) {
+        start = Number(player.pendingDirectStart)
+          || Number(player.startOffset)
+          || Number(player.retryStart)
+          || 0;
+      }
+      const item = player.item;
+      const quality = defaultTranscodeQuality(item);
+      const queue = player.queue;
+      closePlayer({ restoreFocus: false });
+      openPlayer(item, 'transcode', quality, start, queue);
+      showToast('直连播放不可用，已自动切换转码', 3500);
+      return;
+    }
     player.errorShown = true;
     player.busy = false;
     player.canSeek = false;

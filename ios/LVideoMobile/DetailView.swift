@@ -188,7 +188,7 @@ struct DetailView: View {
                 if let source = item.metadataSource {
                     DetailRow(label: "元数据来源", value: source)
                 }
-                DetailRow(label: "可直连", value: item.canDirectPlay ? "是" : "否")
+                DetailRow(label: "直连兼容", value: item.canDirectPlay ? "是" : "否（失败自动转码）")
             }
             .padding(12)
             .background(Color(UIColor.secondarySystemGroupedBackground))

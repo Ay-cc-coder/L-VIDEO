@@ -7,7 +7,7 @@
 - 影视/动漫/漫画三大分类；WebUI 顶部切换，iOS App 底部 Dock 切换。
 - 视频支持服务端 GPU/CPU 转码、窗口播放、播放记录续播、字幕与字幕记忆、拖动手势微调。
 - iOS 播放窗口改成渐进 EVENT HLS：首个分片就绪即可开始播放，后续分片和下一窗口在后台生成；窗口接近末尾才预取下一段，避免并发转码拖慢首屏；拖动时已生成范围直接跳转，未生成时只重建目标位置窗口。
-- 解码策略：自动转码固定只使用 CPU 核显 VAAPI（Intel/AMD）；NVIDIA（CUDA/NVDEC/NVENC）与 QSV 不再参与检测和转码，普通视频也不再自动回退 CPU。带旋转元数据的视频仍用软件校正方向；显式 `software` 仅保留作排障。服务端会校验首个 HLS 分片的音频和起始时间，避免生成浏览器和 iOS 无法播放的坏流。
+- 解码策略：所有播放默认先尝试原始文件直连；浏览器或 AVPlayer 不支持该封装/编码时自动切回 CPU 核显 VAAPI 转码。自动转码固定只使用 VAAPI（Intel/AMD）；NVIDIA（CUDA/NVDEC/NVENC）与 QSV 不再参与检测和转码，普通视频不再自动回退 CPU。带旋转元数据的视频仍用软件校正方向；显式 `software` 仅保留作排障。服务端会校验首个 HLS 分片的音频和起始时间，避免生成浏览器和 iOS 无法播放的坏流。
 - 三方监控：外部删除种子任务、源文件或库内硬链接任意一处后，下一轮轻量检查会同步清理其余两处；默认每 5 分钟检查，完整映射每 30 分钟或库变化时刷新。
 - 动漫入库：`/media/download/成人动漫`（宿主 `/vol1/1000/media/download/成人动漫`）硬链接到 `/media/cartoon`，保留目录树，只硬链接视频和字幕；预览、测试、废案、无主题片段等自动忽略，旧的测试/预览硬链接会在再次“入库整理”时清理。在 WebUI 点击“入库整理”。
 - 动漫系列：同一文件夹下的多个视频自动识别为一部电视剧，以系列卡片显示（文件夹标题为剧名），点开可查看剧集并从第 1 集连续播放；WebUI 和 iOS 均支持自动播放下一集、全部播完后标记看完。
@@ -92,5 +92,5 @@ GPU 硬解需要当前用户能访问 `/dev/dri`（NVIDIA 还需要驱动与 `/d
 
 - Docker Compose：`docker compose up -d --build`
 - Linux 直接运行：`git pull` 后执行 `./service.sh restart ...`
-- 当前服务版本：`0.19.3`
-- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.1` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。
+- 当前服务版本：`0.19.4`
+- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.2` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。

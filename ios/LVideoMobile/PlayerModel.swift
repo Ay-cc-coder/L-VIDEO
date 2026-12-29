@@ -52,6 +52,8 @@ final class PlayerModel: ObservableObject {
     private var autoPlayOnReady = true
     private var hasStarted = false
     private var stopped = false
+    private var lastLoadRequestedDirect = false
+    private var directFallbackWorkItem: DispatchWorkItem?
     private var lastProgressSaveAt = Date.distantPast
     private var backgroundObserver: NSObjectProtocol?
     private var subtitleRequestSerial = 0
@@ -97,6 +99,7 @@ final class PlayerModel: ObservableObject {
     }
 
     deinit {
+        cancelDirectFallbackTimer()
         cancelPrefetch()
         stopCurrentSession()
         if let observer = timeObserver {
@@ -162,6 +165,7 @@ final class PlayerModel: ObservableObject {
         endFastForward()
         stopped = true
         requestSerial += 1
+        cancelDirectFallbackTimer()
         cancelPrefetch()
         player.pause()
         stopCurrentSession()
@@ -424,7 +428,7 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    private func load(quality: String, start: Double, autoPlay: Bool) {
+    private func load(quality: String, start: Double, autoPlay: Bool, allowDirect: Bool = true) {
         guard !stopped else { return }
         endFastForward()
         requestSerial += 1
@@ -436,6 +440,7 @@ final class PlayerModel: ObservableObject {
         let target = max(0, start)
         displayTime = duration > 0 ? min(target, duration) : target
 
+        cancelDirectFallbackTimer()
         cancelPrefetch()
         stopCurrentSession()
         player.pause()
@@ -446,7 +451,8 @@ final class PlayerModel: ObservableObject {
             self.endObserver = nil
         }
 
-        let direct = quality == "original" && item.canDirectPlay && allowDirectPlay
+        let direct = quality == "original" && allowDirectPlay && allowDirect
+        lastLoadRequestedDirect = direct
         let requestedMode = direct ? "direct" : "transcode"
         client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target, window: 60.0) { [weak self] result in
             guard let self = self else { return }
@@ -460,10 +466,43 @@ final class PlayerModel: ObservableObject {
             case .success(let data):
                 self.apply(data, requestedStart: target, autoPlay: autoPlay)
             case .failure(let error):
+                if direct {
+                    self.load(
+                        quality: self.transcodeQuality(for: self.item),
+                        start: target,
+                        autoPlay: autoPlay,
+                        allowDirect: false
+                    )
+                    return
+                }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private func transcodeQuality(for item: MediaItem) -> String {
+        let height = item.video?.displayHeight ?? item.video?.height ?? 0
+        if height >= 1080 { return "1080" }
+        if height >= 720 { return "720" }
+        return "480"
+    }
+
+    private func fallbackFromDirectFailure() -> Bool {
+        guard lastLoadRequestedDirect, allowDirectPlay, !stopped else { return false }
+        let start = displayTime
+        load(
+            quality: transcodeQuality(for: item),
+            start: start,
+            autoPlay: true,
+            allowDirect: false
+        )
+        return true
+    }
+
+    private func cancelDirectFallbackTimer() {
+        directFallbackWorkItem?.cancel()
+        directFallbackWorkItem = nil
     }
 
     private func apply(_ data: PlaybackResponse, requestedStart: Double, autoPlay: Bool) {
@@ -510,6 +549,19 @@ final class PlayerModel: ObservableObject {
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
+        cancelDirectFallbackTimer()
+        if data.kind == "direct" {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      !self.stopped,
+                      self.isLoading,
+                      self.mode == "direct",
+                      self.lastLoadRequestedDirect else { return }
+                _ = self.fallbackFromDirectFailure()
+            }
+            directFallbackWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+        }
     }
 
     /// AVPlayer 播放到结尾。需要区分“当前窗口结束”和“整集播放结束”：
@@ -585,7 +637,7 @@ final class PlayerModel: ObservableObject {
 
     private func qualityForNextEpisode(_ next: MediaItem) -> String {
         guard quality == "original" else { return quality }
-        if allowDirectPlay && next.canDirectPlay { return "original" }
+        if allowDirectPlay { return "original" }
         let height = next.video?.displayHeight ?? next.video?.height ?? 0
         if height >= 1080 { return "1080" }
         if height >= 720 { return "720" }
@@ -678,6 +730,7 @@ final class PlayerModel: ObservableObject {
         guard currentItem === item else { return }
         switch status {
         case .readyToPlay:
+            cancelDirectFallbackTimer()
             if let seek = pendingSeek {
                 pendingSeek = nil
                 // 初始窗口从 0 生成、应用再 seek 到续播位置；seek 完成前保持 loading，
@@ -699,6 +752,8 @@ final class PlayerModel: ObservableObject {
                 }
             }
         case .failed:
+            cancelDirectFallbackTimer()
+            if fallbackFromDirectFailure() { return }
             isLoading = false
             errorMessage = item.error?.localizedDescription ?? "视频加载失败"
         default:

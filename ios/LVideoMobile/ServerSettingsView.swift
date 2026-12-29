@@ -5,7 +5,7 @@ struct ServerSettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var address: String
     @State private var errorMessage: String?
-    @AppStorage("LVideoAlwaysTranscode") private var alwaysTranscode = true
+    @AppStorage("LVideoAlwaysTranscode") private var alwaysTranscode = false
 
     init(store: LibraryStore) {
         _store = ObservedObject(wrappedValue: store)
