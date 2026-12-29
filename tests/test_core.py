@@ -1727,6 +1727,9 @@ class MediaCategoryTests(unittest.TestCase):
         for relative, expected in cases.items():
             with self.subTest(relative=relative):
                 self.assertEqual(server.video_category(relative), expected)
+        self.assertEqual(server.video_category("妹妹的日常/01.mp4", "/media/cartoon"), "动漫")
+        self.assertEqual(server.video_category("AI短剧/第1集/01.mp4", "/media/cartoon"), "动漫")
+        self.assertEqual(server.video_category("某人/作品/01.mp4", "/media/library"), "影视")
 
 
 class MangaLibraryTests(unittest.TestCase):
@@ -2189,6 +2192,8 @@ class OrganizeHttpApiTests(unittest.TestCase):
 
             app = object.__new__(server.App)
             app._organize_lock = threading.RLock()
+            app._organize_jobs = {}
+            app._organize_jobs_lock = threading.Lock()
             app.anime_organizer = server.AnimeOrganizer(anime_source, anime_target)
             app.manga_organizer = server.MangaOrganizer(manga_source, manga_target)
             app.manga = server.MangaLibrary(manga_target, base / "cache")
@@ -2255,6 +2260,32 @@ class OrganizeHttpApiTests(unittest.TestCase):
                     listing = json.loads(response.read().decode("utf-8"))
                 self.assertEqual(listing["count"], 1)
                 self.assertEqual(listing["items"][0]["title"], "vol1")
+
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        base_url + "/api/organize/anime/start",
+                        data=b"{}",
+                        method="POST",
+                    ),
+                    timeout=10,
+                ) as response:
+                    started = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(started["running"])
+                job_id = started["job_id"]
+                job = None
+                for _ in range(80):
+                    with urllib.request.urlopen(
+                        base_url + f"/api/organize/jobs/{job_id}",
+                        timeout=10,
+                    ) as response:
+                        job = json.loads(response.read().decode("utf-8"))
+                    if not job["running"]:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(job)
+                self.assertFalse(job["running"])
+                self.assertEqual(job["kind"], "anime")
+                self.assertTrue(job["result"]["ok"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

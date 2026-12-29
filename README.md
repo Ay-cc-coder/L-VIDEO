@@ -7,8 +7,8 @@
 - 影视/动漫/漫画三大分类；WebUI 顶部切换，iOS App 底部 Dock 切换。
 - 视频支持服务端 GPU/CPU 转码、VOD 窗口播放、播放记录续播、字幕与字幕记忆、拖动手势微调。
 - 三方监控：外部删除种子任务、源文件或库内硬链接任意一处后，下一轮轻量检查会同步清理其余两处；默认每 5 分钟检查，完整映射每 30 分钟或库变化时刷新。
-- 动漫入库：`/source/download/成人动漫` 硬链接到 `/library/动漫`，保留目录树；在 WebUI 点击“入库整理”。
-- 漫画入库：`/source/download/成人漫画` 中的 ZIP/CBZ 会先硬链接到 `/library/漫画/_archives`，再解压图片页面；PDF 直接链接。支持竖屏上下滑动阅读。
+- 动漫入库：`/media/download/成人动漫`（宿主 `/vol1/1000/media/download/成人动漫`）硬链接到 `/media/cartoon`，保留目录树；在 WebUI 点击“入库整理”。
+- 漫画入库：`/media/download/成人漫画` 中的 ZIP/CBZ 会先硬链接到 `/media/comics/_archives`，再解压图片页面；PDF 直接链接。支持竖屏上下滑动阅读。入库整理在后台运行，关闭窗口不会中断；大型漫画库首次解压可能较久。
 - iOS IPA 发布在 [GitHub Releases](https://github.com/Ay-cc-coder/L-VIDEO/releases)。
 
 ## Docker Compose 安装（推荐）
@@ -27,9 +27,11 @@ docker compose up -d --build
 
 说明：
 
-- `/vol1/1000/media` 作为父目录挂载，L-VIDEO 内 `/source` 只读、`/library` 可写，这是硬链接和源文件校验必需的；不要把这两个目录分别挂载成不同文件系统。
+- `/vol1/1000/media` 挂载为容器内 `/media`（可写），影视库仍挂载为 `/library`；动漫和漫画分别整理到 `/vol1/1000/media/cartoon`、`/vol1/1000/media/comics`。下载源、动漫、漫画必须在同一个 `/media` 挂载内，否则跨挂载点硬链接会失败。
+- 启动时会自动创建 `/vol1/1000/media/cartoon` 和 `/vol1/1000/media/comics`；当前 L-VIDEO 以 `PUID/PGID` 写入媒体父目录，需有权限。
 - 没有 NVIDIA 显卡时在 `.env` 设置 `LVIDEO_NVIDIA_RUNTIME=runc`；Intel/AMD 使用 `/dev/dri`。FNOS 应用商店驱动可改用 `docker-compose.fnos-nvidia.yml`。
 - Compose 里的 MDC 是可选配套服务；`MDC_PASSWORD` 必须设置。
+- 旧的 `LVIDEO_SOURCE_MOUNT=/source` 已不再使用；新版 compose 固定使用 `/media`，无需手动修改 `.env` 中的该变量。
 - 首次启动后等待约 5 分钟建立三方监控基线，再依赖自动删除。
 
 ## Docker 单独安装
@@ -43,9 +45,11 @@ docker build -t l-video:local .
 docker run -d --name lvideo --init --restart unless-stopped \
   -p 18888:18888 \
   -e PUID=1000 -e PGID=1000 \
-  -e LVIDEO_SOURCE_MOUNT=/source \
+  -e LVIDEO_SOURCE_MOUNT=/media \
+  -e LVIDEO_ANIME_ROOT=/media/cartoon \
+  -e LVIDEO_MANGA_ROOT=/media/comics \
   -v /vol1/1000/media/library:/library \
-  -v /vol1/1000/media:/source:ro \
+  -v /vol1/1000/media:/media \
   -v "$PWD/lvideo":/config \
   l-video:local
 ```
@@ -61,6 +65,7 @@ sudo apt-get update
 sudo apt-get install -y python3 ffmpeg poppler-utils
 git clone https://github.com/Ay-cc-coder/L-VIDEO.git
 cd L-VIDEO
+mkdir -p /vol1/1000/media/library /vol1/1000/media/cartoon /vol1/1000/media/comics
 LVIDEO_SOURCE_MOUNT=/vol1/1000/media ./service.sh start \
   --root /vol1/1000/media/library \
   --cache-dir ./lvideo \
@@ -82,5 +87,5 @@ GPU 硬解需要当前用户能访问 `/dev/dri`（NVIDIA 还需要驱动与 `/d
 
 - Docker Compose：`docker compose up -d --build`
 - Linux 直接运行：`git pull` 后执行 `./service.sh restart ...`
-- 当前服务版本：`0.17.0`
-- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.4.0` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。
+- 当前服务版本：`0.18.0`
+- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.4.1` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。

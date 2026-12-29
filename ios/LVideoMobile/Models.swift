@@ -61,7 +61,7 @@ struct MediaItem: Decodable, Identifiable {
         let normalized = (relativePath ?? "").replacingOccurrences(of: "\\", with: "/")
         let parts = normalized.split(separator: "/", omittingEmptySubsequences: true)
         guard let first = parts.first, parts.count > 1 else { return "未分类" }
-        if (mediaCategory == "动漫" || first == "动漫"), parts.count > 2 {
+        if first == "动漫", parts.count > 2 {
             return String(parts[1])
         }
         return String(first)

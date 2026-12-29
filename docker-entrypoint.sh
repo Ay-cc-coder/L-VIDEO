@@ -100,6 +100,12 @@ install_host_nvidia_libs
 mkdir -p /config
 chown -R "$PUID:$PGID" /config /app
 
+# 动漫/漫画目标目录与影视库分开；父目录 /media 是同一个挂载，硬链接才能成功。
+if [ -d /media ]; then
+    mkdir -p /media/cartoon /media/comics 2>/dev/null || true
+    chown "$PUID:$PGID" /media/cartoon /media/comics 2>/dev/null || true
+fi
+
 echo "L-VIDEO: 运行用户 ${RUN_USER} (${PUID}:${PGID})，附加组 $(id -G "$RUN_USER")"
 # 注意：gosu 使用显式 UID:GID 时不会加载 /etc/group 里的附加组；
 # 必须传用户名，video/render 等设备组才会进入进程。

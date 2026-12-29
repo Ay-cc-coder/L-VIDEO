@@ -17,9 +17,11 @@ name: lvideo-mdc
 # MDC 必须挂载整个父目录 /vol1/1000/media -> /media，才能在 /media/library 内做硬链接；
 # 如果把源目录和目标目录分别挂载成两个不同 bind mount，跨挂载点硬链接会报 EXDEV。
 # 请确认 MDC 里的硬链接输出目录配置为 /media/library；如果不是，请同步修改 LIBRARY_DIR。
-# L-VIDEO 挂载 /vol1/1000/media/library 并允许删除本地视频文件；
-# 不挂载 MDC 源目录；删除后会清理因此变空的文件夹。
-# 删除只作用于 /library 挂载点；MDC 源目录中的硬链接源文件不受影响。
+# L-VIDEO 需要以同一个挂载看到父目录（下载源、动漫、漫画和影视库）：
+#   /vol1/1000/media -> /media（可写）
+#   /vol1/1000/media/library -> /library（可写，影视库）
+# 动漫整理到 /media/cartoon，漫画整理到 /media/comics；父目录必须是单个挂载，
+# 否则跨挂载点硬链接会失败。
 
 services:
   lvideo:
@@ -48,10 +50,11 @@ services:
     volumes:
       # 存海报缓存、HLS 临时分片和播放记录 playback.json；删除会丢失播放记录。
       - "${LVIDEO_CONFIG_DIR:-./lvideo}:/config"
-      # 可写挂载 MDC 的硬链接输出目录；详情页删除需要可写权限。
+      # 影视库：MDC 的硬链接输出目录；可写以支持删除。
       - "${LIBRARY_DIR:-/vol1/1000/media/library}:/library"
-      # 只读挂载 MDC 源目录，用于校验硬链接对应的源文件 inode；删除由下载器 API 执行。
-      - "${MEDIA_PARENT:-/vol1/1000/media}:${LVIDEO_SOURCE_MOUNT:-/source}:ro"
+      # 媒体父目录（下载源、动漫、漫画、影视库）。必须是同一个 rw 挂载，
+      # 这样动漫/漫画整理才能创建硬链接；/source 不再单独只读挂载。
+      - "${MEDIA_PARENT:-/vol1/1000/media}:/media"
     environment:
       TZ: Asia/Shanghai
       # 容器内以该用户运行，/config 会自动 chown。
@@ -78,7 +81,10 @@ services:
       LVIDEO_MDC_URL: "${LVIDEO_MDC_URL:-http://host.docker.internal:9208}"
       LVIDEO_MDC_USERNAME: "${MDC_USERNAME:-admin}"
       LVIDEO_MDC_PASSWORD: "${MDC_PASSWORD:-}"
-      LVIDEO_SOURCE_MOUNT: "${LVIDEO_SOURCE_MOUNT:-/source}"
+      # 下载源、影视/动漫/漫画的父目录；三者必须在同一个挂载内才能做硬链接。
+      LVIDEO_SOURCE_MOUNT: "/media"
+      LVIDEO_ANIME_ROOT: "/media/cartoon"
+      LVIDEO_MANGA_ROOT: "/media/comics"
       # NVIDIA 硬解：需要宿主机安装并配置 nvidia-container-toolkit。
       NVIDIA_VISIBLE_DEVICES: "${LVIDEO_NVIDIA_VISIBLE_DEVICES:-all}"
       NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"

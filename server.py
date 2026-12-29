@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.17.0"
+APP_VERSION = "0.18.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -71,6 +71,8 @@ IMAGE_PRIORITY = {".jpg": 0, ".jpeg": 1, ".png": 2, ".webp": 3, ".avif": 4, ".bm
 # 「漫画」目录由独立的 MangaLibrary 处理，不参与视频扫描。
 ANIME_DIR_NAME = "动漫"
 MANGA_DIR_NAME = "漫画"
+ANIME_ROOT_NAME = "cartoon"
+MANGA_ROOT_NAME = "comics"
 VIDEO_CATEGORY_ANIME = "动漫"
 VIDEO_CATEGORY_VIDEO = "影视"
 
@@ -261,6 +263,8 @@ class Config:
     mdc_username: str = ""
     mdc_password: str = ""
     source_mount: str = "/source"
+    anime_root: Optional[str] = None
+    manga_root: Optional[str] = None
 
 
 @dataclass
@@ -378,11 +382,17 @@ def _natural_path_key(value: str) -> tuple:
     return tuple(_natural_key(part) for part in PurePosixPath(text).parts)
 
 
-def video_category(relative_path: str) -> str:
-    """按媒体库内相对路径判断视频分类：第一级目录为「动漫」时归为动漫。"""
+def video_category(relative_path: str, root_path: Optional[str] = None) -> str:
+    """判断视频分类：独立动漫根目录或旧版 library/动漫 归为动漫。"""
     text = str(relative_path or "").replace("\\", "/").strip("/")
     first = text.split("/", 1)[0] if text else ""
-    return VIDEO_CATEGORY_ANIME if first == ANIME_DIR_NAME else VIDEO_CATEGORY_VIDEO
+    if first == ANIME_DIR_NAME:
+        return VIDEO_CATEGORY_ANIME
+    if root_path:
+        root_name = Path(str(root_path)).name.lower()
+        if root_name in (ANIME_ROOT_NAME, "anime"):
+            return VIDEO_CATEGORY_ANIME
+    return VIDEO_CATEGORY_VIDEO
 
 
 def _safe_filename_part(value: str, fallback: str = "page", limit: int = 80) -> str:
@@ -3212,7 +3222,7 @@ class Library:
             "filename": filename,
             "path": video_path,
             "relative_path": os.path.relpath(video_path, str(root)),
-            "category": video_category(os.path.relpath(video_path, str(root))),
+            "category": video_category(os.path.relpath(video_path, str(root)), str(root)),
             "root": str(root),
             "title": parsed.get("title") or Path(filename).stem,
             "original_title": None,
@@ -3467,7 +3477,7 @@ class Library:
             "filename": filename,
             "path": video_path,
             "relative_path": os.path.relpath(video_path, str(root)),
-            "category": video_category(os.path.relpath(video_path, str(root))),
+            "category": video_category(os.path.relpath(video_path, str(root)), str(root)),
             "root": str(root),
             "title": title,
             "original_title": original_title,
@@ -3540,7 +3550,7 @@ def _ensure_target_directory(root: Path, directory: Path) -> None:
 
 
 class MangaLibrary:
-    """扫描 /library/漫画：直接包含图片的目录（图片章节）与 PDF 文件。"""
+    """扫描 /media/comics：直接包含图片的目录（图片章节）与 PDF 文件。"""
 
     def __init__(
         self,
@@ -3870,7 +3880,7 @@ class MangaLibrary:
 
 
 class AnimeOrganizer:
-    """把 /source/download/成人动漫 硬链接到 /library/动漫，保留相对目录树。"""
+    """把 /media/download/成人动漫 硬链接到 /media/cartoon，保留相对目录树。"""
 
     def __init__(self, source: Path, target: Path) -> None:
         self.source = Path(source)
@@ -4009,7 +4019,7 @@ class AnimeOrganizer:
 
 
 class MangaOrganizer:
-    """把 /source/download/成人漫画 整理到 /library/漫画。"""
+    """把 /media/download/成人漫画 整理到 /media/comics。"""
 
     def __init__(self, source: Path, target: Path) -> None:
         self.source = Path(source)
@@ -5304,8 +5314,15 @@ class App:
         self.hardware = HardwareDetector(self.ffmpeg, self.cache_dir)
         self.hardware.detect()
         self.broker = EventBroker()
+        self.source_root = Path(config.source_mount or "/source")
+        self.library_root = Path(config.roots[0]) if config.roots else self.source_root
+        self.anime_root = Path(config.anime_root or (self.source_root / ANIME_ROOT_NAME))
+        self.manga_root = Path(config.manga_root or (self.source_root / MANGA_ROOT_NAME))
+        library_roots = list(config.roots)
+        if self.anime_root not in library_roots:
+            library_roots.append(self.anime_root)
         self.library = Library(
-            roots=config.roots,
+            roots=library_roots,
             cache_dir=self.cache_dir,
             nfo_reader=self.reader,
             ffprobe=self.ffprobe,
@@ -5327,18 +5344,18 @@ class App:
         self._poster_locks: dict[str, threading.Lock] = {}
         self._poster_locks_guard = threading.Lock()
         self._subtitle_cache_dir = self.cache_dir / "subtitles"
-        self.source_root = Path(config.source_mount or "/source")
-        self.library_root = Path(config.roots[0]) if config.roots else self.source_root
-        self.manga = MangaLibrary(self.library_root / MANGA_DIR_NAME, self.cache_dir)
+        self.manga = MangaLibrary(self.manga_root, self.cache_dir)
         self.anime_organizer = AnimeOrganizer(
             self.source_root / SOURCE_DOWNLOAD_DIR_NAME / ANIME_SOURCE_NAME,
-            self.library_root / ANIME_DIR_NAME,
+            self.anime_root,
         )
         self.manga_organizer = MangaOrganizer(
             self.source_root / SOURCE_DOWNLOAD_DIR_NAME / MANGA_SOURCE_NAME,
-            self.library_root / MANGA_DIR_NAME,
+            self.manga_root,
         )
         self._organize_lock = threading.RLock()
+        self._organize_jobs: dict[str, dict[str, Any]] = {}
+        self._organize_jobs_lock = threading.Lock()
         self._settings_lock = threading.RLock()
         defaults = RuntimeSettings(
             delete_source=bool(config.delete_source),
@@ -6819,6 +6836,71 @@ class App:
                 self.manga.invalidate()
         return result
 
+    def start_organize_job(self, kind: str) -> dict[str, Any]:
+        if kind not in ("anime", "manga"):
+            raise ApiError(400, "不支持的整理类型")
+        with self._organize_jobs_lock:
+            for existing in self._organize_jobs.values():
+                if existing.get("running"):
+                    raise ApiError(409, "已有入库整理任务进行中，请等待或关闭窗口后稍后再试")
+            # 只保留最近的少量任务，避免长驻进程累积。
+            if len(self._organize_jobs) >= 20:
+                finished = sorted(
+                    (job for job in self._organize_jobs.values() if not job.get("running")),
+                    key=lambda job: float(job.get("started_at") or 0),
+                )
+                for job in finished[:max(0, len(self._organize_jobs) - 19)]:
+                    self._organize_jobs.pop(str(job.get("id")), None)
+            job_id = secrets.token_hex(8)
+            job = {
+                "id": job_id,
+                "kind": kind,
+                "running": True,
+                "started_at": _now(),
+                "finished_at": None,
+                "result": None,
+                "error": None,
+            }
+            self._organize_jobs[job_id] = job
+
+        def worker() -> None:
+            result: Optional[dict[str, Any]] = None
+            error: Optional[dict[str, Any]] = None
+            try:
+                if kind == "anime":
+                    result = self.organize_anime_execute()
+                else:
+                    result = self.organize_manga_execute()
+            except ApiError as exc:
+                error = {"status": int(exc.status), "message": exc.message}
+            except Exception as exc:
+                _log("入库整理后台任务异常：\n" + traceback.format_exc())
+                error = {"status": 500, "message": str(exc) or "整理失败"}
+            finally:
+                with self._organize_jobs_lock:
+                    job["running"] = False
+                    job["finished_at"] = _now()
+                    job["result"] = result
+                    job["error"] = error
+
+        threading.Thread(target=worker, name=f"lvideo-organize-{kind}", daemon=True).start()
+        return {"ok": True, "kind": kind, "job_id": job_id, "running": True}
+
+    def organize_job(self, job_id: str) -> dict[str, Any]:
+        with self._organize_jobs_lock:
+            job = self._organize_jobs.get(str(job_id))
+            if not job:
+                raise ApiError(404, "整理任务不存在")
+            return {
+                "id": job["id"],
+                "kind": job["kind"],
+                "running": bool(job["running"]),
+                "started_at": job.get("started_at"),
+                "finished_at": job.get("finished_at"),
+                "result": job.get("result"),
+                "error": job.get("error"),
+            }
+
     def subtitle_vtt(self, item: dict[str, Any], track_id: str) -> str:
         tracks = item.get("subtitles") or []
         track = next((entry for entry in tracks if entry.get("id") == track_id), None)
@@ -7265,6 +7347,10 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             self._send_json(200, app.manga_detail(match.group(1)))
             return
+        match = re.fullmatch(r"/api/organize/jobs/([0-9a-f]{8,32})", path)
+        if match:
+            self._send_json(200, app.organize_job(match.group(1)))
+            return
         if path == "/api/organize/anime":
             self._send_json(200, app.organize_anime_preview())
             return
@@ -7406,6 +7492,12 @@ class Handler(BaseHTTPRequestHandler):
             except RuntimeError as exc:
                 raise ApiError(503, str(exc))
             self._send_json(200, snapshot)
+            return
+        if path == "/api/organize/anime/start":
+            self._send_json(200, app.start_organize_job("anime"))
+            return
+        if path == "/api/organize/manga/start":
+            self._send_json(200, app.start_organize_job("manga"))
             return
         if path == "/api/organize/anime":
             self._send_json(200, app.organize_anime_execute())
@@ -7697,6 +7789,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     mdc_username = (os.environ.get("LVIDEO_MDC_USERNAME") or "").strip()
     mdc_password = os.environ.get("LVIDEO_MDC_PASSWORD") or ""
     source_mount = (os.environ.get("LVIDEO_SOURCE_MOUNT") or "/source").strip() or "/source"
+    anime_root = (
+        os.environ.get("LVIDEO_ANIME_ROOT")
+        or os.path.join(source_mount, ANIME_ROOT_NAME)
+    ).strip()
+    manga_root = (
+        os.environ.get("LVIDEO_MANGA_ROOT")
+        or os.path.join(source_mount, MANGA_ROOT_NAME)
+    ).strip()
     config = Config(
         roots=roots,
         cache_dir=cache_dir,
@@ -7720,10 +7820,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         mdc_username=mdc_username,
         mdc_password=mdc_password,
         source_mount=source_mount,
+        anime_root=anime_root,
+        manga_root=manga_root,
     )
 
     _log(f"{APP_NAME} v{APP_VERSION}")
     _log(f"媒体目录：{', '.join(str(root) for root in roots)}")
+    _log(f"动漫目录：{anime_root}")
+    _log(f"漫画目录：{manga_root}")
     _log(f"缓存目录：{cache_dir}")
     if update_token:
         _log(f"代码更新：已启用（{update_repo}@{update_ref}）")

@@ -852,10 +852,14 @@
       tab.classList.toggle('is-active', active);
       tab.setAttribute('aria-selected', active ? 'true' : 'false');
     }
-    const target = state.organizeKind === 'anime' ? '/library/动漫' : '/library/漫画';
-    const source = state.organizeKind === 'anime'
-      ? '/source/download/成人动漫'
-      : '/source/download/成人漫画';
+    const preview = state.organizePreview
+      && state.organizePreview.kind === state.organizeKind
+      ? state.organizePreview
+      : null;
+    const target = (preview && preview.target)
+      || (state.organizeKind === 'anime' ? '/media/cartoon' : '/media/comics');
+    const source = (preview && preview.source)
+      || (state.organizeKind === 'anime' ? '/media/download/成人动漫' : '/media/download/成人漫画');
     clearNode(els.organizeSource);
     els.organizeSource.append(
       document.createTextNode('来源 '),
@@ -889,6 +893,7 @@
 
   function renderOrganizePreview(data) {
     if (!data) return;
+    updateOrganizeTabs();
     const available = data.available !== false;
     const summary = data.summary || {};
     if (!available) {
@@ -960,6 +965,24 @@
     }
   }
 
+  async function applyOrganizeResult(kind, data) {
+    if (kind === 'anime') {
+      els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+    } else {
+      els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，解压 ${data.extracted || 0} 页，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+    }
+    const errors = data.errors || [];
+    if (errors.length) {
+      els.organizeStatus.textContent += ` 失败 ${errors.length} 项：${errors.slice(0, 3).join('；')}`;
+      els.organizeStatus.classList.add('is-error');
+    }
+    if (kind === 'anime') {
+      await loadLibrary({ silent: true });
+    } else {
+      await loadManga({ force: true });
+    }
+  }
+
   async function runOrganize() {
     if (state.organizeBusy) return;
     const kind = state.organizeKind;
@@ -971,32 +994,38 @@
     state.organizeBusy = true;
     els.organizeRun.disabled = true;
     els.organizePreview.disabled = true;
-    els.organizeStatus.textContent = kind === 'anime' ? '正在建立动漫硬链接…' : '正在解压漫画…';
+    els.organizeStatus.textContent = kind === 'anime' ? '正在建立动漫硬链接…' : '正在后台解压漫画…可关闭窗口，任务会继续运行。';
     els.organizeStatus.classList.remove('is-error');
     state.organizeRequest += 1;
     const request = state.organizeRequest;
     try {
-      const data = await api(`/api/organize/${kind}`, {
+      const job = await api(`/api/organize/${kind}/start`, {
         method: 'POST',
         body: {},
-        timeoutMs: 1800000,
+        timeoutMs: 30000,
       });
       if (request !== state.organizeRequest) return;
-      if (kind === 'anime') {
-        els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
-      } else {
-        els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，解压 ${data.extracted || 0} 页，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+      if (!job || !job.job_id) throw new Error('服务器没有返回整理任务');
+      let finished = null;
+      for (;;) {
+        await wait(1200);
+        if (request !== state.organizeRequest) return;
+        const status = await api(`/api/organize/jobs/${encodeURIComponent(job.job_id)}`, {
+          timeoutMs: 15000,
+        });
+        if (request !== state.organizeRequest) return;
+        if (!status.running) {
+          finished = status;
+          break;
+        }
+        els.organizeStatus.textContent = kind === 'anime'
+          ? '正在后台建立动漫硬链接…可关闭窗口，任务会继续运行。'
+          : '正在后台解压漫画…（首次漫画页数较多时可能较久，可关闭窗口，任务会继续运行）';
       }
-      const errors = data.errors || [];
-      if (errors.length) {
-        els.organizeStatus.textContent += ` 失败 ${errors.length} 项：${errors.slice(0, 3).join('；')}`;
-        els.organizeStatus.classList.add('is-error');
+      if (finished.error) {
+        throw new Error(finished.error.message || '整理失败');
       }
-      if (kind === 'anime') {
-        await loadLibrary({ silent: true });
-      } else {
-        await loadManga({ force: true });
-      }
+      await applyOrganizeResult(kind, finished.result || {});
     } catch (error) {
       if (request !== state.organizeRequest) return;
       els.organizeStatus.textContent = (error && error.message) || '整理失败';
