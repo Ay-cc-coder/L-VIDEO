@@ -561,6 +561,87 @@ class CommandBuilderTests(unittest.TestCase):
             finally:
                 manager.shutdown()
 
+    def test_anime_episode_order_places_decimals_after_base(self) -> None:
+        names = [
+            "1.5-IF线、妹妹留学.mp4",
+            "1.5、妹妹的日常-小裤裤.mp4",
+            "1、妹妹的日常.mp4",
+            "2.5-IF线、山炮学长.mp4",
+            "2、妹妹写小说.mp4",
+            "10、大学前的浪漫暑假.mp4",
+            "11.5、EXTRA-卿卿怒骂黄毛一分钟.mp4",
+            "11、妹妹大学篇-开学的烦恼（上）.mp4",
+            "4.5、妹妹看医生-起床了2.mp4",
+            "4、妹妹看医生（超长篇）.mp4",
+        ]
+        ordered = sorted(names, key=server.anime_episode_sort_key)
+        self.assertEqual(
+            ordered,
+            [
+                "1、妹妹的日常.mp4",
+                "1.5-IF线、妹妹留学.mp4",
+                "1.5、妹妹的日常-小裤裤.mp4",
+                "2、妹妹写小说.mp4",
+                "2.5-IF线、山炮学长.mp4",
+                "4、妹妹看医生（超长篇）.mp4",
+                "4.5、妹妹看医生-起床了2.mp4",
+                "10、大学前的浪漫暑假.mp4",
+                "11、妹妹大学篇-开学的烦恼（上）.mp4",
+                "11.5、EXTRA-卿卿怒骂黄毛一分钟.mp4",
+            ],
+        )
+
+    def test_hardware_detection_only_uses_integrated_graphics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            detector = server.HardwareDetector(FFMPEG or "ffmpeg", cache)
+            probe = cache / "probe.mp4"
+            probe.write_bytes(b"x")
+            calls: list[str] = []
+            detector._ensure_probe_clip = lambda: probe  # type: ignore[method-assign]
+            detector._detect_nvidia = lambda value: calls.append("nvidia")  # type: ignore[method-assign]
+            detector._detect_vaapi = lambda value: calls.append("vaapi")  # type: ignore[method-assign]
+            detector._detect_qsv = lambda value: calls.append("qsv")  # type: ignore[method-assign]
+            detector.detect()
+            self.assertEqual(calls, ["vaapi"])
+
+    def test_normal_video_does_not_auto_fallback_to_cpu(self) -> None:
+        class FakeHardware:
+            def __init__(self) -> None:
+                self.methods = [
+                    server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128"),
+                ]
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(None, cache, FakeHardware())
+
+            def fail(item, method, quality, label, start=0.0, vod=False, window=None):
+                raise server.PlaybackError("VAAPI 失败")
+
+            manager._start_hls = fail  # type: ignore[method-assign]
+            item = {
+                "id": "test-item",
+                "path": str(cache / "input.mp4"),
+                "direct_playable": False,
+                "media": {
+                    "duration": 60,
+                    "video": {"width": 1920, "height": 1080, "fps": 24.0, "index": 0},
+                    "audio": {"index": 1},
+                },
+            }
+            try:
+                with self.assertRaises(server.PlaybackError):
+                    manager.play(item, mode="transcode", quality="1080")
+                with self.assertRaises(server.PlaybackError):
+                    manager.play(item, mode="auto", quality="1080")
+                # 显式 software 请求仍然保留，供排障/特殊文件使用。
+                with self.assertRaises(server.PlaybackError) as ctx:
+                    manager.play(item, mode="software", quality="1080")
+                self.assertIn("VAAPI 失败", str(ctx.exception))
+            finally:
+                manager.shutdown()
+
     def test_cuda_retries_once_before_other_hardware(self) -> None:
         cuda = server.TranscodeMethod("cuda", "CUDA", "CUDA", "CUDA", "0")
         vaapi = server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128")
@@ -612,7 +693,7 @@ class CommandBuilderTests(unittest.TestCase):
                 self.assertEqual(calls, ["cuda", "cuda_sw", "nvenc", "cuda", "vaapi"])
                 self.assertEqual(response["method"], "vaapi")
                 self.assertTrue(response["fallback"])
-                self.assertIn("NVIDIA 硬解路径启动失败", response["note"])
+                self.assertIn("核显硬解启动失败", response["note"])
             finally:
                 manager.shutdown()
 

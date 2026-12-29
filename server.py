@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.1"
+APP_VERSION = "0.19.2"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -412,6 +412,21 @@ def _natural_path_key(value: str) -> tuple:
     return tuple(_natural_key(part) for part in PurePosixPath(text).parts)
 
 
+_ANIME_EPISODE_RE = re.compile(r"^\s*(\d+)(?:\.(\d+))?")
+
+
+def anime_episode_sort_key(value: str) -> tuple:
+    """动漫剧集排序：1.5、1.10 等小数集数排在 1 之后、2 之前。"""
+    stem = PurePosixPath(str(value or "").replace("\\", "/")).stem
+    match = _ANIME_EPISODE_RE.match(stem)
+    if not match:
+        return (1, 0, 0.0, _natural_key(stem))
+    major = int(match.group(1))
+    minor_text = match.group(2) or ""
+    minor = int(minor_text) / (10 ** len(minor_text)) if minor_text else 0.0
+    return (0, major, minor, _natural_key(stem))
+
+
 def anime_relative_path(relative_path: str, root_path: Optional[str] = None) -> Optional[str]:
     """返回视频在动漫根内的相对路径；不是动漫条目时返回 None。
 
@@ -473,7 +488,12 @@ def apply_anime_series_metadata(items: list[dict[str, Any]]) -> None:
         ).hexdigest()[:16]
         grouped.setdefault((series_key, series_path), []).append((relative, item))
     for (series_key, series_path), entries in grouped.items():
-        entries.sort(key=lambda entry: _natural_path_key(entry[0]))
+        entries.sort(
+            key=lambda entry: (
+                anime_episode_sort_key(entry[0]),
+                _natural_path_key(entry[0]),
+            )
+        )
         series_count = len(entries)
         series_title = (
             PurePosixPath(series_path).name if series_path else ANIME_SERIES_FALLBACK_TITLE
@@ -1627,9 +1647,9 @@ class HardwareDetector:
         if not probe:
             return self
 
-        self._detect_nvidia(probe)
+        # 当前播放策略固定只使用 CPU 核显（VAAPI）。NVIDIA 与 QSV 不参与检测和
+        # 转码，避免同一视频被路由到其他解码器后出现卡顿或速度异常。
         self._detect_vaapi(probe)
-        self._detect_qsv(probe)
         return self
 
     def _ensure_probe_clip(self) -> Optional[Path]:
@@ -2279,7 +2299,7 @@ class PlaybackManager:
             if method.id == "cpu":
                 response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
             elif method.id not in NVIDIA_METHOD_IDS:
-                response["note"] = "NVIDIA 硬解路径启动失败，已尝试其他显卡/编码路径。"
+                response["note"] = "核显硬解启动失败，已尝试其他路径。"
         return response
 
     def _play_vod(
@@ -2301,7 +2321,10 @@ class PlaybackManager:
             candidates = [CPU_METHOD]
         else:
             candidates = self._retry_methods(hardware_methods)
-            candidates.append(CPU_METHOD)
+            # 旋转视频必须用软件校正方向，保留这个窄例外；普通视频不再自动
+            # 回退 CPU，避免出现用户可见的慢速/卡顿播放。
+            if rotation and not hardware_methods:
+                candidates.append(CPU_METHOD)
 
         failures: list[str] = []
         # 原生端始终使用有限 VOD 窗口。整段直通复用会一次性读取并写出整个大文件，
@@ -2378,16 +2401,16 @@ class PlaybackManager:
             attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
         elif mode == "transcode":
             attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
-            attempts.append(("hls", CPU_METHOD))
+            if rotation and not hardware_methods:
+                attempts.append(("hls", CPU_METHOD))
         else:
             if hardware_methods:
                 attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
                 if direct_ok:
                     attempts.append(("direct", None))
-                attempts.append(("hls", CPU_METHOD))
             elif direct_ok:
                 attempts.append(("direct", None))
-            else:
+            elif rotation:
                 attempts.append(("hls", CPU_METHOD))
 
         failures: list[str] = []
@@ -2422,7 +2445,7 @@ class PlaybackManager:
                 if method.id == "cpu":
                     response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
                 elif method.id not in NVIDIA_METHOD_IDS:
-                    response["note"] = "NVIDIA 硬解路径启动失败，已尝试其他显卡/编码路径。"
+                    response["note"] = "核显硬解启动失败，已尝试其他路径。"
             return response
         if failures:
             raise PlaybackError("无法开始播放：" + failures[-1])
