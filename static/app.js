@@ -2711,6 +2711,8 @@
 
   function badgeForMethod(method) {
     if (method === 'cuda') return 'NVIDIA 硬解';
+    if (method === 'cuda_sw') return 'NVIDIA NVDEC';
+    if (method === 'nvenc') return 'NVIDIA NVENC';
     if (method === 'vaapi') return 'VAAPI 硬解';
     if (method === 'qsv') return 'QSV 硬解';
     if (method === 'cpu') return '软件转码';

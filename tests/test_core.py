@@ -475,12 +475,16 @@ class CommandBuilderTests(unittest.TestCase):
             }
             methods = {
                 "cuda": server.TranscodeMethod("cuda", "CUDA", "CUDA", "CUDA", "0"),
+                "cuda_sw": server.CUDA_SW_METHOD,
+                "nvenc": server.NVENC_METHOD,
                 "vaapi": server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128"),
                 "qsv": server.TranscodeMethod("qsv", "QSV", "QSV", "QSV", "/dev/dri/renderD128"),
                 "cpu": server.CPU_METHOD,
             }
             expected = {
                 "cuda": ("scale_cuda=w=1920:h=1080:format=nv12", "h264_nvenc"),
+                "cuda_sw": ("scale=1920:1080:flags=bicubic,format=yuv420p", "h264_nvenc"),
+                "nvenc": ("scale=1920:1080:flags=bicubic,format=yuv420p", "h264_nvenc"),
                 "vaapi": ("scale_vaapi=w=1920:h=1080:format=nv12", "h264_vaapi"),
                 "qsv": ("scale_qsv=w=1920:h=1080:format=nv12", "h264_qsv"),
                 "cpu": ("scale=1920:1080:flags=bicubic,format=yuv420p", "libx264"),
@@ -496,14 +500,22 @@ class CommandBuilderTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("-muxdelay") + 1], "0")
                     self.assertIn("-muxpreload", cmd)
                     self.assertEqual(cmd[cmd.index("-muxpreload") + 1], "0")
-                    if name == "cuda":
-                        self.assertIn("-extra_hw_frames", cmd)
-                        self.assertEqual(cmd[cmd.index("-extra_hw_frames") + 1], "8")
-                        self.assertLess(cmd.index("-extra_hw_frames"), cmd.index("-i"))
-                    else:
-                        self.assertNotIn("-extra_hw_frames", cmd)
+                    self.assertNotIn("-extra_hw_frames", cmd)
+                    if name in ("cuda", "cuda_sw"):
+                        self.assertIn("-hwaccel", cmd)
+                        self.assertLess(cmd.index("-hwaccel"), cmd.index("-i"))
+                    elif name in ("nvenc", "cpu"):
+                        self.assertNotIn("-hwaccel", cmd)
                 cuda_cmd, *_ = manager._build_command(item, methods["cuda"], "720", cache / "out")
                 self.assertIn("scale_cuda=w=1280:h=720:format=nv12", cuda_cmd)
+                self.assertIn("-hwaccel_output_format", cuda_cmd)
+                cuda_sw_cmd, *_ = manager._build_command(item, methods["cuda_sw"], "720", cache / "out")
+                self.assertIn("-hwaccel", cuda_sw_cmd)
+                self.assertNotIn("-hwaccel_output_format", cuda_sw_cmd)
+                self.assertIn("h264_nvenc", cuda_sw_cmd)
+                nvenc_cmd, *_ = manager._build_command(item, methods["nvenc"], "720", cache / "out")
+                self.assertNotIn("-hwaccel", nvenc_cmd)
+                self.assertIn("h264_nvenc", nvenc_cmd)
 
                 seek_cmd, *_ = manager._build_command(
                     item, server.CPU_METHOD, "480", cache / "out", 12.5
@@ -554,7 +566,10 @@ class CommandBuilderTests(unittest.TestCase):
         vaapi = server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128")
         qsv = server.TranscodeMethod("qsv", "QSV", "QSV", "QSV", "/dev/dri/renderD128")
         expanded = server.PlaybackManager._retry_methods([cuda, vaapi, qsv])
-        self.assertEqual([method.id for method in expanded], ["cuda", "cuda", "vaapi", "qsv"])
+        self.assertEqual(
+            [method.id for method in expanded],
+            ["cuda", "cuda_sw", "nvenc", "cuda", "vaapi", "qsv"],
+        )
         self.assertEqual(
             [method.id for method in server.PlaybackManager._retry_methods([vaapi])],
             ["vaapi"],
@@ -574,8 +589,8 @@ class CommandBuilderTests(unittest.TestCase):
 
             def fake_start(item, method, quality, label, start=0.0, vod=False, window=None):
                 calls.append(method.id)
-                if method.id == "cuda":
-                    raise server.PlaybackError("CUDA 启动失败")
+                if method.id in server.NVIDIA_METHOD_IDS:
+                    raise server.PlaybackError("NVIDIA 启动失败")
                 return FakeSession()
 
             manager._start_hls = fake_start  # type: ignore[method-assign]
@@ -594,9 +609,103 @@ class CommandBuilderTests(unittest.TestCase):
             }
             try:
                 response = manager.play(item, mode="auto", quality="1080", start=0)
-                self.assertEqual(calls, ["cuda", "cuda", "vaapi"])
+                self.assertEqual(calls, ["cuda", "cuda_sw", "nvenc", "cuda", "vaapi"])
                 self.assertEqual(response["method"], "vaapi")
                 self.assertTrue(response["fallback"])
+                self.assertIn("NVIDIA 硬解路径启动失败", response["note"])
+            finally:
+                manager.shutdown()
+
+
+class NvidiaFallbackTests(unittest.TestCase):
+    def test_nvenc_fallback_does_not_warn_about_other_gpu(self) -> None:
+        class FakeHardware:
+            def __init__(self) -> None:
+                self.methods = [
+                    server.TranscodeMethod("cuda", "CUDA", "CUDA", "CUDA", "0"),
+                    server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128"),
+                ]
+
+        class FakeSession:
+            token = "nvenc-session"
+            start = 0.0
+            dimensions = "1920x1080"
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(None, cache, FakeHardware())
+            calls: list[str] = []
+
+            def fake_start(item, method, quality, label, start=0.0, vod=False, window=None):
+                calls.append(method.id)
+                if method.id in ("cuda", "cuda_sw"):
+                    raise server.PlaybackError("NVDEC 校验失败")
+                return FakeSession()
+
+            manager._start_hls = fake_start  # type: ignore[method-assign]
+            item = {
+                "id": "test-item",
+                "path": str(cache / "input.mp4"),
+                "direct_playable": False,
+                "media": {
+                    "duration": 60,
+                    "video": {"width": 1920, "height": 1080, "fps": 24.0, "index": 0},
+                    "audio": {"index": 1},
+                },
+            }
+            try:
+                response = manager.play(item, mode="transcode", quality="1080")
+                self.assertEqual(calls, ["cuda", "cuda_sw", "nvenc"])
+                self.assertEqual(response["method"], "nvenc")
+                self.assertTrue(response["fallback"])
+                self.assertIsNone(response["note"])
+            finally:
+                manager.shutdown()
+
+
+class HlsHealthTests(unittest.TestCase):
+    @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg / ffprobe")
+    def test_health_rejects_offset_or_audio_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(
+                FFMPEG, cache, server.HardwareDetector(None, cache), ffprobe=FFPROBE
+            )
+            try:
+                good_dir = cache / "good"
+                no_audio_dir = cache / "no_audio"
+                offset_dir = cache / "offset"
+                good_dir.mkdir()
+                no_audio_dir.mkdir()
+                offset_dir.mkdir()
+                base = [
+                    FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", "-f", "mpegts",
+                ]
+                subprocess.run(base + [str(good_dir / "seg_00000.ts")], check=True)
+                subprocess.run(
+                    base[:2] + ["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1"]
+                    + ["-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                       "-f", "mpegts", str(no_audio_dir / "seg_00000.ts")],
+                    check=True,
+                )
+                subprocess.run(
+                    base + ["-output_ts_offset", "100.2", str(offset_dir / "seg_00000.ts")],
+                    check=True,
+                )
+
+                self.assertIsNone(manager._hls_health_error(good_dir, expect_audio=True))
+                self.assertIn(
+                    "没有音频",
+                    manager._hls_health_error(no_audio_dir, expect_audio=True) or "",
+                )
+                self.assertIn(
+                    "时间戳异常",
+                    manager._hls_health_error(offset_dir, expect_audio=True) or "",
+                )
             finally:
                 manager.shutdown()
 

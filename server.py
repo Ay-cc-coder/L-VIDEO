@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.0"
+APP_VERSION = "0.19.1"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -316,6 +316,24 @@ CPU_METHOD = TranscodeMethod(
     short="CPU",
     decoder="软件转码 → H.264",
 )
+
+# 显卡 Fallback：部分 NVDEC 输入（尤其是带 B 帧的 H.264）会触发硬件帧/音频
+# 输出异常。先尝试 NVDEC 解码到系统内存，再尝试 NVIDIA NVENC 编码；后者仍使用
+# NVIDIA 编码器，但降低对 NVDEC 输入路径的依赖。
+CUDA_SW_METHOD = TranscodeMethod(
+    id="cuda_sw",
+    label="NVIDIA NVDEC（系统内存解码）",
+    short="NVDEC 软输出",
+    decoder="NVIDIA NVDEC → CPU 缩放 → H.264",
+    device="0",
+)
+NVENC_METHOD = TranscodeMethod(
+    id="nvenc",
+    label="NVIDIA NVENC（CPU 解码）",
+    short="NVENC",
+    decoder="CPU 解码 → NVIDIA NVENC",
+)
+NVIDIA_METHOD_IDS = frozenset({"cuda", "cuda_sw", "nvenc"})
 
 
 def _log(message: str) -> None:
@@ -1802,8 +1820,15 @@ class Session:
 
 
 class PlaybackManager:
-    def __init__(self, ffmpeg: Optional[str], cache_dir: Path, hardware: HardwareDetector):
+    def __init__(
+        self,
+        ffmpeg: Optional[str],
+        cache_dir: Path,
+        hardware: HardwareDetector,
+        ffprobe: Optional[str] = None,
+    ):
         self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe or shutil.which("ffprobe")
         self.cache_dir = cache_dir
         self.hardware = hardware
         self.sessions: dict[str, Session] = {}
@@ -1933,14 +1958,10 @@ class PlaybackManager:
             self.ffmpeg or "ffmpeg",
             "-hide_banner", "-nostdin", "-loglevel", "warning", "-nostats", "-y",
         ]
-        if method.id == "cuda":
-            cmd += [
-                "-hwaccel", "cuda", "-hwaccel_device", method.device or "0",
-                "-hwaccel_output_format", "cuda",
-                # 1080p H.264（带 B 帧）在 NVDEC 输出队列不足时会启动失败，
-                # 预留额外硬件帧后 CUDA 路径即可正常解码。
-                "-extra_hw_frames", "8",
-            ]
+        if method.id in ("cuda", "cuda_sw"):
+            cmd += ["-hwaccel", "cuda", "-hwaccel_device", method.device or "0"]
+            if method.id == "cuda":
+                cmd += ["-hwaccel_output_format", "cuda"]
         elif method.id == "vaapi":
             cmd += [
                 "-vaapi_device", method.device or "",
@@ -1981,7 +2002,7 @@ class PlaybackManager:
         else:
             bitrate, maxrate, bufsize = 2_400_000, 3_500_000, 5_000_000
 
-        if method.id == "cuda":
+        if method.id in ("cuda", "cuda_sw", "nvenc"):
             cmd += [
                 "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq",
                 "-b:v", str(bitrate), "-maxrate", str(maxrate), "-bufsize", str(bufsize),
@@ -2038,6 +2059,45 @@ class PlaybackManager:
         if "#EXTINF" not in text:
             return False
         return any(segment.stat().st_size > 0 for segment in directory.glob("seg_*.ts"))
+
+    def _hls_health_error(self, directory: Path, expect_audio: bool) -> Optional[str]:
+        """检查第一个分片是否可正常播放：时间戳异常或音频丢失时返回原因。
+
+        NVDEC + 某些 H.264/B 帧输入在 FFmpeg 5.1 上可能输出从 100 多秒开始、
+        且完全没有音频的 TS。这样的会话虽然生成了分片，Web 端会报
+        bufferAppendError，iOS 会一直卡在准备阶段；必须在服务端主动拒绝。
+        """
+        if not self.ffprobe:
+            return None
+        segments = sorted(directory.glob("seg_*.ts"))
+        if not segments:
+            return "没有生成 TS 分片"
+        cmd = [
+            self.ffprobe, "-v", "error", "-print_format", "json",
+            "-show_entries", "format=start_time:stream=codec_type,channels,sample_rate",
+            str(segments[0]),
+        ]
+        code, stdout, stderr = _run_command(cmd, timeout=8)
+        if code != 0:
+            return _process_tail(stderr, "ffprobe 无法读取首分片") or "ffprobe 无法读取首分片"
+        try:
+            data = json.loads(stdout or "{}")
+        except (TypeError, ValueError):
+            return "ffprobe 返回内容无法解析"
+        start = _safe_float(((data.get("format") or {}).get("start_time")))
+        if start is not None and start > 30.0:
+            return f"首分片时间戳异常（{start:.1f}s）"
+        if expect_audio:
+            has_audio = any(
+                str(stream.get("codec_type") or "") == "audio"
+                and (_safe_int(stream.get("channels")) or 0) > 0
+                and (_safe_int(stream.get("sample_rate")) or 0) > 0
+                for stream in (data.get("streams") or [])
+                if isinstance(stream, dict)
+            )
+            if not has_audio:
+                return "首分片没有音频"
+        return None
 
     @staticmethod
     def _hls_vod_ready(directory: Path) -> bool:
@@ -2115,6 +2175,15 @@ class PlaybackManager:
                 reason = "生成完整 HLS 分片超时"
             raise PlaybackError(f"{method.label} 启动失败：{reason}")
 
+        if method.id != "cpu":
+            audio = (item.get("media") or {}).get("audio")
+            expect_audio = bool(audio and _safe_int(audio.get("index")) is not None)
+            health_error = self._hls_health_error(session_dir, expect_audio)
+            if health_error:
+                self._terminate_process(proc)
+                shutil.rmtree(session_dir, ignore_errors=True)
+                raise PlaybackError(f"{method.label} 输出校验失败：{health_error}")
+
         now = time.monotonic()
         session = Session(
             token=token,
@@ -2174,11 +2243,13 @@ class PlaybackManager:
 
     @staticmethod
     def _retry_methods(methods: list[TranscodeMethod]) -> list[TranscodeMethod]:
-        """CUDA 失败后先原路重试一次，再切换到其他显卡 / 软件路径。"""
+        """NVDEC 异常时优先寻找其他 NVIDIA 路径，再进行其他显卡 / 软件回退。"""
         expanded: list[TranscodeMethod] = []
         for method in methods:
             expanded.append(method)
             if method.id == "cuda":
+                expanded.append(CUDA_SW_METHOD)
+                expanded.append(NVENC_METHOD)
                 expanded.append(method)
         return expanded
 
@@ -2196,7 +2267,7 @@ class PlaybackManager:
             "session": session.token,
             "method": method.id,
             "decoder": method.decoder,
-            "hardware": method.id in ("cuda", "vaapi", "qsv"),
+            "hardware": method.id in NVIDIA_METHOD_IDS or method.id in ("vaapi", "qsv"),
             "quality": session.dimensions,
             "start": session.start,
             "fallback": bool(failures),
@@ -2207,8 +2278,8 @@ class PlaybackManager:
         if failures:
             if method.id == "cpu":
                 response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
-            else:
-                response["note"] = "首选 GPU 硬解启动失败，已尝试其他显卡/编码路径。"
+            elif method.id not in NVIDIA_METHOD_IDS:
+                response["note"] = "NVIDIA 硬解路径启动失败，已尝试其他显卡/编码路径。"
         return response
 
     def _play_vod(
@@ -2350,8 +2421,8 @@ class PlaybackManager:
                 response["fallback"] = True
                 if method.id == "cpu":
                     response["note"] = "GPU 硬解启动失败，已回退为软件转码。"
-                else:
-                    response["note"] = "首选 GPU 硬解启动失败，已尝试其他显卡/编码路径。"
+                elif method.id not in NVIDIA_METHOD_IDS:
+                    response["note"] = "NVIDIA 硬解路径启动失败，已尝试其他显卡/编码路径。"
             return response
         if failures:
             raise PlaybackError("无法开始播放：" + failures[-1])
@@ -5489,7 +5560,9 @@ class App:
             ffprobe=self.ffprobe,
             broker=self.broker,
         )
-        self.playback = PlaybackManager(self.ffmpeg, self.cache_dir, self.hardware)
+        self.playback = PlaybackManager(
+            self.ffmpeg, self.cache_dir, self.hardware, ffprobe=self.ffprobe
+        )
         self.playback_progress = PlaybackProgressStore(self.cache_dir)
         self.updater = CodeUpdater(
             app_dir=APP_DIR,
