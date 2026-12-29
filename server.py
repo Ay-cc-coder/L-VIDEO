@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.4"
+APP_VERSION = "0.19.5"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -141,6 +141,28 @@ PENDING_RETRY_SECONDS = 2.0
 FALLBACK_POLL_SECONDS = 30.0
 # 漫画库列表/详情按需扫描的最小间隔；页请求直接使用已扫描缓存。
 MANGA_SCAN_INTERVAL = 15.0
+# 漫画封面缩略图：宽度、JPEG 质量与同时运行的 ffmpeg 数量上限。
+MANGA_COVER_WIDTH = 420
+MANGA_COVER_QUALITY = "5"
+MANGA_COVER_CONCURRENCY = 2
+
+# 标题翻译接口（仅使用 Google 免费接口，不需要也不接受 API Key）。
+TRANSLATE_ENDPOINT = "https://translate.googleapis.com/translate_a/single"
+TRANSLATE_MAX_TEXTS = 80
+TRANSLATE_MAX_CHARS = 6000
+TRANSLATE_BATCH_TEXTS = 20
+TRANSLATE_BATCH_CHARS = 2000
+TRANSLATE_TIMEOUT = 10.0
+TRANSLATE_ATTEMPTS = 3
+TRANSLATE_BACKOFF = 0.4
+TRANSLATE_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+# 仅当文本含有日文假名（平假名 / 片假名）时才翻译；纯中文或英文标题保持原样。
+JAPANESE_KANA_RE = re.compile(
+    r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f]"
+)
 
 WATCH_FILE_EXTS = VIDEO_EXTS | IMAGE_EXTS | SUBTITLE_EXTS | {".nfo"}
 
@@ -3768,11 +3790,13 @@ class MangaLibrary:
         cache_dir: Path,
         pdfinfo: Optional[str] = None,
         pdftoppm: Optional[str] = None,
+        ffmpeg: Optional[str] = None,
     ) -> None:
         self.root = Path(root)
         self.cache_dir = Path(cache_dir)
         self.pdfinfo = pdfinfo if pdfinfo is not None else shutil.which("pdfinfo")
         self.pdftoppm = pdftoppm if pdftoppm is not None else shutil.which("pdftoppm")
+        self.ffmpeg = ffmpeg if ffmpeg is not None else shutil.which("ffmpeg")
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
         self._items: list[dict[str, Any]] = []
@@ -3786,6 +3810,7 @@ class MangaLibrary:
         self._pdf_counts: dict[str, tuple[tuple[int, int], int]] = {}
         self._render_locks: dict[str, threading.Lock] = {}
         self._render_locks_guard = threading.Lock()
+        self._cover_semaphore = threading.BoundedSemaphore(max(1, MANGA_COVER_CONCURRENCY))
 
     # ---- 生命周期 ----
     def invalidate(self) -> None:
@@ -3902,7 +3927,7 @@ class MangaLibrary:
                     "path": str(current_path),
                     "page_count": page_count,
                     "type": "images",
-                    "cover_url": f"/api/manga/{item_id}/page/0",
+                    "cover_url": f"/api/manga/{item_id}/cover",
                     "added_at": added_at,
                 })
                 page_paths[item_id] = [image_path for image_path, _ in image_entries]
@@ -3928,7 +3953,7 @@ class MangaLibrary:
                     "path": str(pdf_path),
                     "page_count": page_count,
                     "type": "pdf",
-                    "cover_url": f"/api/manga/{item_id}/page/0",
+                    "cover_url": f"/api/manga/{item_id}/cover",
                     "added_at": pdf_stat.st_ctime,
                 })
         items.sort(key=lambda item: (
@@ -4087,6 +4112,295 @@ class MangaLibrary:
             pdf_path = self._resolve_page_path(Path(item["path"]))
             return self._render_pdf_page(item, index, pdf_path), "image/jpeg"
         raise ApiError(404, "漫画页面不存在")
+
+    def _cover_cache_path(self, item: dict[str, Any]) -> Path:
+        # item["id"] 来自扫描器生成的十六进制摘要，不会包含路径分隔符。
+        return self.cache_dir / "manga-covers" / f"{item['id']}.jpg"
+
+    @staticmethod
+    def _cover_cache_valid(cache_path: Path, source_stat: os.stat_result) -> bool:
+        try:
+            cache_stat = cache_path.stat()
+        except OSError:
+            return False
+        return (
+            cache_stat.st_size > 0
+            and cache_stat.st_mtime_ns >= source_stat.st_mtime_ns
+        )
+
+    def _generate_cover(self, source_path: Path, target_path: Path) -> bool:
+        if not self.ffmpeg:
+            return False
+        temp_path = target_path.parent / (
+            f".cover-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(6)}.jpg"
+        )
+        try:
+            with self._cover_semaphore:
+                code, _stdout, stderr = _run_command(
+                    [
+                        self.ffmpeg,
+                        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                        "-i", str(source_path),
+                        "-frames:v", "1",
+                        "-vf", f"scale='min({MANGA_COVER_WIDTH},iw)':-2",
+                        "-q:v", MANGA_COVER_QUALITY,
+                        "-f", "image2", str(temp_path),
+                    ],
+                    timeout=60.0,
+                )
+            if code != 0 or not temp_path.is_file() or temp_path.stat().st_size <= 0:
+                _log(
+                    "生成漫画封面失败："
+                    + str(source_path)
+                    + " — "
+                    + _process_tail(stderr, "ffmpeg 未能生成缩略图")
+                )
+                return False
+            os.replace(temp_path, target_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def cover_file(self, item_id: str) -> tuple[Path, str]:
+        """返回漫画首图的缩略图；无法生成时回退到完整的第一页。"""
+        item = self.get_item(item_id)
+        if not item:
+            raise ApiError(404, "漫画不存在")
+        source_path, source_type = self.page_file(item_id, 0)
+        cache_path = self._cover_cache_path(item)
+        try:
+            source_stat = source_path.stat()
+        except OSError as exc:
+            raise ApiError(404, "漫画页面不存在") from exc
+        if self._cover_cache_valid(cache_path, source_stat):
+            return cache_path, "image/jpeg"
+        if not self.ffmpeg:
+            return source_path, source_type
+        # 同一漫画只允许一个线程生成封面；全局信号量限制并发 ffmpeg 数量。
+        lock = self._render_lock(f"cover:{item_id}")
+        with lock:
+            try:
+                source_stat = source_path.stat()
+            except OSError:
+                return source_path, source_type
+            if self._cover_cache_valid(cache_path, source_stat):
+                return cache_path, "image/jpeg"
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return source_path, source_type
+            if self._generate_cover(source_path, cache_path):
+                return cache_path, "image/jpeg"
+        return source_path, source_type
+
+
+class TranslationError(RuntimeError):
+    pass
+
+
+class TitleTranslator:
+    """按需把日文标题翻译成中文，使用 Google 免费接口并缓存结果。"""
+
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = Path(cache_dir)
+        self._cache_path = self.cache_dir / "title_translations.json"
+        self._lock = threading.RLock()
+        self._fetch_lock = threading.Lock()
+        self._cache: dict[str, str] = {}
+        self._loaded = False
+
+    @staticmethod
+    def needs_translation(text: str) -> bool:
+        return bool(JAPANESE_KANA_RE.search(text))
+
+    def _load_cache(self) -> None:
+        with self._lock:
+            if self._loaded:
+                return
+            self._loaded = True
+            try:
+                raw = self._cache_path.read_text(encoding="utf-8")
+            except OSError:
+                return
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                return
+            if isinstance(data, dict):
+                self._cache = {
+                    key: value
+                    for key, value in data.items()
+                    if isinstance(key, str) and isinstance(value, str) and value
+                }
+
+    def _save_cache_locked(self) -> None:
+        # 调用方必须已持有 self._lock。
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        temp_path = self.cache_dir / (
+            f".{self._cache_path.name}.{os.getpid()}-"
+            f"{threading.get_ident()}-{secrets.token_hex(4)}.tmp"
+        )
+        try:
+            temp_path.write_text(
+                json.dumps(self._cache, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(temp_path, self._cache_path)
+        except OSError:
+            pass
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parse_translation(data: Any) -> str:
+        if not isinstance(data, list) or not data:
+            return ""
+        segments = data[0]
+        if not isinstance(segments, list):
+            return ""
+        parts: list[str] = []
+        for segment in segments:
+            if isinstance(segment, list) and segment and isinstance(segment[0], str):
+                parts.append(segment[0])
+        return "".join(parts)
+
+    def _request_google(self, text: str) -> str:
+        query = urllib.parse.urlencode({
+            "client": "gtx",
+            "sl": "auto",
+            "tl": "zh-CN",
+            "dt": "t",
+        })
+        url = f"{TRANSLATE_ENDPOINT}?{query}"
+        body = urllib.parse.urlencode({"q": text}).encode("utf-8")
+        headers = {
+            "User-Agent": TRANSLATE_USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7",
+        }
+        last_error = "Google 翻译暂时不可用"
+        for attempt in range(TRANSLATE_ATTEMPTS):
+            try:
+                request = urllib.request.Request(
+                    url, data=body, headers=headers, method="POST"
+                )
+                with urllib.request.urlopen(request, timeout=TRANSLATE_TIMEOUT) as response:
+                    raw = response.read()
+                data = json.loads(raw.decode("utf-8"))
+                translated = self._parse_translation(data)
+                if translated.strip():
+                    return translated
+                last_error = "Google 翻译返回内容为空"
+            except urllib.error.HTTPError as exc:
+                last_error = f"Google 翻译请求失败（HTTP {exc.code}）"
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", None) or exc
+                last_error = f"Google 翻译请求失败：{reason}"
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                last_error = "Google 翻译返回内容无法解析"
+            if attempt + 1 < TRANSLATE_ATTEMPTS:
+                time.sleep(TRANSLATE_BACKOFF * (attempt + 1))
+        raise TranslationError(last_error)
+
+    @staticmethod
+    def _batches(texts: list[str]) -> list[list[str]]:
+        batches: list[list[str]] = []
+        current: list[str] = []
+        current_chars = 0
+        for text in texts:
+            extra = len(text) + (1 if current else 0)
+            if current and (
+                len(current) >= TRANSLATE_BATCH_TEXTS
+                or current_chars + extra > TRANSLATE_BATCH_CHARS
+            ):
+                batches.append(current)
+                current = []
+                current_chars = 0
+                extra = len(text)
+            current.append(text)
+            current_chars += extra
+        if current:
+            batches.append(current)
+        return batches
+
+    def _translate_batch(self, texts: list[str]) -> tuple[dict[str, str], Optional[str]]:
+        expected_lines = sum(len(text.split("\n")) for text in texts)
+        try:
+            translated = self._request_google("\n".join(texts))
+        except TranslationError as exc:
+            return {}, str(exc) or "Google 翻译暂时不可用"
+        lines = translated.split("\n")
+        if len(lines) == expected_lines:
+            mapped: dict[str, str] = {}
+            offset = 0
+            for text in texts:
+                count = len(text.split("\n"))
+                value = "\n".join(lines[offset:offset + count])
+                offset += count
+                if value.strip():
+                    mapped[text] = value
+            return mapped, None
+        # 返回行数与发送时不一致时，逐条重试，保证每条标题仍能对应自己的译文。
+        mapped = {}
+        failed = 0
+        for text in texts:
+            try:
+                value = self._request_google(text)
+            except TranslationError:
+                failed += 1
+                continue
+            if value.strip():
+                mapped[text] = value
+        error = "Google 翻译按标题回退失败" if failed else None
+        return mapped, error
+
+    def translate(self, texts: list[str]) -> dict[str, Any]:
+        unique: list[str] = []
+        seen: set[str] = set()
+        for value in texts:
+            if not isinstance(value, str) or value in seen:
+                continue
+            seen.add(value)
+            if self.needs_translation(value):
+                unique.append(value)
+        self._load_cache()
+        with self._fetch_lock:
+            with self._lock:
+                missing = [text for text in unique if text not in self._cache]
+                translations = {
+                    text: self._cache[text]
+                    for text in unique
+                    if text in self._cache
+                }
+            error = ""
+            if missing:
+                fetched: dict[str, str] = {}
+                for batch in self._batches(missing):
+                    mapped, batch_error = self._translate_batch(batch)
+                    if batch_error and not error:
+                        error = batch_error
+                    fetched.update(mapped)
+                if fetched:
+                    with self._lock:
+                        self._cache.update(fetched)
+                        self._save_cache_locked()
+                    translations.update(fetched)
+            result: dict[str, Any] = {"translations": translations}
+            if error:
+                result["error"] = error
+            return result
 
 
 class AnimeOrganizer:
@@ -5615,7 +5929,8 @@ class App:
         self._poster_locks: dict[str, threading.Lock] = {}
         self._poster_locks_guard = threading.Lock()
         self._subtitle_cache_dir = self.cache_dir / "subtitles"
-        self.manga = MangaLibrary(self.manga_root, self.cache_dir)
+        self.manga = MangaLibrary(self.manga_root, self.cache_dir, ffmpeg=self.ffmpeg)
+        self.title_translator = TitleTranslator(self.cache_dir)
         self.anime_organizer = AnimeOrganizer(
             self.source_root / SOURCE_DOWNLOAD_DIR_NAME / ANIME_SOURCE_NAME,
             self.anime_root,
@@ -7084,6 +7399,12 @@ class App:
     def manga_page(self, item_id: str, index: int) -> tuple[Path, str]:
         return self.manga.page_file(item_id, index)
 
+    def manga_cover(self, item_id: str) -> tuple[Path, str]:
+        return self.manga.cover_file(item_id)
+
+    def translate_titles(self, texts: list[str]) -> dict[str, Any]:
+        return self.title_translator.translate(texts)
+
     def organize_anime_preview(self) -> dict[str, Any]:
         return self.anime_organizer.plan()
 
@@ -7610,6 +7931,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/manga":
             self._send_json(200, app.manga_payload())
             return
+        match = re.fullmatch(r"/api/manga/([0-9a-f]{8,32})/cover", path)
+        if match:
+            cover_path, content_type = app.manga_cover(match.group(1))
+            self._serve_file(cover_path, content_type, "no-cache", support_ranges=False, etag=True)
+            return
         match = re.fullmatch(r"/api/manga/([0-9a-f]{8,32})/page/(\d+)", path)
         if match:
             page_path, content_type = app.manga_page(match.group(1), int(match.group(2)))
@@ -7709,6 +8035,28 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_post(self, path: str) -> None:
         app = self.app
         body = self._read_body()
+        if path == "/api/translate":
+            if not body:
+                raise ApiError(400, "翻译请求缺少内容")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "翻译请求不是有效的 JSON")
+            if not isinstance(payload, dict):
+                raise ApiError(400, "翻译请求格式错误")
+            texts = payload.get("texts")
+            if not isinstance(texts, list):
+                raise ApiError(400, "翻译请求需要 texts 数组")
+            if not texts:
+                raise ApiError(400, "翻译请求缺少标题")
+            if len(texts) > TRANSLATE_MAX_TEXTS:
+                raise ApiError(400, f"一次最多翻译 {TRANSLATE_MAX_TEXTS} 条标题")
+            if any(not isinstance(text, str) for text in texts):
+                raise ApiError(400, "texts 只能包含字符串")
+            if sum(len(text) for text in texts) > TRANSLATE_MAX_CHARS:
+                raise ApiError(400, f"一次翻译的总字符数不能超过 {TRANSLATE_MAX_CHARS}")
+            self._send_json(200, app.translate_titles(texts))
+            return
         if path == "/api/settings":
             if not body:
                 raise ApiError(400, "设置请求缺少内容")

@@ -14,6 +14,11 @@ struct LibraryView: View {
     @State private var showSettings = false
     @State private var refreshTimer: Timer?
     @State private var selectedSection: LibrarySection = .film
+    @ObservedObject private var translations = TitleTranslationStore.shared
+    @State private var filmPage = 1
+    @State private var animePage = 1
+    /// 漫画页的翻页状态在 MangaTabView 内；父视图用递增令牌通知它回到第 1 页。
+    @State private var mangaPageResetToken = 0
 
     private let columns = [
         GridItem(.adaptive(minimum: 148), spacing: 16, alignment: .top)
@@ -48,6 +53,11 @@ struct LibraryView: View {
             }
     }
 
+    /// “继续播放”横向列表只实例化前 10 个封面与标题。
+    private var continuePreviewItems: [MediaItem] {
+        Array(continueItems.prefix(AppPagination.continueLimit))
+    }
+
     private var filteredItems: [MediaItem] {
         var items = visibleVideoItems
         // 动漫页用系列卡片取代文件夹分类条，selectedCategory 只用于影视页。
@@ -64,13 +74,18 @@ struct LibraryView: View {
             item.filename,
             item.originalTitle ?? "",
             item.seriesTitle ?? "",
-            item.episodeCode ?? ""
+            item.episodeCode ?? "",
+            // 原文始终参与搜索；已经拿到译文的标题也参与匹配。
+            translations.translated(item.displayTitle),
+            translations.translated(item.originalTitle ?? ""),
+            translations.translated(item.seriesTitle ?? "")
         ]
         if item.isAnime {
             // 动漫额外匹配系列名/系列目录，便于直接搜索一个系列。
             fields.append(item.animeSeriesTitle ?? "")
             fields.append(item.animeSeriesPath ?? "")
             fields.append(item.categoryName)
+            fields.append(translations.translated(item.animeSeriesTitle ?? ""))
         }
         return fields.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
     }
@@ -86,8 +101,95 @@ struct LibraryView: View {
         guard isSearching else { return animeGroups }
         let matchedIDs = Set(filteredItems.map { $0.id })
         return animeGroups.filter { group in
-            group.episodes.contains { matchedIDs.contains($0.id) }
+            if group.episodes.contains(where: { matchedIDs.contains($0.id) }) {
+                return true
+            }
+            // 兼容旧服务端缺少 animeSeriesTitle 的情况：系列名同样参与搜索
+            // （原文与已缓存的译文）。
+            if group.title.localizedCaseInsensitiveContains(trimmedQuery) {
+                return true
+            }
+            return translations.translated(group.title)
+                .localizedCaseInsensitiveContains(trimmedQuery)
         }
+    }
+
+    // MARK: - 客户端分页
+
+    private var filmPageCount: Int {
+        AppPagination.pageCount(total: filteredItems.count)
+    }
+
+    private var currentFilmPage: Int {
+        min(max(1, filmPage), filmPageCount)
+    }
+
+    private var filmPageItems: [MediaItem] {
+        let page = currentFilmPage
+        let start = (page - 1) * AppPagination.pageSize
+        guard start < filteredItems.count else { return [] }
+        let end = min(start + AppPagination.pageSize, filteredItems.count)
+        return Array(filteredItems[start..<end])
+    }
+
+    /// 当前页媒体卡片标题（只取当前页，便于批量翻译）。
+    private var filmPageSignature: String {
+        "\(currentFilmPage)#" + filmPageItems
+            .map { "\($0.id)|\($0.displayTitle)" }
+            .joined(separator: "\u{1E}")
+    }
+
+    private var animePageCount: Int {
+        AppPagination.pageCount(total: visibleAnimeSeries.count)
+    }
+
+    private var currentAnimePage: Int {
+        min(max(1, animePage), animePageCount)
+    }
+
+    private var animePageSeries: [AnimeSeries] {
+        let page = currentAnimePage
+        let start = (page - 1) * AppPagination.pageSize
+        guard start < visibleAnimeSeries.count else { return [] }
+        let end = min(start + AppPagination.pageSize, visibleAnimeSeries.count)
+        return Array(visibleAnimeSeries[start..<end])
+    }
+
+    /// 当前页动漫卡片上实际显示的标题：单集卡片用视频标题，系列卡片用系列名。
+    private var animePageSignature: String {
+        let entries = animePageSeries.map { series -> String in
+            if series.episodes.count == 1, let item = series.episodes.first {
+                return "\(series.id)|\(item.displayTitle)"
+            }
+            return "\(series.id)|\(series.title)"
+        }
+        return "\(currentAnimePage)#" + entries.joined(separator: "\u{1E}")
+    }
+
+    private var continueSignature: String {
+        continuePreviewItems
+            .map { "\($0.id)|\($0.displayTitle)" }
+            .joined(separator: "\u{1E}")
+    }
+
+    private func requestFilmTranslations() {
+        translations.request(filmPageItems.map { $0.displayTitle }, client: store.client)
+    }
+
+    private func requestAnimeTranslations() {
+        var texts: [String] = []
+        for series in animePageSeries {
+            if series.episodes.count == 1, let item = series.episodes.first {
+                texts.append(item.displayTitle)
+            } else {
+                texts.append(series.title)
+            }
+        }
+        translations.request(texts, client: store.client)
+    }
+
+    private func requestContinueTranslations() {
+        translations.request(continuePreviewItems.map { $0.displayTitle }, client: store.client)
     }
 
     private var emptyFilteredMessage: String {
@@ -122,7 +224,7 @@ struct LibraryView: View {
                 VStack(spacing: 0) {
                     topHeader
                     if selectedSection == .manga {
-                        MangaTabView(store: mangaStore)
+                        MangaTabView(store: mangaStore, resetToken: mangaPageResetToken)
                     } else {
                         videoTab
                     }
@@ -143,7 +245,32 @@ struct LibraryView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 store.silentRefresh()
             }
+            .onChange(of: query) { _ in
+                // 搜索词变化后回到第 1 页。
+                filmPage = 1
+                animePage = 1
+            }
+            .onChange(of: selectedCategory) { _ in
+                filmPage = 1
+            }
+            .onChange(of: filmPageCount) { count in
+                if filmPage > count { filmPage = max(1, count) }
+            }
+            .onChange(of: animePageCount) { count in
+                if animePage > count { animePage = max(1, count) }
+            }
+            .onChange(of: store.revision) { _ in
+                // 服务端数据确实变化（新视频/新扫描结果）时回到第 1 页；
+                // 内容未变的定时静默刷新不会打断当前页。
+                filmPage = 1
+                animePage = 1
+            }
             .onChange(of: store.serverURLString) { _ in
+                // 切换服务器等于换了整套数据：清空旧译文并回到第 1 页。
+                translations.reset()
+                filmPage = 1
+                animePage = 1
+                mangaPageResetToken += 1
                 mangaStore.resetForServerChange()
                 if selectedSection == .manga {
                     mangaStore.load()
@@ -211,8 +338,11 @@ struct LibraryView: View {
 
             Button {
                 if selectedSection == .manga {
+                    mangaPageResetToken += 1
                     mangaStore.refresh()
                 } else {
+                    filmPage = 1
+                    animePage = 1
                     store.refresh()
                 }
             } label: {
@@ -269,7 +399,10 @@ struct LibraryView: View {
         // 切换大类时清掉上一个标签页的搜索词和文件夹筛选，避免出现莫名的空列表。
         selectedCategory = nil
         query = ""
+        filmPage = 1
+        animePage = 1
         if section == .manga {
+            mangaPageResetToken += 1
             mangaStore.loadIfNeeded()
         }
     }
@@ -309,7 +442,7 @@ struct LibraryView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(continueItems) { item in
+                    ForEach(continuePreviewItems) { item in
                         ContinueCard(
                             item: item,
                             imageURL: store.absoluteURL(item.backdropUrl) ?? store.absoluteURL(item.posterUrl),
@@ -320,6 +453,8 @@ struct LibraryView: View {
                 .padding(.vertical, 1)
             }
         }
+        .onAppear { requestContinueTranslations() }
+        .onChange(of: continueSignature) { _ in requestContinueTranslations() }
     }
 
     @ViewBuilder
@@ -368,8 +503,14 @@ struct LibraryView: View {
         if filteredItems.isEmpty {
             noResultsView
         } else {
+            PaginationBar(
+                page: currentFilmPage,
+                pageCount: filmPageCount,
+                onPrevious: { filmPage = max(1, currentFilmPage - 1) },
+                onNext: { filmPage = min(filmPageCount, currentFilmPage + 1) }
+            )
             LazyVGrid(columns: columns, spacing: 22) {
-                ForEach(filteredItems) { item in
+                ForEach(filmPageItems) { item in
                     MediaCard(
                         item: item,
                         posterURL: store.absoluteURL(item.posterUrl),
@@ -379,6 +520,14 @@ struct LibraryView: View {
                     )
                 }
             }
+            .onAppear { requestFilmTranslations() }
+            .onChange(of: filmPageSignature) { _ in requestFilmTranslations() }
+            PaginationBar(
+                page: currentFilmPage,
+                pageCount: filmPageCount,
+                onPrevious: { filmPage = max(1, currentFilmPage - 1) },
+                onNext: { filmPage = min(filmPageCount, currentFilmPage + 1) }
+            )
         }
     }
 
@@ -387,8 +536,14 @@ struct LibraryView: View {
         if visibleAnimeSeries.isEmpty {
             noResultsView
         } else {
+            PaginationBar(
+                page: currentAnimePage,
+                pageCount: animePageCount,
+                onPrevious: { animePage = max(1, currentAnimePage - 1) },
+                onNext: { animePage = min(animePageCount, currentAnimePage + 1) }
+            )
             LazyVGrid(columns: columns, spacing: 22) {
-                ForEach(visibleAnimeSeries) { series in
+                ForEach(animePageSeries) { series in
                     if series.episodes.count == 1, let item = series.episodes.first {
                         // 单集系列仍然保持普通视频卡片，不额外增加一层系列页。
                         MediaCard(
@@ -413,6 +568,14 @@ struct LibraryView: View {
                     }
                 }
             }
+            .onAppear { requestAnimeTranslations() }
+            .onChange(of: animePageSignature) { _ in requestAnimeTranslations() }
+            PaginationBar(
+                page: currentAnimePage,
+                pageCount: animePageCount,
+                onPrevious: { animePage = max(1, currentAnimePage - 1) },
+                onNext: { animePage = min(animePageCount, currentAnimePage + 1) }
+            )
         }
     }
 
@@ -614,6 +777,7 @@ private struct ContinueCard: View {
     let item: MediaItem
     let imageURL: URL?
     let onPlay: () -> Void
+    @ObservedObject private var translations = TitleTranslationStore.shared
 
     private let width: CGFloat = 220
     private let imageHeight: CGFloat = 124
@@ -651,7 +815,7 @@ private struct ContinueCard: View {
                 .frame(width: width, height: imageHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                Text(item.displayTitle)
+                Text(translations.translated(item.displayTitle))
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.primary)
                     .lineLimit(2)
@@ -685,13 +849,14 @@ private struct MediaCard: View {
     let onPlay: () -> Void
     let onDetail: () -> Void
     let onDelete: () -> Void
+    @ObservedObject private var translations = TitleTranslationStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             poster
             Button(action: onPlay) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(item.displayTitle)
+                    Text(translations.translated(item.displayTitle))
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(2)

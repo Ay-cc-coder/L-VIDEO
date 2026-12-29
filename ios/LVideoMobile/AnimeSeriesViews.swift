@@ -10,13 +10,14 @@ struct AnimeSeriesCard: View {
     let onOpen: () -> Void
     let onPlay: () -> Void
     let onDetail: () -> Void
+    @ObservedObject private var translations = TitleTranslationStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             poster
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(series.title)
+                    Text(translations.translated(series.title))
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                         .lineLimit(2)
@@ -102,6 +103,7 @@ struct SeriesDetailView: View {
     let seriesKey: String
     let fallback: AnimeSeries
     @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject private var translations = TitleTranslationStore.shared
     @State private var detailItem: MediaItem?
     @State private var deleteCandidate: MediaItem?
     @State private var playErrorMessage: String?
@@ -123,6 +125,24 @@ struct SeriesDetailView: View {
         return fallback
     }
 
+    private var translatedTitle: String {
+        translations.translated(series.title)
+    }
+
+    private var translationSignature: String {
+        let episodes = series.episodes
+            .map { "\($0.id)|\($0.displayTitle)" }
+            .joined(separator: "\u{1E}")
+        return "\(series.title)#" + episodes
+    }
+
+    /// 当前打开的这个系列：系列名与全部剧集标题都在页面上可见。
+    private func requestTranslations() {
+        var texts = [series.title]
+        texts.append(contentsOf: series.episodes.map { $0.displayTitle })
+        translations.request(texts, client: store.client)
+    }
+
     var body: some View {
         NavigationView {
             ScrollView {
@@ -136,6 +156,8 @@ struct SeriesDetailView: View {
                 }
                 .padding(16)
                 .padding(.bottom, 24)
+                .onAppear { requestTranslations() }
+                .onChange(of: translationSignature) { _ in requestTranslations() }
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("系列")
@@ -177,7 +199,7 @@ struct SeriesDetailView: View {
             )
             .frame(height: 120)
             VStack(alignment: .leading, spacing: 5) {
-                Text(series.title)
+                Text(translatedTitle)
                     .font(.title2.bold())
                     .foregroundColor(.white)
                     .lineLimit(2)
@@ -316,6 +338,7 @@ private struct SeriesEpisodeRow: View {
     let onPlay: () -> Void
     let onDetail: () -> Void
     let onDelete: () -> Void
+    @ObservedObject private var translations = TitleTranslationStore.shared
 
     private var isFinished: Bool { episode.isFinished }
 
@@ -331,7 +354,7 @@ private struct SeriesEpisodeRow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(episode.displayTitle)
+                        Text(translations.translated(episode.displayTitle))
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.primary)
                             .lineLimit(2)

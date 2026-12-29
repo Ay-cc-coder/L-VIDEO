@@ -6,6 +6,7 @@ struct DetailView: View {
     let item: MediaItem
     @ObservedObject var store: LibraryStore
     @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject private var translations = TitleTranslationStore.shared
     @State private var showDeleteConfirmation = false
     @State private var errorMessage: String?
 
@@ -57,6 +58,27 @@ struct DetailView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear {
+            translations.request([item.displayTitle], client: store.client)
+        }
+    }
+
+    private var translatedTitle: String {
+        translations.translated(item.displayTitle)
+    }
+
+    /// 展示译文时保留原名：优先展示 item.displayTitle 的原文，
+    /// 没有译文时继续沿用原有的 originalTitle 展示逻辑。
+    private var originalTitleLine: String? {
+        if translatedTitle != item.displayTitle {
+            return item.displayTitle
+        }
+        if let originalTitle = item.originalTitle,
+           !originalTitle.isEmpty,
+           originalTitle != translatedTitle {
+            return originalTitle
+        }
+        return nil
     }
 
     private var hero: some View {
@@ -72,14 +94,12 @@ struct DetailView: View {
             )
             .frame(height: 130)
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.displayTitle)
+                Text(translatedTitle)
                     .font(.title2.bold())
                     .foregroundColor(.white)
                     .lineLimit(2)
-                if let originalTitle = item.originalTitle,
-                   !originalTitle.isEmpty,
-                   originalTitle != item.displayTitle {
-                    Text(originalTitle)
+                if let originalTitleLine = originalTitleLine {
+                    Text(originalTitleLine)
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.8))
                         .lineLimit(1)

@@ -3,6 +3,9 @@ import Combine
 
 final class LibraryStore: ObservableObject {
     @Published private(set) var items: [MediaItem] = []
+    /// 服务端媒体库修订号。仅在扫描结果变化时递增，用于让列表在“新数据到达”时回到第一页；
+    /// 内容未变的定时静默刷新不会改变它，用户翻页不会被频繁打断。
+    @Published private(set) var revision: Int?
     @Published private(set) var isLoading = false
     @Published var errorMessage: String?
     @Published private(set) var scanError: String?
@@ -36,9 +39,9 @@ final class LibraryStore: ObservableObject {
             switch result {
             case .success(let response):
                 self.items = response.items
+                self.revision = response.revision
                 self.scanError = response.scanError
                 self.errorMessage = nil
-                self.prefetchImages(response.items)
             case .failure(let error):
                 self.errorMessage = error.localizedDescription
             }
@@ -63,6 +66,7 @@ final class LibraryStore: ObservableObject {
         serverURLString = url.absoluteString
         client.updateBaseURL(url)
         items = []
+        revision = nil
         scanError = nil
         errorMessage = nil
         load(showSpinner: true)
@@ -84,20 +88,5 @@ final class LibraryStore: ObservableObject {
 
     func absoluteURL(_ path: String?) -> URL? {
         client.resolveURL(path)
-    }
-
-    private func prefetchImages(_ items: [MediaItem]) {
-        var urls: [URL] = []
-        urls.reserveCapacity(items.count * 2)
-        for item in items {
-            if let poster = client.resolveURL(item.posterUrl) {
-                urls.append(poster)
-            }
-            if let backdrop = client.resolveURL(item.backdropUrl) {
-                urls.append(backdrop)
-            }
-        }
-        guard !urls.isEmpty else { return }
-        ImageLoader.shared.prefetch(urls: urls)
     }
 }

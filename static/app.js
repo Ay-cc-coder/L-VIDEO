@@ -46,6 +46,11 @@
     genre: '类型',
   };
 
+  // 只有含假名的标题才需要日文→中文翻译；客户端先过滤，避免无谓请求。
+  const TITLE_KANA_RE = /[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f]/;
+  const TITLE_TRANSLATION_BATCH_SIZE = 20;
+  const TITLE_TRANSLATION_DEBOUNCE_MS = 150;
+
   const els = {};
   const state = {
     status: null,
@@ -101,6 +106,12 @@
     organizePreview: null,
     organizeBusy: false,
     organizeRequest: 0,
+    translationCache: new Map(),
+    translationQueued: new Set(),
+    translationAttempted: new Set(),
+    translationTimer: null,
+    translationBusy: false,
+    titleObserver: null,
   };
 
   document.addEventListener('DOMContentLoaded', init);
@@ -260,6 +271,157 @@
 
   function clearNode(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  // ---- 标题翻译 ----
+
+  function hasKana(text) {
+    return typeof text === 'string' && TITLE_KANA_RE.test(text);
+  }
+
+  function cachedTitleTranslation(text) {
+    if (text === null || text === undefined) return '';
+    return state.translationCache.get(String(text)) || '';
+  }
+
+  // 画面文字使用译文，但原始标题仍保留在 data 属性和 state.items 中，
+  // 搜索、文件名和路径都不受影响。
+  function setTitleText(element, text, { eager = false } = {}) {
+    if (!element) return element;
+    const original = text === null || text === undefined ? '' : String(text);
+    element.textContent = state.translationCache.get(original) || original;
+    if (hasKana(original)) {
+      element.dataset.i18nSource = original;
+      if (eager) queueTitleTranslation(original);
+    } else {
+      delete element.dataset.i18nSource;
+    }
+    return element;
+  }
+
+  function queueTitleTranslation(text) {
+    const original = text === null || text === undefined ? '' : String(text);
+    if (!original || !hasKana(original)) return;
+    if (state.translationCache.has(original)
+      || state.translationAttempted.has(original)
+      || state.translationQueued.has(original)) return;
+    state.translationQueued.add(original);
+    if (state.translationTimer === null) {
+      state.translationTimer = window.setTimeout(() => {
+        state.translationTimer = null;
+        void flushTitleTranslations();
+      }, TITLE_TRANSLATION_DEBOUNCE_MS);
+    }
+  }
+
+  async function flushTitleTranslations() {
+    if (state.translationBusy || state.translationQueued.size === 0) return;
+    state.translationBusy = true;
+    try {
+      while (state.translationQueued.size > 0) {
+        const batch = [];
+        for (const text of state.translationQueued) {
+          batch.push(text);
+          if (batch.length >= TITLE_TRANSLATION_BATCH_SIZE) break;
+        }
+        if (batch.length === 0) break;
+        for (const text of batch) {
+          state.translationQueued.delete(text);
+          state.translationAttempted.add(text);
+        }
+        let data = null;
+        try {
+          data = await api('/api/translate', {
+            method: 'POST',
+            body: { texts: batch },
+            timeoutMs: 20000,
+          });
+        } catch (error) {
+          // 网络错误时放弃本次请求，不阻塞页面；下次渲染时可见标题可重新尝试。
+          for (const text of batch) state.translationAttempted.delete(text);
+          state.translationQueued.clear();
+          break;
+        }
+        const translations = data && data.translations && typeof data.translations === 'object'
+          ? data.translations
+          : null;
+        if (!translations) continue;
+        let updated = false;
+        for (const text of batch) {
+          const translated = translations[text];
+          if (typeof translated === 'string' && translated.trim() && translated !== text) {
+            state.translationCache.set(text, translated);
+            updated = true;
+          }
+        }
+        if (updated) applyCachedTitleTranslations();
+      }
+    } finally {
+      state.translationBusy = false;
+      if (state.translationQueued.size > 0 && state.translationTimer === null) {
+        state.translationTimer = window.setTimeout(() => {
+          state.translationTimer = null;
+          void flushTitleTranslations();
+        }, TITLE_TRANSLATION_DEBOUNCE_MS);
+      }
+    }
+  }
+
+  function applyCachedTitleTranslations() {
+    const nodes = document.querySelectorAll('[data-i18n-source]');
+    for (const node of nodes) {
+      const source = node.dataset.i18nSource;
+      if (!source) continue;
+      const translated = state.translationCache.get(source);
+      if (translated && node.textContent !== translated) node.textContent = translated;
+    }
+  }
+
+  function onTitleIntersection(entries) {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      const source = entry.target.dataset.i18nSource;
+      if (!source || !hasKana(source)) continue;
+      if (state.translationCache.has(source) || state.translationAttempted.has(source)) continue;
+      queueTitleTranslation(source);
+    }
+  }
+
+  // 每次重渲染后断开旧观察目标，只观察当前 DOM 中的标题节点，
+  // 避免卡片被替换后仍被 IntersectionObserver 持有。
+  function refreshTitleObserver() {
+    if (!('IntersectionObserver' in window)) {
+      queueVisibleTitlesFallback();
+      return;
+    }
+    if (!state.titleObserver) {
+      state.titleObserver = new IntersectionObserver(onTitleIntersection, {
+        rootMargin: '200px 0px',
+      });
+    } else {
+      state.titleObserver.disconnect();
+    }
+    const nodes = document.querySelectorAll('[data-i18n-source]');
+    for (const node of nodes) {
+      const source = node.dataset.i18nSource;
+      if (!source || !hasKana(source)) continue;
+      if (state.translationCache.has(source) || state.translationAttempted.has(source)) continue;
+      state.titleObserver.observe(node);
+    }
+  }
+
+  function queueVisibleTitlesFallback() {
+    const nodes = document.querySelectorAll('[data-i18n-source]');
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    for (const node of nodes) {
+      const source = node.dataset.i18nSource;
+      if (!source || !hasKana(source)) continue;
+      if (state.translationCache.has(source) || state.translationAttempted.has(source)) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+      if (rect.bottom < -200 || rect.top > viewportHeight + 200) continue;
+      queueTitleTranslation(source);
+    }
   }
 
   // ---- 网络 ----
@@ -682,6 +844,10 @@
           item.original_title,
           item.series_title,
           item.anime_series_title,
+          cachedTitleTranslation(item.title),
+          cachedTitleTranslation(item.original_title),
+          cachedTitleTranslation(item.series_title),
+          cachedTitleTranslation(item.anime_series_title),
           item.filename,
           item.path,
         ].filter(Boolean).join(' ').toLowerCase();
@@ -733,18 +899,33 @@
       image.alt = '';
       image.loading = 'lazy';
       image.decoding = 'async';
+      let fallbackTried = false;
       image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
-      image.addEventListener('error', () => image.remove(), { once: true });
+      image.addEventListener('error', () => {
+        if (!fallbackTried) {
+          fallbackTried = true;
+          image.src = `/api/manga/${encodeURIComponent(item.id)}/page/0`;
+          return;
+        }
+        image.remove();
+      });
       image.src = item.cover_url;
       cover.appendChild(image);
     }
     card.appendChild(cover);
-    card.appendChild(makeEl('span', 'manga-card-title', item.title || '未命名'));
-    const metaParts = [];
-    if (item.series && item.series !== item.title) metaParts.push(item.series);
-    metaParts.push(`${Number(item.page_count) || 0} 页`);
-    if (item.type === 'pdf') metaParts.push('PDF');
-    card.appendChild(makeEl('span', 'manga-card-meta', metaParts.join(' · ')));
+    const titleNode = makeEl('span', 'manga-card-title');
+    setTitleText(titleNode, item.title || '未命名');
+    card.appendChild(titleNode);
+    const meta = makeEl('span', 'manga-card-meta');
+    if (item.series && item.series !== item.title) {
+      const seriesNode = makeEl('span', 'manga-card-series');
+      setTitleText(seriesNode, item.series);
+      meta.appendChild(seriesNode);
+      meta.appendChild(document.createTextNode(' · '));
+    }
+    meta.appendChild(document.createTextNode(`${Number(item.page_count) || 0} 页`));
+    if (item.type === 'pdf') meta.appendChild(document.createTextNode(' · PDF'));
+    card.appendChild(meta);
     return card;
   }
 
@@ -754,6 +935,7 @@
     const tokens = state.query.toLowerCase().split(/\s+/).filter(Boolean);
     return list.filter((item) => {
       const haystack = [item.title, item.series, item.path]
+        .concat([cachedTitleTranslation(item.title), cachedTitleTranslation(item.series)])
         .filter(Boolean)
         .join(' ')
         .toLowerCase();
@@ -801,7 +983,7 @@
     state.mangaReaderRequest += 1;
     const request = state.mangaReaderRequest;
     state.mangaReader = { id: itemId, trigger };
-    els.mangaReaderTitle.textContent = summary.title || '漫画';
+    setTitleText(els.mangaReaderTitle, summary.title || '漫画', { eager: true });
     els.mangaReaderMeta.textContent = mangaReaderMeta(summary);
     els.mangaPages.replaceChildren(makeEl('div', 'manga-reader-empty', '正在读取页面…'));
     els.mangaPages.scrollTop = 0;
@@ -810,7 +992,7 @@
     try {
       const detail = await api(`/api/manga/${encodeURIComponent(itemId)}`, { timeoutMs: 60000 });
       if (request !== state.mangaReaderRequest || !els.mangaReaderDialog.open) return;
-      els.mangaReaderTitle.textContent = detail.title || summary.title || '漫画';
+      setTitleText(els.mangaReaderTitle, detail.title || summary.title || '漫画', { eager: true });
       els.mangaReaderMeta.textContent = mangaReaderMeta(detail);
       const pages = Array.isArray(detail.pages) ? detail.pages : [];
       if (pages.length === 0) {
@@ -1170,7 +1352,9 @@
     poster.appendChild(progress);
     card.appendChild(poster);
     const copy = makeEl('span', 'card-copy');
-    copy.appendChild(makeEl('span', 'card-title', group.title));
+    const titleNode = makeEl('span', 'card-title');
+    setTitleText(titleNode, group.title);
+    copy.appendChild(titleNode);
     copy.appendChild(makeEl('span', 'card-meta', watched > 0
       ? `${total} 集 · 已看 ${watched} 集`
       : `${total} 集 · 电视剧`));
@@ -1208,7 +1392,7 @@
     const total = group.episodes.length;
     const watched = seriesWatchedCount(group);
     const finishedAll = total > 0 && watched >= total;
-    els.seriesTitle.textContent = group.title;
+    setTitleText(els.seriesTitle, group.title, { eager: true });
     els.seriesMeta.textContent = finishedAll ? `共 ${total} 集 · 已全部看完` : `共 ${total} 集 · 已看 ${watched} 集`;
     els.seriesProgress.textContent = `${watched} / ${total} 集`;
     els.seriesPlayAll.textContent = finishedAll ? '重新从第 1 集播放' : '从第 1 集开始播放';
@@ -1219,6 +1403,7 @@
     els.seriesEpisodes.replaceChildren(fragment);
     if (!els.seriesDialog.open) els.seriesDialog.showModal();
     syncBodyLock();
+    refreshTitleObserver();
   }
 
   function createSeriesEpisodeRow(item, index) {
@@ -1230,7 +1415,9 @@
     const number = Number(item.anime_series_index) || index + 1;
     play.appendChild(makeEl('span', 'series-episode-index', String(number).padStart(2, '0')));
     const copy = makeEl('span', 'series-episode-copy');
-    copy.appendChild(makeEl('span', 'series-episode-title', item.title || item.filename || `第 ${number} 集`));
+    const titleNode = makeEl('span', 'series-episode-title');
+    setTitleText(titleNode, item.title || item.filename || `第 ${number} 集`);
+    copy.appendChild(titleNode);
     const metaParts = [];
     const duration = Number((item.media || {}).duration) || 0;
     if (duration > 0) metaParts.push(formatDuration(duration));
@@ -1263,6 +1450,7 @@
       renderManga();
       renderSummary();
       updateScanUI();
+      refreshTitleObserver();
       return;
     }
     const filtered = getFilteredItems();
@@ -1305,6 +1493,7 @@
     }
     renderSummary();
     updateScanUI();
+    refreshTitleObserver();
   }
 
   function hashHue(text) {
@@ -1484,7 +1673,9 @@
     poster.appendChild(menu);
 
     const copy = makeEl('span', 'card-copy');
-    copy.appendChild(makeEl('span', 'card-title', item.title || item.filename));
+    const titleNode = makeEl('span', 'card-title');
+    setTitleText(titleNode, item.title || item.filename);
+    copy.appendChild(titleNode);
     const meta = makeEl('span', 'card-meta');
     appendMetaParts(meta, item);
     copy.appendChild(meta);
@@ -2283,11 +2474,13 @@
     els.categoryGrid.hidden = !hasItems;
     if (!hasItems) {
       els.categoryGrid.replaceChildren();
+      refreshTitleObserver();
       return;
     }
     const fragment = document.createDocumentFragment();
     for (const item of items) fragment.appendChild(createCard(item));
     els.categoryGrid.replaceChildren(fragment);
+    refreshTitleObserver();
   }
 
   function fillDetail(item) {
@@ -2305,7 +2498,7 @@
       }
     }
     els.detailKicker.textContent = kicker;
-    els.detailTitle.textContent = item.title || item.filename;
+    setTitleText(els.detailTitle, item.title || item.filename, { eager: true });
     const original = item.original_title && item.original_title !== item.title ? item.original_title : '';
     els.detailOriginal.textContent = original;
     els.detailOriginal.hidden = !original;
@@ -3456,7 +3649,7 @@
     els.playerBuffering.hidden = true;
     els.playerLoading.hidden = false;
     els.playerRetry.textContent = '重试';
-    els.playerTitle.textContent = item.title || item.filename;
+    setTitleText(els.playerTitle, item.title || item.filename, { eager: true });
     els.playerKicker.textContent = playerKickerFor(item);
     const copy = initialPlayerCopy(item, mode);
     setPlayerLoading(copy.title, copy.subtitle);
@@ -4555,6 +4748,20 @@
       if (state.cardMenu) closeCardMenu({ restoreFocus: false });
       if (!els.playerInfo.hidden) positionPlayerInfo();
     });
+    if (!('IntersectionObserver' in window)) {
+      // 老浏览器没有 IntersectionObserver 时，用滚动窗口检查代替。
+      let titleScanQueued = false;
+      const scanTitles = () => {
+        if (titleScanQueued) return;
+        titleScanQueued = true;
+        window.requestAnimationFrame(() => {
+          titleScanQueued = false;
+          queueVisibleTitlesFallback();
+        });
+      };
+      window.addEventListener('scroll', scanTitles, { passive: true, capture: true });
+      window.addEventListener('resize', scanTitles, { passive: true });
+    }
     els.deletePrimary.addEventListener('click', openDeleteForSelected);
     els.deleteDialogCascade.addEventListener('change', () => syncDeleteDialogCopy());
     els.deleteCancel.addEventListener('click', () => closeDeleteDialog());

@@ -3,6 +3,8 @@ import Combine
 
 final class MangaStore: ObservableObject {
     @Published private(set) var items: [MangaItem] = []
+    /// 服务端漫画库修订号，仅在内容变化时递增。
+    @Published private(set) var revision: Int?
     @Published private(set) var isLoading = false
     @Published var errorMessage: String?
 
@@ -34,6 +36,7 @@ final class MangaStore: ObservableObject {
             switch result {
             case .success(let response):
                 self.items = response.items ?? []
+                self.revision = response.revision
                 self.errorMessage = nil
                 self.hasLoaded = true
             case .failure(let error):
@@ -54,6 +57,7 @@ final class MangaStore: ObservableObject {
     func resetForServerChange() {
         loadSequence += 1
         items = []
+        revision = nil
         errorMessage = nil
         isLoading = false
         hasLoaded = false

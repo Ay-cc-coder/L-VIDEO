@@ -5,11 +5,53 @@ import Combine
 /// “漫画”标签页：服务端 /api/manga 返回的漫画列表。
 struct MangaTabView: View {
     @ObservedObject var store: MangaStore
+    let resetToken: Int
     @State private var readerItem: MangaItem?
+    @ObservedObject private var translations = TitleTranslationStore.shared
+    @State private var page = 1
 
     private let columns = [
         GridItem(.adaptive(minimum: 136), spacing: 14, alignment: .top)
     ]
+
+    private var pageCount: Int {
+        AppPagination.pageCount(total: store.items.count)
+    }
+
+    private var currentPage: Int {
+        min(max(1, page), pageCount)
+    }
+
+    private var pageItems: [MangaItem] {
+        let start = (currentPage - 1) * AppPagination.pageSize
+        guard start < store.items.count else { return [] }
+        let end = min(start + AppPagination.pageSize, store.items.count)
+        return Array(store.items[start..<end])
+    }
+
+    private var pageTitleSignature: String {
+        let entries = pageItems
+            .map { "\($0.id)|\($0.displayTitle)|\($0.seriesTitle)" }
+            .joined(separator: "\u{1E}")
+        return "\(currentPage)#" + entries
+    }
+
+    /// 只翻译当前页漫画卡片上可见的标题与系列名。
+    private func requestPageTranslations() {
+        var texts: [String] = []
+        for item in pageItems {
+            texts.append(item.displayTitle)
+            if !item.seriesTitle.isEmpty {
+                texts.append(item.seriesTitle)
+            }
+        }
+        translations.request(texts, client: store.client)
+    }
+
+    private func clampPage() {
+        let count = AppPagination.pageCount(total: store.items.count)
+        page = min(max(1, page), count)
+    }
 
     var body: some View {
         ScrollView {
@@ -26,6 +68,16 @@ struct MangaTabView: View {
         }
         .onAppear {
             store.loadIfNeeded()
+        }
+        .onChange(of: resetToken) { _ in
+            page = 1
+        }
+        .onChange(of: store.items.count) { _ in
+            clampPage()
+        }
+        .onChange(of: store.revision) { _ in
+            // 服务端漫画库内容变化后回到第 1 页。
+            page = 1
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             store.refresh()
@@ -79,8 +131,14 @@ struct MangaTabView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, 60)
         } else {
+            PaginationBar(
+                page: currentPage,
+                pageCount: pageCount,
+                onPrevious: { page = max(1, currentPage - 1) },
+                onNext: { page = min(pageCount, currentPage + 1) }
+            )
             LazyVGrid(columns: columns, spacing: 18) {
-                ForEach(store.items) { item in
+                ForEach(pageItems) { item in
                     MangaCard(
                         item: item,
                         coverURL: coverURL(for: item),
@@ -88,6 +146,14 @@ struct MangaTabView: View {
                     )
                 }
             }
+            .onAppear { requestPageTranslations() }
+            .onChange(of: pageTitleSignature) { _ in requestPageTranslations() }
+            PaginationBar(
+                page: currentPage,
+                pageCount: pageCount,
+                onPrevious: { page = max(1, currentPage - 1) },
+                onNext: { page = min(pageCount, currentPage + 1) }
+            )
         }
     }
 
@@ -129,6 +195,7 @@ private struct MangaCard: View {
     let item: MangaItem
     let coverURL: URL?
     let onOpen: () -> Void
+    @ObservedObject private var translations = TitleTranslationStore.shared
 
     var body: some View {
         Button(action: onOpen) {
@@ -143,7 +210,7 @@ private struct MangaCard: View {
                     .overlay(formatBadge, alignment: .bottomLeading)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                Text(item.displayTitle)
+                Text(translations.translated(item.displayTitle))
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.primary)
                     .lineLimit(2)
@@ -151,7 +218,7 @@ private struct MangaCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !item.seriesTitle.isEmpty {
-                    Text(item.seriesTitle)
+                    Text(translations.translated(item.seriesTitle))
                         .font(.caption2)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -191,6 +258,7 @@ struct MangaReaderView: View {
     let client: APIClient
 
     @Environment(\.presentationMode) private var presentationMode
+    @ObservedObject private var translations = TitleTranslationStore.shared
     @State private var detail: MangaDetail?
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -211,7 +279,7 @@ struct MangaReaderView: View {
                 Color.white.ignoresSafeArea()
                 content
             }
-            .navigationTitle(item.displayTitle)
+            .navigationTitle(translations.translated(item.displayTitle))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -230,6 +298,7 @@ struct MangaReaderView: View {
         }
         .navigationViewStyle(StackNavigationViewStyle())
         .onAppear {
+            translations.request([item.displayTitle], client: client)
             load()
         }
         .onDisappear {

@@ -6,6 +6,7 @@ import Foundation
 
 struct PlayerScreen: View {
     @ObservedObject var model: PlayerModel
+    @ObservedObject private var translations = TitleTranslationStore.shared
     @State private var sliderValue: Double = 0
     @State private var isScrubbing = false
     @State private var screenScrubStart: Double = 0
@@ -166,7 +167,7 @@ struct PlayerScreen: View {
             }
             .accessibilityLabel("关闭播放器")
 
-            Text(model.item.displayTitle)
+            Text(translations.translated(model.item.displayTitle))
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white)
                 .lineLimit(1)

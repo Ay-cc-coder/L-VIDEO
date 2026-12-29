@@ -20,8 +20,10 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from unittest import mock
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -32,6 +34,20 @@ import server  # noqa: E402
 
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
 
 
 class NameAndRangeTests(unittest.TestCase):
@@ -2259,7 +2275,7 @@ class MangaLibraryTests(unittest.TestCase):
             self.assertEqual(chapter_item["page_count"], 3)
             self.assertEqual(
                 chapter_item["cover_url"],
-                f"/api/manga/{chapter_item['id']}/page/0",
+                f"/api/manga/{chapter_item['id']}/cover",
             )
             detail = library.detail(chapter_item["id"])
             self.assertEqual(detail["page_count"], 3)
@@ -2320,7 +2336,7 @@ class MangaLibraryTests(unittest.TestCase):
             self.assertEqual(item["title"], "Book")
             self.assertEqual(item["series"], "Series")
             self.assertEqual(item["page_count"], 2)
-            self.assertEqual(item["cover_url"], f"/api/manga/{item['id']}/page/0")
+            self.assertEqual(item["cover_url"], f"/api/manga/{item['id']}/cover")
             detail = library.detail(item["id"])
             self.assertEqual([page["index"] for page in detail["pages"]], [0, 1])
             cache_path, content_type = library.page_file(item["id"], 1)
@@ -2328,6 +2344,127 @@ class MangaLibraryTests(unittest.TestCase):
             self.assertEqual(cache_path.name, "page-2.jpg")
             self.assertEqual(cache_path.parent.name, item["id"])
             self.assertEqual(cache_path.read_bytes(), b"\xff\xd8\xff\xd9")
+
+    @staticmethod
+    def _make_image(ffmpeg: str, target: pathlib.Path, width: int, height: int) -> None:
+        code, _stdout, stderr = server._run_command(
+            [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"testsrc=size={width}x{height}",
+                "-frames:v", "1", str(target),
+            ],
+            timeout=30,
+        )
+        if code != 0:
+            raise AssertionError(f"ffmpeg 生成测试图片失败：{stderr}")
+
+    @staticmethod
+    def _image_size(ffprobe: str, path: pathlib.Path) -> tuple[int, int]:
+        code, stdout, stderr = server._run_command(
+            [
+                ffprobe, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", str(path),
+            ],
+            timeout=20,
+        )
+        if code != 0:
+            raise AssertionError(f"ffprobe 读取测试图片失败：{stderr}")
+        stream = json.loads(stdout)["streams"][0]
+        return int(stream["width"]), int(stream["height"])
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg / ffprobe")
+    def test_cover_thumbnail_generation_and_mtime_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            chapter = root / "Series" / "Chapter"
+            chapter.mkdir(parents=True)
+            page = chapter / "1.png"
+            self._make_image(FFMPEG, page, 800, 1200)
+            library = server.MangaLibrary(root, base / "cache", ffmpeg=FFMPEG)
+            item = library.snapshot()["items"][0]
+            cover_path, content_type = library.cover_file(item["id"])
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertEqual(
+                cover_path,
+                base / "cache" / "manga-covers" / f"{item['id']}.jpg",
+            )
+            self.assertEqual(self._image_size(FFPROBE, cover_path), (420, 630))
+            old_cover_mtime = cover_path.stat().st_mtime_ns
+            # 首图变更且 mtime 变新后，封面必须重新生成而不是继续使用旧缓存。
+            self._make_image(FFMPEG, page, 800, 400)
+            source_mtime = max(page.stat().st_mtime_ns, old_cover_mtime) + 1_000_000_000
+            os.utime(page, ns=(source_mtime, source_mtime))
+            regenerated, _ = library.cover_file(item["id"])
+            self.assertEqual(regenerated, cover_path)
+            self.assertEqual(self._image_size(FFPROBE, cover_path), (420, 210))
+
+    def test_cover_falls_back_to_first_page_without_ffmpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            chapter = root / "Series" / "Chapter"
+            chapter.mkdir(parents=True)
+            page = chapter / "1.jpg"
+            page.write_bytes(b"\xff\xd8fallback")
+            library = server.MangaLibrary(root, base / "cache", ffmpeg="")
+            item = library.snapshot()["items"][0]
+            cover_path, content_type = library.cover_file(item["id"])
+            self.assertEqual(cover_path, page.resolve())
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertFalse(
+                (base / "cache" / "manga-covers" / f"{item['id']}.jpg").exists()
+            )
+            # ffmpeg 可执行文件不存在时也要优雅回退，而不是抛出 500。
+            broken = server.MangaLibrary(
+                root, base / "cache-broken", ffmpeg=str(base / "no-such-ffmpeg")
+            )
+            broken_path, broken_type = broken.cover_file(item["id"])
+            self.assertEqual(broken_path, page.resolve())
+            self.assertEqual(broken_type, "image/jpeg")
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg / ffprobe")
+    def test_pdf_cover_uses_rendered_first_page(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            pdf = root / "Series" / "Book.pdf"
+            pdf.parent.mkdir(parents=True)
+            pdf.write_bytes(b"%PDF-1.4\nfake\n")
+            fixture = base / "fixture.jpg"
+            self._make_image(FFMPEG, fixture, 800, 1200)
+            tools = base / "tools"
+            tools.mkdir()
+            pdfinfo = tools / "pdfinfo"
+            pdfinfo.write_text(
+                "#!/bin/sh\nprintf 'Pages:           2\\n'\n",
+                encoding="utf-8",
+            )
+            pdfinfo.chmod(0o755)
+            pdftoppm = tools / "pdftoppm"
+            pdftoppm.write_text(
+                "#!/bin/sh\n"
+                "for arg in \"$@\"; do last=\"$arg\"; done\n"
+                f"cp \"{fixture}\" \"$last.jpg\"\n",
+                encoding="utf-8",
+            )
+            pdftoppm.chmod(0o755)
+            library = server.MangaLibrary(
+                root,
+                base / "cache",
+                pdfinfo=str(pdfinfo),
+                pdftoppm=str(pdftoppm),
+                ffmpeg=FFMPEG,
+            )
+            item = library.snapshot()["items"][0]
+            self.assertEqual(item["type"], "pdf")
+            cover_path, content_type = library.cover_file(item["id"])
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertEqual(
+                cover_path,
+                base / "cache" / "manga-covers" / f"{item['id']}.jpg",
+            )
+            self.assertEqual(self._image_size(FFPROBE, cover_path), (420, 630))
 
 
 class AnimeOrganizerTests(unittest.TestCase):
@@ -2760,6 +2897,7 @@ class MangaHttpApiTests(unittest.TestCase):
                 self.assertEqual(set(listing), {"items", "count", "revision"})
                 self.assertEqual(listing["count"], 1)
                 item = listing["items"][0]
+                self.assertEqual(item["cover_url"], f"/api/manga/{item['id']}/cover")
                 with urllib.request.urlopen(
                     f"{base_url}/api/manga/{item['id']}",
                     timeout=10,
@@ -2782,6 +2920,273 @@ class MangaHttpApiTests(unittest.TestCase):
                         timeout=10,
                     )
                 self.assertEqual(raised.exception.code, 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg / ffprobe")
+    def test_manga_cover_endpoint_returns_jpeg_thumbnail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            chapter = root / "Series" / "Chapter"
+            chapter.mkdir(parents=True)
+            page = chapter / "1.png"
+            MangaLibraryTests._make_image(FFMPEG, page, 800, 1200)
+
+            app = object.__new__(server.App)
+            app.manga = server.MangaLibrary(root, base / "cache", ffmpeg=FFMPEG)
+
+            class Handler(server.Handler):
+                pass
+
+            Handler.app = app  # type: ignore[assignment]
+            httpd = server.ThreadingServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(base_url + "/api/manga", timeout=10) as response:
+                    item = json.loads(response.read().decode("utf-8"))["items"][0]
+                with urllib.request.urlopen(
+                    f"{base_url}/api/manga/{item['id']}/cover",
+                    timeout=10,
+                ) as response:
+                    body = response.read()
+                    self.assertEqual(response.headers.get("Content-Type"), "image/jpeg")
+                self.assertTrue(body.startswith(b"\xff\xd8"))
+                saved = base / "cover.jpg"
+                saved.write_bytes(body)
+                self.assertEqual(
+                    MangaLibraryTests._image_size(FFPROBE, saved),
+                    (420, 630),
+                )
+                with urllib.request.urlopen(
+                    f"{base_url}/api/manga/{item['id']}",
+                    timeout=10,
+                ) as response:
+                    detail = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(
+                    detail["pages"][0]["url"],
+                    f"/api/manga/{item['id']}/page/0",
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+
+class TitleTranslatorTests(unittest.TestCase):
+    @staticmethod
+    def _google_response(translated: str, source: str = "") -> _FakeHTTPResponse:
+        data = [[[translated, source, None, None]], None, "ja"]
+        return _FakeHTTPResponse(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+    @staticmethod
+    def _query_from_request(request: urllib.request.Request) -> tuple[str, str]:
+        body = (request.data or b"").decode("utf-8")
+        query = urllib.parse.parse_qs(body)["q"][0]
+        return request.full_url, query
+
+    def test_skips_non_kana_batches_and_uses_disk_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            titles = [f"日本語のタイトル{i}" for i in range(25)]
+            texts = ["中文标题", "English Title", "日本語"] + titles
+            captured: list[tuple[str, str]] = []
+
+            def fake_urlopen(request: urllib.request.Request, timeout: float = 10):
+                url, query = self._query_from_request(request)
+                captured.append((url, query))
+                translated = "\n".join("译:" + line for line in query.split("\n"))
+                return self._google_response(translated, query)
+
+            with mock.patch.object(server.urllib.request, "urlopen", fake_urlopen):
+                result = server.TitleTranslator(base / "cache").translate(texts)
+            self.assertEqual(len(captured), 2)
+            self.assertEqual(
+                [len(query.split("\n")) for _url, query in captured],
+                [20, 5],
+            )
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(captured[0][0]).query)
+            self.assertEqual(params["client"], ["gtx"])
+            self.assertEqual(params["sl"], ["auto"])
+            self.assertEqual(params["tl"], ["zh-CN"])
+            self.assertEqual(params["dt"], ["t"])
+            self.assertNotIn("中文标题", result["translations"])
+            self.assertNotIn("English Title", result["translations"])
+            self.assertNotIn("日本語", result["translations"])
+            for title in titles:
+                self.assertEqual(result["translations"][title], "译:" + title)
+            self.assertNotIn("error", result)
+            cache_file = base / "cache" / "title_translations.json"
+            self.assertTrue(cache_file.is_file())
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(cached["日本語のタイトル0"], "译:日本語のタイトル0")
+
+            def fail_urlopen(request: urllib.request.Request, timeout: float = 10):
+                raise AssertionError("重复请求应直接使用磁盘缓存")
+
+            with mock.patch.object(server.urllib.request, "urlopen", fail_urlopen):
+                again = server.TitleTranslator(base / "cache").translate(texts)
+            self.assertEqual(again["translations"], result["translations"])
+
+    def test_preserves_newlines_in_batch_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+
+            def fake_urlopen(request: urllib.request.Request, timeout: float = 10):
+                _url, query = self._query_from_request(request)
+                translated = "\n".join("译:" + line for line in query.split("\n"))
+                return self._google_response(translated, query)
+
+            with mock.patch.object(server.urllib.request, "urlopen", fake_urlopen):
+                result = server.TitleTranslator(base / "cache").translate(
+                    ["はじめの話\nつづきの話", "さいごの話"]
+                )
+            self.assertEqual(
+                result["translations"]["はじめの話\nつづきの話"],
+                "译:はじめの話\n译:つづきの話",
+            )
+            self.assertEqual(result["translations"]["さいごの話"], "译:さいごの話")
+            self.assertNotIn("error", result)
+
+    def test_falls_back_per_title_when_line_count_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            calls: list[str] = []
+
+            def fake_urlopen(request: urllib.request.Request, timeout: float = 10):
+                _url, query = self._query_from_request(request)
+                calls.append(query)
+                if query == "はじめの話\nつづきの話\nさいごの話":
+                    return self._google_response("行数不一致", query)
+                translated = "\n".join("译:" + line for line in query.split("\n"))
+                return self._google_response(translated, query)
+
+            with mock.patch.object(server.urllib.request, "urlopen", fake_urlopen):
+                result = server.TitleTranslator(base / "cache").translate(
+                    ["はじめの話\nつづきの話", "さいごの話"]
+                )
+            self.assertEqual(
+                calls,
+                [
+                    "はじめの話\nつづきの話\nさいごの話",
+                    "はじめの話\nつづきの話",
+                    "さいごの話",
+                ],
+            )
+            self.assertEqual(
+                result["translations"]["はじめの話\nつづきの話"],
+                "译:はじめの話\n译:つづきの話",
+            )
+            self.assertEqual(result["translations"]["さいごの話"], "译:さいごの話")
+            self.assertNotIn("error", result)
+
+    def test_network_failure_keeps_partial_translations_and_reports_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            texts = [f"タイトル{i}" for i in range(25)]
+            calls: list[str] = []
+
+            def fake_urlopen(request: urllib.request.Request, timeout: float = 10):
+                _url, query = self._query_from_request(request)
+                calls.append(query)
+                if len(query.split("\n")) == 20:
+                    translated = "\n".join("译:" + line for line in query.split("\n"))
+                    return self._google_response(translated, query)
+                raise urllib.error.URLError("offline")
+
+            with mock.patch.object(server.time, "sleep", return_value=None), \
+                    mock.patch.object(server.urllib.request, "urlopen", fake_urlopen):
+                result = server.TitleTranslator(base / "cache").translate(texts)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(result["translations"]), 20)
+            self.assertIn("error", result)
+
+
+class TranslateHttpApiTests(unittest.TestCase):
+    def test_translate_endpoint_validation_and_mocked_google(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            app = object.__new__(server.App)
+            app.title_translator = server.TitleTranslator(base / "cache")
+
+            class Handler(server.Handler):
+                pass
+
+            Handler.app = app  # type: ignore[assignment]
+            httpd = server.ThreadingServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            local_urlopen = urllib.request.urlopen
+            try:
+                port = httpd.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+
+                def post(payload: object = None, raw: bytes = None) -> tuple[int, dict]:
+                    data = raw if raw is not None else json.dumps(payload).encode("utf-8")
+                    request = urllib.request.Request(
+                        base_url + "/api/translate",
+                        data=data,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with local_urlopen(request, timeout=10) as response:
+                            return response.status, json.loads(
+                                response.read().decode("utf-8")
+                            )
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+                invalid_payloads = [
+                    ({"texts": []}, None),
+                    ({"texts": ["a"] * 81}, None),
+                    ({"texts": ["漢" * 6001]}, None),
+                    ({"texts": "not-a-list"}, None),
+                    ({"texts": [1]}, None),
+                    (None, b"not-json"),
+                ]
+                for payload, raw in invalid_payloads:
+                    with self.subTest(payload=payload, raw=raw):
+                        status, _body = post(payload, raw)
+                        self.assertEqual(status, 400)
+
+                def fail_urlopen(request: urllib.request.Request, timeout: float = 10):
+                    raise AssertionError("不含假名的标题不应触发翻译请求")
+
+                with mock.patch.object(server.urllib.request, "urlopen", fail_urlopen):
+                    status, body = post({"texts": ["中文标题", "English Title"]})
+                self.assertEqual(status, 200)
+                self.assertEqual(body, {"translations": {}})
+
+                def fake_urlopen(request: urllib.request.Request, timeout: float = 10):
+                    _url, query = TitleTranslatorTests._query_from_request(request)
+                    translated = "\n".join("译:" + line for line in query.split("\n"))
+                    return TitleTranslatorTests._google_response(translated, query)
+
+                with mock.patch.object(server.urllib.request, "urlopen", fake_urlopen):
+                    status, body = post({"texts": ["日本語のタイトル"]})
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    body,
+                    {"translations": {"日本語のタイトル": "译:日本語のタイトル"}},
+                )
+
+                def broken_urlopen(request: urllib.request.Request, timeout: float = 10):
+                    raise urllib.error.URLError("offline")
+
+                with mock.patch.object(server.time, "sleep", return_value=None), \
+                        mock.patch.object(
+                            server.urllib.request, "urlopen", broken_urlopen
+                        ):
+                    status, body = post({"texts": ["失敗テスト"]})
+                self.assertEqual(status, 200)
+                self.assertEqual(body["translations"], {})
+                self.assertIn("error", body)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

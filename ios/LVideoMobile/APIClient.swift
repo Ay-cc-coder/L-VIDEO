@@ -59,6 +59,43 @@ final class APIClient {
         request(url: url, method: "GET", body: nil, timeout: 30, completion: completion)
     }
 
+    /// 批量翻译标题。服务端只翻译包含日文假名的文本，
+    /// 单次最多 80 条；网络失败或部分失败时调用方应回退到原文。
+    func translate(
+        texts: [String],
+        completion: @escaping (Result<[String: String], Error>) -> Void
+    ) {
+        guard let url = resolveURL("/api/translate") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        guard !texts.isEmpty else {
+            completion(.success([:]))
+            return
+        }
+        let body: [String: Any] = ["texts": texts]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(APIClientError(message: "无法构造翻译请求")))
+            return
+        }
+        // 翻译结果的 key 是原始标题，必须保留原始大小写与下划线，
+        // 不能使用 convertFromSnakeCase，否则部分 key 会被改写而匹配不到。
+        request(
+            url: url,
+            method: "POST",
+            body: data,
+            timeout: 30,
+            keyDecodingStrategy: .useDefaultKeys
+        ) { (result: Result<TranslationResponse, Error>) in
+            switch result {
+            case .success(let response):
+                completion(.success(response.translations ?? [:]))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
     func mangaDetail(id: String, completion: @escaping (Result<MangaDetail, Error>) -> Void) {
         let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         guard let url = resolveURL("/api/manga/\(escaped)") else {
@@ -136,7 +173,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.2", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {
@@ -181,6 +218,7 @@ final class APIClient {
         guard let url = resolveURL("/api/session/\(escaped)/stop") else { return }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "POST"
+        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
     }
 
@@ -189,11 +227,13 @@ final class APIClient {
         method: String,
         body: Data?,
         timeout: TimeInterval = 20,
+        keyDecodingStrategy: JSONDecoder.KeyDecodingStrategy = .convertFromSnakeCase,
         completion: @escaping (Result<T, Error>) -> Void
     ) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
         if let body = body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -208,7 +248,7 @@ final class APIClient {
             } else if let data = data {
                 do {
                     let decoder = JSONDecoder()
-                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+                    decoder.keyDecodingStrategy = keyDecodingStrategy
                     result = .success(try decoder.decode(T.self, from: data))
                 } catch {
                     result = .failure(APIClientError(message: "服务器返回的数据无法解析：\(error.localizedDescription)"))
@@ -234,4 +274,9 @@ final class APIClient {
 
 private struct DeleteResponse: Decodable {
     let ok: Bool?
+}
+
+private struct TranslationResponse: Decodable {
+    let translations: [String: String]?
+    let error: String?
 }
