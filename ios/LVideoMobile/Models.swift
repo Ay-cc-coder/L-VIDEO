@@ -40,6 +40,12 @@ struct MediaItem: Decodable, Identifiable {
     let progress: PlaybackProgress?
     let subtitles: [SubtitleTrack]?
     let category: String?
+    // 动漫系列信息由服务端按“直接父目录”标注；旧服务端可能完全不返回这些字段。
+    let animeSeriesKey: String?
+    let animeSeriesTitle: String?
+    let animeSeriesIndex: Int?
+    let animeSeriesCount: Int?
+    let animeSeriesPath: String?
 
     var displayTitle: String {
         let value = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,6 +55,26 @@ struct MediaItem: Decodable, Identifiable {
     var isPlayable: Bool { playable == true }
     var canDirectPlay: Bool { directPlayable == true }
     var isIso: Bool { iso == true }
+
+    /// 是否动漫视频。与 Web 端一致，优先使用服务端 category；旧数据缺少该字段时按“影视”处理。
+    var isAnime: Bool { mediaCategory == "动漫" }
+
+    /// 是否已看完：服务端明确标记，或沿用现有“95% / 距离结尾 5 秒”的判定规则。
+    var isFinished: Bool {
+        if progress?.finished == true { return true }
+        guard let progress = progress else { return false }
+        let position = max(0, progress.position)
+        let total = progress.duration > 0 ? progress.duration : max(0, media?.duration ?? 0)
+        guard total > 0 else { return false }
+        return position / total >= 0.95 || (total > 10 && position >= total - 5)
+    }
+
+    /// 系列中的集数序号；优先使用服务端系列序号，其次使用元数据里的集数。
+    var animeEpisodeNumber: Int? {
+        if let index = animeSeriesIndex, index > 0 { return index }
+        if let episode = episode, episode > 0 { return episode }
+        return nil
+    }
 
     /// 服务端提供的视频大类（“影视”或“动漫”）。旧服务端缺少该字段时默认归入“影视”。
     var mediaCategory: String {

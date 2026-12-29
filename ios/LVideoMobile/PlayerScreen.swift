@@ -92,6 +92,11 @@ struct PlayerScreen: View {
                 fastForwardBadge
                     .transition(.opacity)
             }
+
+            if model.playlistCompleted {
+                playlistCompletionOverlay
+                    .transition(.opacity)
+            }
         }
         .animation(.easeInOut(duration: 0.18), value: controlsVisible)
         .animation(.easeInOut(duration: 0.15), value: isScrubbing)
@@ -416,6 +421,49 @@ struct PlayerScreen: View {
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.68))
         .cornerRadius(12)
+    }
+
+    /// 系列最后一集播放完毕后的完成界面。播放器本身不会在 VOD 窗口结束时关闭，
+    /// 只有这里或用户手动关闭才会退出。
+    private var playlistCompletionOverlay: some View {
+        let seriesName = (model.seriesTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return ZStack {
+            Color.black.opacity(0.72)
+                .ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 46))
+                    .foregroundColor(Color.accentColor)
+                Text(seriesName.isEmpty ? "播放完毕" : seriesName)
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                Text("已播放完最后一集，观看记录已保存。")
+                    .font(.footnote)
+                    .foregroundColor(.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    model.close()
+                } label: {
+                    Text("返回")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.accentColor)
+                        .cornerRadius(12)
+                }
+                .padding(.top, 4)
+            }
+            .padding(22)
+            .frame(maxWidth: 320)
+            .background(Color.black.opacity(0.86))
+            .cornerRadius(18)
+            .padding(.horizontal, 28)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     private var loadingView: some View {

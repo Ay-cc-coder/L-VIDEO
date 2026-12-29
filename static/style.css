@@ -4562,3 +4562,191 @@ kbd {
   background: rgba(255, 255, 255, 0.11);
   color: #ffffff;
 }
+
+/* ---- 动漫电视剧/系列视图 ---- */
+
+.series-card {
+  cursor: pointer;
+}
+
+
+.series-progress {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 6;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  pointer-events: none;
+}
+
+.series-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.series-dialog {
+  width: min(820px, calc(100% - 28px));
+}
+
+.series-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.series-progress-text {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.series-episodes {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: min(56vh, 520px);
+  margin-top: 14px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.series-episode {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.series-episode-play {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.series-episode-play:hover,
+.series-episode-play:focus-visible {
+  border-color: rgba(242, 179, 95, 0.35);
+  background: rgba(242, 179, 95, 0.08);
+}
+
+.series-episode-index {
+  flex: none;
+  width: 24px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.series-episode-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.series-episode-title {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.series-episode-meta {
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.series-episode-check {
+  flex: none;
+  color: var(--mint);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.series-episode.is-finished .series-episode-play {
+  border-color: rgba(127, 224, 200, 0.18);
+}
+
+.series-episode-detail {
+  flex: none;
+  align-self: center;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.series-episode-detail:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .series-dialog {
+    width: calc(100% - 16px);
+  }
+  .series-episode-detail {
+    padding: 0 8px;
+  }
+}
+
+.series-quick-play {
+  position: absolute;
+  right: 10px;
+  bottom: 14px;
+  z-index: 7;
+  display: grid;
+  pointer-events: auto;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255, 251, 244, 0.95);
+  color: #181108;
+  cursor: pointer;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.36);
+}
+
+.series-quick-play svg {
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+}
+
+.series-quick-play:hover,
+.series-quick-play:focus-visible {
+  background: #fff;
+}

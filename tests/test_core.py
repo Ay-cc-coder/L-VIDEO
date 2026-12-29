@@ -262,6 +262,132 @@ Line two</plot><genre>Sci-Fi</genre>
             self.assertEqual(episode_item["poster_source"], "parent")
             self.assertEqual(episode_item["poster_label"], "剧集海报")
 
+    def test_anime_series_metadata_and_ignored_items(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            legacy = base / "library"
+            anime_root = base / "cartoon"
+            videos = [
+                anime_root / "妹妹的日常" / "01.mp4",
+                anime_root / "妹妹的日常" / "2.mp4",
+                anime_root / "妹妹的日常" / "10.mp4",
+                anime_root / "妹妹的日常" / "测试_11.mp4",
+                anime_root / "妹妹的日常" / "预览" / "12.mp4",
+                anime_root / "AI 成人短剧4部" / "连载中-催眠神瞳" / "01.mp4",
+                anime_root / "AI 成人短剧4部" / "连载中-9PM-黑暗圣经 AI成人短剧" / "第一季" / "01.mp4",
+                anime_root / "AI 成人短剧4部" / "连载中-9PM-黑暗圣经 AI成人短剧" / "第一季" / "02.mp4",
+                anime_root / "孤立.mp4",
+                legacy / "动漫" / "旧系列" / "ep1.mp4",
+                legacy / "动漫" / "旧系列" / "ep2.mp4",
+                legacy / "动漫" / "旧系列" / "预览" / "ep3.mp4",
+                legacy / "动漫" / "旧系列" / "测试.mp4",
+                legacy / "电影" / "test.mp4",
+                legacy / "电影" / "sample.mp4",
+            ]
+            for path in videos:
+                _make_video(path)
+
+            library = server.Library(
+                roots=[legacy.resolve(), anime_root.resolve()],
+                cache_dir=base / "cache",
+                nfo_reader=server.NfoReader(),
+                ffprobe=FFPROBE,
+            )
+            library.start()
+            try:
+                snapshot = _wait_snapshot(
+                    library,
+                    lambda value: value["count"] == 11 and not value["scanning"],
+                    timeout=20,
+                )
+            finally:
+                library.stop()
+            self.assertIsNone(snapshot["scan_error"])
+            self.assertEqual(snapshot["count"], 11)
+            by_path = {pathlib.Path(item["path"]): item for item in snapshot["items"]}
+
+            ignored = [
+                anime_root / "妹妹的日常" / "测试_11.mp4",
+                anime_root / "妹妹的日常" / "预览" / "12.mp4",
+                legacy / "动漫" / "旧系列" / "预览" / "ep3.mp4",
+                legacy / "动漫" / "旧系列" / "测试.mp4",
+            ]
+            for path in ignored:
+                self.assertNotIn(path, by_path)
+
+            for name in ("test.mp4", "sample.mp4"):
+                movie = by_path[legacy / "电影" / name]
+                self.assertEqual(movie["category"], "影视")
+                self.assertNotIn("anime_series_key", movie)
+
+            sister_items = sorted(
+                (
+                    item for item in snapshot["items"]
+                    if item.get("anime_series_path") == "妹妹的日常"
+                ),
+                key=lambda item: item["anime_series_index"],
+            )
+            self.assertEqual(
+                [item["filename"] for item in sister_items],
+                ["01.mp4", "2.mp4", "10.mp4"],
+            )
+            self.assertEqual([item["anime_series_index"] for item in sister_items], [1, 2, 3])
+            self.assertEqual({item["anime_series_count"] for item in sister_items}, {3})
+            self.assertEqual({item["anime_series_title"] for item in sister_items}, {"妹妹的日常"})
+            self.assertEqual(len({item["anime_series_key"] for item in sister_items}), 1)
+            sister_key = sister_items[0]["anime_series_key"]
+            self.assertEqual(len(sister_key), 16)
+            int(sister_key, 16)
+
+            ai_item = by_path[
+                anime_root / "AI 成人短剧4部" / "连载中-催眠神瞳" / "01.mp4"
+            ]
+            self.assertEqual(ai_item["anime_series_title"], "连载中-催眠神瞳")
+            self.assertEqual(
+                ai_item["anime_series_path"],
+                "AI 成人短剧4部/连载中-催眠神瞳",
+            )
+            self.assertEqual(ai_item["anime_series_count"], 1)
+
+            season_items = sorted(
+                (
+                    item for item in snapshot["items"]
+                    if item.get("anime_series_title") == "第一季"
+                ),
+                key=lambda item: item["anime_series_index"],
+            )
+            self.assertEqual([item["anime_series_index"] for item in season_items], [1, 2])
+            self.assertEqual({item["anime_series_count"] for item in season_items}, {2})
+            self.assertEqual(
+                season_items[0]["anime_series_path"],
+                "AI 成人短剧4部/连载中-9PM-黑暗圣经 AI成人短剧/第一季",
+            )
+            self.assertNotEqual(season_items[0]["anime_series_key"], ai_item["anime_series_key"])
+
+            legacy_items = sorted(
+                (
+                    item for item in snapshot["items"]
+                    if item.get("anime_series_path") == "旧系列"
+                ),
+                key=lambda item: item["anime_series_index"],
+            )
+            self.assertEqual([item["anime_series_index"] for item in legacy_items], [1, 2])
+            self.assertEqual({item["anime_series_count"] for item in legacy_items}, {2})
+            self.assertEqual({item["anime_series_title"] for item in legacy_items}, {"旧系列"})
+            self.assertNotEqual(legacy_items[0]["anime_series_key"], sister_key)
+
+            orphan = by_path[anime_root / "孤立.mp4"]
+            self.assertEqual(orphan["anime_series_title"], "未分类")
+            self.assertEqual(orphan["anime_series_path"], "")
+            self.assertEqual(orphan["anime_series_count"], 1)
+            self.assertEqual(orphan["anime_series_index"], 1)
+
+            for item in snapshot["items"]:
+                if item["category"] != "动漫":
+                    continue
+                self.assertEqual(len(item["anime_series_key"]), 16)
+                int(item["anime_series_key"], 16)
+
 
 @unittest.skipUnless(FFMPEG and FFPROBE, "需要 ffmpeg 与 ffprobe")
 class LiveWatchTests(unittest.TestCase):
@@ -370,6 +496,12 @@ class CommandBuilderTests(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("-muxdelay") + 1], "0")
                     self.assertIn("-muxpreload", cmd)
                     self.assertEqual(cmd[cmd.index("-muxpreload") + 1], "0")
+                    if name == "cuda":
+                        self.assertIn("-extra_hw_frames", cmd)
+                        self.assertEqual(cmd[cmd.index("-extra_hw_frames") + 1], "8")
+                        self.assertLess(cmd.index("-extra_hw_frames"), cmd.index("-i"))
+                    else:
+                        self.assertNotIn("-extra_hw_frames", cmd)
                 cuda_cmd, *_ = manager._build_command(item, methods["cuda"], "720", cache / "out")
                 self.assertIn("scale_cuda=w=1280:h=720:format=nv12", cuda_cmd)
 
@@ -414,6 +546,57 @@ class CommandBuilderTests(unittest.TestCase):
                 )
                 self.assertEqual((width, height), (360, 640))
                 self.assertIn("scale=360:640:flags=bicubic,format=yuv420p", portrait_cmd)
+            finally:
+                manager.shutdown()
+
+    def test_cuda_retries_once_before_other_hardware(self) -> None:
+        cuda = server.TranscodeMethod("cuda", "CUDA", "CUDA", "CUDA", "0")
+        vaapi = server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128")
+        qsv = server.TranscodeMethod("qsv", "QSV", "QSV", "QSV", "/dev/dri/renderD128")
+        expanded = server.PlaybackManager._retry_methods([cuda, vaapi, qsv])
+        self.assertEqual([method.id for method in expanded], ["cuda", "cuda", "vaapi", "qsv"])
+        self.assertEqual(
+            [method.id for method in server.PlaybackManager._retry_methods([vaapi])],
+            ["vaapi"],
+        )
+
+        class FakeSession:
+            token = "fake-session"
+            start = 0.0
+            dimensions = "1920x1080"
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            hardware = server.HardwareDetector(None, cache)
+            hardware.methods = [cuda, vaapi]
+            manager = server.PlaybackManager(ffmpeg="ffmpeg", cache_dir=cache, hardware=hardware)
+            calls: list[str] = []
+
+            def fake_start(item, method, quality, label, start=0.0, vod=False, window=None):
+                calls.append(method.id)
+                if method.id == "cuda":
+                    raise server.PlaybackError("CUDA 启动失败")
+                return FakeSession()
+
+            manager._start_hls = fake_start  # type: ignore[method-assign]
+            item = {
+                "id": "test-item",
+                "path": str(cache / "input.mp4"),
+                "direct_playable": False,
+                "media": {
+                    "duration": 60,
+                    "video": {
+                        "width": 1920, "height": 1080, "fps": 24.0,
+                        "index": 0, "rotation": 0,
+                    },
+                    "audio": {"index": 1},
+                },
+            }
+            try:
+                response = manager.play(item, mode="auto", quality="1080", start=0)
+                self.assertEqual(calls, ["cuda", "cuda", "vaapi"])
+                self.assertEqual(response["method"], "vaapi")
+                self.assertTrue(response["fallback"])
             finally:
                 manager.shutdown()
 
@@ -1732,6 +1915,84 @@ class MediaCategoryTests(unittest.TestCase):
         self.assertEqual(server.video_category("某人/作品/01.mp4", "/media/library"), "影视")
 
 
+class AnimeIgnoreRulesTests(unittest.TestCase):
+    def test_ignore_names_and_english_token_boundaries(self) -> None:
+        for name in (
+            "预览图.jpg", "测试视频.mp4", "废案", "无主题片段",
+            "其他", "已废", "预告", "临时",
+            "preview.mp4", "Sample_01.mkv", "my.test.video.mp4",
+            "Trailer.mp4", "debug",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(server.is_ignored_media_name(name))
+        for name in (
+            "latest.mp4", "contest.mp4", "attest.mkv",
+            "testament.mp4", "Series A", "Teste.mp4",
+            "extras", "11.5、EXTRA-卿卿怒骂黄毛一分钟.mp4",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(server.is_ignored_media_name(name))
+        self.assertTrue(server.is_ignored_anime_path("剧集/预览/第01集.mp4"))
+        self.assertTrue(server.is_ignored_anime_path("剧集/test/第01集.mp4"))
+        self.assertFalse(server.is_ignored_anime_path("剧集/latest/第01集.mp4"))
+
+
+class AnimeSeriesPayloadTests(unittest.TestCase):
+    class FakeLibrary:
+        def __init__(self, items: list[dict]) -> None:
+            self.items = items
+
+        def snapshot(self) -> dict:
+            return {"items": self.items, "scanning": False}
+
+    class FakeProgress:
+        def prune(self, _valid_ids) -> None:
+            pass
+
+        def all(self) -> dict:
+            return {}
+
+    def test_library_payload_adds_series_metadata_for_anime(self) -> None:
+        items = [
+            {
+                "id": "b", "category": "动漫", "root": "/media/cartoon",
+                "relative_path": "妹妹的日常/02.mp4", "filename": "02.mp4",
+            },
+            {
+                "id": "a", "category": "动漫", "root": "/media/cartoon",
+                "relative_path": "妹妹的日常/01.mp4", "filename": "01.mp4",
+            },
+            {
+                "id": "c", "category": "动漫", "root": "/media/cartoon",
+                "relative_path": "妹妹的日常/10.mp4", "filename": "10.mp4",
+            },
+            {
+                "id": "d", "category": "影视", "root": "/media/library",
+                "relative_path": "电影/01.mp4", "filename": "01.mp4",
+            },
+        ]
+        app = object.__new__(server.App)
+        app.library = self.FakeLibrary(items)
+        app.playback_progress = self.FakeProgress()
+        payload = app.library_payload()
+        by_id = {item["id"]: item for item in payload["items"]}
+        self.assertEqual(
+            [by_id[item_id]["anime_series_index"] for item_id in ("a", "b", "c")],
+            [1, 2, 3],
+        )
+        self.assertEqual({by_id[item_id]["anime_series_count"] for item_id in ("a", "b", "c")}, {3})
+        self.assertEqual(
+            {by_id[item_id]["anime_series_title"] for item_id in ("a", "b", "c")},
+            {"妹妹的日常"},
+        )
+        self.assertEqual(
+            {by_id[item_id]["anime_series_path"] for item_id in ("a", "b", "c")},
+            {"妹妹的日常"},
+        )
+        self.assertEqual(len({by_id[item_id]["anime_series_key"] for item_id in ("a", "b", "c")}), 1)
+        self.assertNotIn("anime_series_key", by_id["d"])
+
+
 class MangaLibraryTests(unittest.TestCase):
     def test_scan_image_directories_in_natural_page_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1837,6 +2098,14 @@ class MangaLibraryTests(unittest.TestCase):
 
 
 class AnimeOrganizerTests(unittest.TestCase):
+    @staticmethod
+    def _target_files(target: pathlib.Path) -> set[str]:
+        files: set[str] = set()
+        for current, _dirnames, filenames in os.walk(target):
+            for name in filenames:
+                files.add(pathlib.Path(current, name).relative_to(target).as_posix())
+        return files
+
     def _make_tree(self, base: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         (base / "library").mkdir()
         source = base / "source"
@@ -1858,14 +2127,16 @@ class AnimeOrganizerTests(unittest.TestCase):
             self.assertEqual(plan["kind"], "anime")
             self.assertEqual(plan["source"], str(source))
             self.assertEqual(plan["target"], str(target))
-            self.assertEqual(plan["summary"]["files"], 4)
-            self.assertEqual(plan["summary"]["new"], 4)
+            self.assertEqual(plan["summary"]["files"], 3)
+            self.assertEqual(plan["summary"]["new"], 3)
             self.assertEqual(plan["summary"]["exists"], 0)
             self.assertEqual(plan["summary"]["conflicts"], 0)
-            self.assertEqual(plan["summary"]["bytes"], 20)
+            self.assertEqual(plan["summary"]["bytes"], 15)
             self.assertEqual(plan["summary"]["video_count"], 2)
+            self.assertEqual(plan["summary"]["ignored"], 1)
+            self.assertEqual(plan["summary"]["removed"], 0)
             groups = {group["series"]: group for group in plan["groups"]}
-            self.assertEqual(set(groups), {"", "Series A", "Series B"})
+            self.assertEqual(set(groups), {"Series A", "Series B"})
             self.assertEqual(groups["Series A"]["video_count"], 1)
             self.assertEqual(
                 [entry["status"] for entry in groups["Series A"]["files"]],
@@ -1875,25 +2146,27 @@ class AnimeOrganizerTests(unittest.TestCase):
             result = organizer.execute()
             self.assertTrue(result["ok"])
             self.assertEqual(result["kind"], "anime")
-            self.assertEqual(result["linked"], 4)
+            self.assertEqual(result["linked"], 3)
             self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["removed"], 0)
             self.assertEqual(result["conflicts"], [])
             self.assertEqual(result["errors"], [])
             for relative in (
                 "Series A/ep1.mp4",
                 "Series A/subs/ep1.srt",
                 "Series B/movie.mkv",
-                "loose.txt",
             ):
                 self.assertTrue(
                     os.path.samefile(source / relative, target / relative),
                     relative,
                 )
+            self.assertFalse((target / "loose.txt").exists())
             self.assertTrue((source / "Series A" / "ep1.mp4").is_file())
 
             again = organizer.execute()
             self.assertEqual(again["linked"], 0)
-            self.assertEqual(again["skipped"], 4)
+            self.assertEqual(again["skipped"], 3)
+            self.assertEqual(again["removed"], 0)
             self.assertEqual(again["conflicts"], [])
             self.assertEqual(again["errors"], [])
             self.assertEqual(
@@ -1915,9 +2188,9 @@ class AnimeOrganizerTests(unittest.TestCase):
             organizer = server.AnimeOrganizer(source, target)
             plan = organizer.plan()
             self.assertEqual(plan["summary"]["conflicts"], 1)
-            self.assertEqual(plan["summary"]["new"], 3)
+            self.assertEqual(plan["summary"]["new"], 2)
             result = organizer.execute()
-            self.assertEqual(result["linked"], 3)
+            self.assertEqual(result["linked"], 2)
             self.assertEqual(result["skipped"], 0)
             self.assertEqual(len(result["conflicts"]), 1)
             self.assertEqual(result["errors"], [])
@@ -1928,6 +2201,121 @@ class AnimeOrganizerTests(unittest.TestCase):
                     target / "Series B" / "movie.mkv",
                 )
             )
+
+    def test_ignores_preview_test_and_images(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "library").mkdir()
+            source = base / "source"
+            target = base / "library" / "动漫"
+            kept = [
+                "妹妹的日常/01.mp4",
+                "妹妹的日常/02.mp4",
+                "Series/latest.mp4",
+                "Series/contest.mp4",
+                "Series/11.5、EXTRA-卿卿怒骂黄毛一分钟.mp4",
+                "Series/subs/latest.srt",
+            ]
+            ignored = [
+                "妹妹的日常/测试_03.mp4",
+                "妹妹的日常/预览/04.mp4",
+                "Series/preview.mp4",
+                "Series/sample_01.mp4",
+                "Series/preview/bonus.mp4",
+                "Series/Season 1/test/01.mp4",
+                "Series/cover.jpg",
+                "Series/notes.txt",
+            ]
+            for relative in kept + ignored:
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"data")
+
+            organizer = server.AnimeOrganizer(source, target)
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["files"], len(kept))
+            self.assertEqual(plan["summary"]["new"], len(kept))
+            self.assertEqual(plan["summary"]["video_count"], 5)
+            self.assertEqual(plan["summary"]["ignored"], len(ignored))
+            planned = {
+                pathlib.Path(entry["target"]).relative_to(target).as_posix()
+                for group in plan["groups"]
+                for entry in group["files"]
+            }
+            self.assertEqual(planned, set(kept))
+
+            result = organizer.execute()
+            self.assertEqual(result["linked"], len(kept))
+            self.assertEqual(result["removed"], 0)
+            self.assertEqual(result["conflicts"], [])
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(self._target_files(target), set(kept))
+            for relative in kept:
+                self.assertTrue(os.path.samefile(source / relative, target / relative), relative)
+            for relative in ignored:
+                self.assertFalse((target / relative).exists(), relative)
+
+    def test_cleanup_removes_only_same_inode_ignored_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "library").mkdir()
+            source = base / "source"
+            target = base / "library" / "动漫"
+            kept = ["Series A/ep1.mp4", "Series A/sub.srt"]
+            ignored_linked = [
+                "Series A/cover.jpg",
+                "Series A/测试.mp4",
+                "Series A/预览/ep2.mp4",
+                "Series A/废案/deep/ep3.mp4",
+                "Series A/notes.txt",
+            ]
+            different = "Series A/Sample.mp4"
+            for relative in kept + ignored_linked + [different]:
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"source-" + relative.encode("utf-8"))
+            for relative in kept + ignored_linked:
+                target_path = target / relative
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                os.link(source / relative, target_path)
+            different_target = target / different
+            different_target.parent.mkdir(parents=True, exist_ok=True)
+            different_target.write_bytes(b"different inode")
+            unrelated = target / "Series A" / "unrelated.mp4"
+            unrelated.write_bytes(b"unrelated")
+
+            organizer = server.AnimeOrganizer(source, target)
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["files"], len(kept))
+            self.assertEqual(plan["summary"]["ignored"], len(ignored_linked) + 1)
+            self.assertEqual(plan["summary"]["removed"], len(ignored_linked))
+
+            result = organizer.execute()
+            self.assertEqual(result["linked"], 0)
+            self.assertEqual(result["skipped"], len(kept))
+            self.assertEqual(result["removed"], len(ignored_linked))
+            self.assertEqual(result["conflicts"], [])
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(
+                self._target_files(target),
+                set(kept) | {different, "Series A/unrelated.mp4"},
+            )
+            self.assertFalse((target / "Series A" / "预览").exists())
+            self.assertFalse((target / "Series A" / "废案").exists())
+            self.assertTrue(target.is_dir())
+            self.assertEqual(different_target.read_bytes(), b"different inode")
+            self.assertEqual(unrelated.read_bytes(), b"unrelated")
+            for relative in kept:
+                self.assertTrue(os.path.samefile(source / relative, target / relative), relative)
+            for relative in kept + ignored_linked + [different]:
+                self.assertTrue((source / relative).is_file(), relative)
+
+            again = organizer.execute()
+            self.assertEqual(again["linked"], 0)
+            self.assertEqual(again["skipped"], len(kept))
+            self.assertEqual(again["removed"], 0)
+            self.assertEqual(again["conflicts"], [])
+            self.assertEqual(again["errors"], [])
 
     def test_unavailable_source_returns_4xx_on_execute(self) -> None:
         with tempfile.TemporaryDirectory() as td:

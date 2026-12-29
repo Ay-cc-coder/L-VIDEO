@@ -4,12 +4,19 @@ import Combine
 import UIKit
 
 final class PlayerModel: ObservableObject {
-    let item: MediaItem
+    /// 当前剧集。系列播放时会在每集结束后更新。
+    @Published private(set) var item: MediaItem
     private let client: APIClient
     private let allowDirectPlay: Bool
     let player = AVPlayer()
 
     var onRequestClose: (() -> Void)?
+
+    /// 系列播放队列及当前位置。单视频播放时队列只包含当前视频。
+    private let playlist: [MediaItem]
+    private var playlistIndex: Int
+    private let isSeriesPlayback: Bool
+    let seriesTitle: String?
 
     @Published var quality: String
     @Published var mode: String = ""
@@ -29,6 +36,8 @@ final class PlayerModel: ObservableObject {
     @Published var subtitleError: String?
     @Published var duration: Double
     @Published var errorMessage: String?
+    /// 系列最后一集播放完毕；仅系列播放时使用，单视频播放不会置位。
+    @Published private(set) var playlistCompleted = false
 
     private var timeObserver: Any?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -52,10 +61,24 @@ final class PlayerModel: ObservableObject {
     private var prefetchedResponse: PlaybackResponse?
     private var prefetchedSessionToken: String?
 
-    init(item: MediaItem, client: APIClient, initialQuality: String, allowDirectPlay: Bool) {
+    init(
+        item: MediaItem,
+        client: APIClient,
+        initialQuality: String,
+        allowDirectPlay: Bool,
+        playlist: [MediaItem] = [],
+        isSeriesPlayback: Bool = false,
+        seriesTitle: String? = nil
+    ) {
+        let queue = playlist.isEmpty ? [item] : playlist
+        let queueIndex = queue.firstIndex(where: { $0.id == item.id }) ?? 0
         self.item = item
         self.client = client
         self.allowDirectPlay = allowDirectPlay
+        self.playlist = queue
+        self.playlistIndex = queueIndex
+        self.isSeriesPlayback = isSeriesPlayback
+        self.seriesTitle = seriesTitle
         self.quality = initialQuality
         self.duration = max(0, item.media?.duration ?? 0)
         self.subtitleTracks = item.subtitles ?? []
@@ -466,31 +489,91 @@ final class PlayerModel: ObservableObject {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self else { return }
-            self.endFastForward()
-            self.isPlaying = false
-            self.isBuffering = false
-            if self.mode == "hls",
-               let windowEnd = self.hlsWindowEnd,
-               windowEnd < self.duration - 0.5,
-               !self.stopped {
-                // 原生端使用有限 VOD 窗口：窗口末尾自动接下一段，不能当成整个视频结束。
-                self.displayTime = windowEnd
-                self.saveProgress(finished: false, force: true)
-                if self.consumePrefetchedResponse(expectedStart: windowEnd) {
-                    return
-                }
-                self.load(quality: self.quality, start: windowEnd, autoPlay: true)
-                return
-            }
-            if self.duration > 0 {
-                self.displayTime = self.duration
-            }
-            self.saveProgress(finished: true, force: true)
+            self?.handlePlaybackEnded()
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
         scheduleNextWindowPrefetch()
+    }
+
+    /// AVPlayer 播放到结尾。需要区分“当前 VOD 窗口结束”和“整集播放结束”：
+    /// 前者继续加载同一集的下一段 60 秒窗口，后者保存本集看完并推进系列队列。
+    private func handlePlaybackEnded() {
+        guard !stopped else { return }
+        endFastForward()
+        isPlaying = false
+        isBuffering = false
+
+        if mode == "hls",
+           let windowEnd = hlsWindowEnd,
+           windowEnd < duration - 0.5 {
+            // 原生端使用有限 VOD 窗口：窗口末尾自动接下一段，不能当成整个视频结束。
+            displayTime = windowEnd
+            saveProgress(finished: false, force: true)
+            if consumePrefetchedResponse(expectedStart: windowEnd) {
+                return
+            }
+            load(quality: quality, start: windowEnd, autoPlay: true)
+            return
+        }
+
+        // 真正的整集结尾：先按“已看完”保存当前视频进度。
+        if duration > 0 {
+            displayTime = duration
+        }
+        saveProgress(finished: true, force: true)
+        advanceAfterEpisodeFinished()
+    }
+
+    /// 系列播放时自动切到下一集；单视频播放或最后一集结束后不切集。
+    private func advanceAfterEpisodeFinished() {
+        guard !stopped, isSeriesPlayback else { return }
+        var nextIndex = playlistIndex + 1
+        // 队列里可能混入无法识别的文件，跳过它们继续找下一集。
+        while nextIndex < playlist.count && !playlist[nextIndex].isPlayable {
+            nextIndex += 1
+        }
+        guard nextIndex < playlist.count else {
+            playlistCompleted = true
+            return
+        }
+        playlistIndex = nextIndex
+        switchToEpisode(playlist[nextIndex])
+    }
+
+    /// 切换到队列中的下一集：从 0 开始播放，并重置为这一集自己的时长、字幕和画质。
+    private func switchToEpisode(_ next: MediaItem) {
+        endFastForward()
+        item = next
+        duration = max(0, next.media?.duration ?? 0)
+        displayTime = 0
+        playlistCompleted = false
+        lastProgressSaveAt = .distantPast
+        pendingSeek = nil
+
+        // 取消上一集还在进行的字幕加载，清除字幕状态；后续 autoSelectSubtitleIfNeeded
+        // 会按新一集的 item.id 读取各自记住的字幕开关/轨道。
+        subtitleRequestSerial += 1
+        selectedSubtitleID = nil
+        subtitleCues = []
+        subtitleOffset = 0
+        subtitleError = nil
+        subtitleLoading = false
+        subtitleTracks = next.subtitles ?? []
+        response = nil
+
+        quality = qualityForNextEpisode(next)
+        autoSelectSubtitleIfNeeded()
+        load(quality: quality, start: 0, autoPlay: true)
+    }
+
+    private func qualityForNextEpisode(_ next: MediaItem) -> String {
+        guard quality == "original" else { return quality }
+        if allowDirectPlay && next.canDirectPlay { return "original" }
+        let height = next.video?.displayHeight ?? next.video?.height ?? 0
+        if height >= 1080 { return "1080" }
+        if height >= 720 { return "720" }
+        return "480"
     }
 
     private func cancelPrefetch() {

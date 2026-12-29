@@ -9,6 +9,7 @@ struct LibraryView: View {
     @State private var query = ""
     @State private var selectedCategory: String?
     @State private var detailItem: MediaItem?
+    @State private var selectedSeries: AnimeSeries?
     @State private var deleteCandidate: MediaItem?
     @State private var showSettings = false
     @State private var refreshTimer: Timer?
@@ -49,25 +50,52 @@ struct LibraryView: View {
 
     private var filteredItems: [MediaItem] {
         var items = visibleVideoItems
-        if let selectedCategory = selectedCategory {
+        // 动漫页用系列卡片取代文件夹分类条，selectedCategory 只用于影视页。
+        if selectedSection == .film, let selectedCategory = selectedCategory {
             items = items.filter { $0.categoryName == selectedCategory }
         }
         guard !trimmedQuery.isEmpty else { return items }
-        return items.filter { item in
-            let fields = [
-                item.displayTitle,
-                item.filename,
-                item.originalTitle ?? "",
-                item.seriesTitle ?? "",
-                item.episodeCode ?? ""
-            ]
-            return fields.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+        return items.filter { itemMatchesQuery($0) }
+    }
+
+    private func itemMatchesQuery(_ item: MediaItem) -> Bool {
+        var fields = [
+            item.displayTitle,
+            item.filename,
+            item.originalTitle ?? "",
+            item.seriesTitle ?? "",
+            item.episodeCode ?? ""
+        ]
+        if item.isAnime {
+            // 动漫额外匹配系列名/系列目录，便于直接搜索一个系列。
+            fields.append(item.animeSeriesTitle ?? "")
+            fields.append(item.animeSeriesPath ?? "")
+            fields.append(item.categoryName)
+        }
+        return fields.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+    }
+
+    /// 动漫页按系列分组。分组基于当前标签页的全部可见动漫，搜索只负责筛选要显示的系列；
+    /// 与 Web 端一致，搜索命中系列中的任意一集时仍展示完整的系列卡片。
+    private var animeGroups: [AnimeSeries] {
+        AnimeSeriesGrouper.group(visibleVideoItems)
+    }
+
+    private var visibleAnimeSeries: [AnimeSeries] {
+        guard selectedSection == .anime else { return [] }
+        guard isSearching else { return animeGroups }
+        let matchedIDs = Set(filteredItems.map { $0.id })
+        return animeGroups.filter { group in
+            group.episodes.contains { matchedIDs.contains($0.id) }
         }
     }
 
     private var emptyFilteredMessage: String {
         if isSearching {
-            return "没有匹配的视频"
+            return selectedSection == .anime ? "没有匹配的动漫" : "没有匹配的视频"
+        }
+        if selectedSection == .anime {
+            return "还没有动漫视频"
         }
         if let selectedCategory = selectedCategory {
             return "「\(selectedCategory)」里还没有\(selectedSection.rawValue)视频"
@@ -123,6 +151,9 @@ struct LibraryView: View {
             }
             .sheet(item: $detailItem) { item in
                 DetailView(item: item, store: store)
+            }
+            .sheet(item: $selectedSeries) { series in
+                SeriesDetailView(store: store, seriesKey: series.id, fallback: series)
             }
             .sheet(isPresented: $showSettings) {
                 ServerSettingsView(store: store)
@@ -321,20 +352,45 @@ struct LibraryView: View {
             .padding(.top, 70)
         } else {
             mediaHeader
-            categoryBar
-            if filteredItems.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 30))
-                        .foregroundColor(.secondary)
-                    Text(emptyFilteredMessage)
-                        .font(.headline)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 60)
+            if selectedSection == .film {
+                categoryBar
+            }
+            if selectedSection == .anime {
+                animeLibraryContent
             } else {
-                LazyVGrid(columns: columns, spacing: 22) {
-                    ForEach(filteredItems) { item in
+                filmLibraryContent
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var filmLibraryContent: some View {
+        if filteredItems.isEmpty {
+            noResultsView
+        } else {
+            LazyVGrid(columns: columns, spacing: 22) {
+                ForEach(filteredItems) { item in
+                    MediaCard(
+                        item: item,
+                        posterURL: store.absoluteURL(item.posterUrl),
+                        onPlay: { play(item) },
+                        onDetail: { detailItem = item },
+                        onDelete: { deleteCandidate = item }
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var animeLibraryContent: some View {
+        if visibleAnimeSeries.isEmpty {
+            noResultsView
+        } else {
+            LazyVGrid(columns: columns, spacing: 22) {
+                ForEach(visibleAnimeSeries) { series in
+                    if series.episodes.count == 1, let item = series.episodes.first {
+                        // 单集系列仍然保持普通视频卡片，不额外增加一层系列页。
                         MediaCard(
                             item: item,
                             posterURL: store.absoluteURL(item.posterUrl),
@@ -342,10 +398,34 @@ struct LibraryView: View {
                             onDetail: { detailItem = item },
                             onDelete: { deleteCandidate = item }
                         )
+                    } else {
+                        AnimeSeriesCard(
+                            series: series,
+                            posterURL: store.absoluteURL(series.posterURLPath),
+                            onOpen: { selectedSeries = series },
+                            onPlay: { playSeries(series, from: 0) },
+                            onDetail: {
+                                if let first = series.episodes.first {
+                                    detailItem = first
+                                }
+                            }
+                        )
                     }
                 }
             }
         }
+    }
+
+    private var noResultsView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 30))
+                .foregroundColor(.secondary)
+            Text(emptyFilteredMessage)
+                .font(.headline)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 60)
     }
 
     private var mediaHeader: some View {
@@ -356,11 +436,19 @@ struct LibraryView: View {
             if store.isLoading {
                 ProgressView()
             } else {
-                Text("共 \(filteredItems.count) 个视频")
+                Text(mediaCountText)
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
         }
+    }
+
+    private var mediaCountText: String {
+        if selectedSection == .anime {
+            let total = visibleAnimeSeries.reduce(0) { $0 + $1.count }
+            return "共 \(total) 个视频"
+        }
+        return "共 \(filteredItems.count) 个视频"
     }
 
     private var categoryBar: some View {
@@ -441,6 +529,30 @@ struct LibraryView: View {
             return
         }
         PlaybackLauncher.play(item, client: store.client) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                store.refresh()
+            }
+        }
+    }
+
+    /// 从系列页/系列卡片直接起播，后续剧集自动排队。
+    private func playSeries(_ series: AnimeSeries, from index: Int) {
+        let episodes = series.episodes
+        guard index >= 0, index < episodes.count else { return }
+        let selected = episodes[index]
+        let playableEpisodes = episodes.filter { $0.isPlayable }
+        guard !playableEpisodes.isEmpty else {
+            store.errorMessage = "没有可播放的剧集"
+            return
+        }
+        // 指定的那一集无法识别时，从第一集可播放的剧集开始，避免系列卡片播放无响应。
+        let startIndex = playableEpisodes.firstIndex(where: { $0.id == selected.id }) ?? 0
+        PlaybackLauncher.playSeries(
+            playableEpisodes,
+            startIndex: startIndex,
+            client: store.client,
+            seriesTitle: series.title
+        ) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 store.refresh()
             }

@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.19.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -75,6 +75,7 @@ ANIME_ROOT_NAME = "cartoon"
 MANGA_ROOT_NAME = "comics"
 VIDEO_CATEGORY_ANIME = "动漫"
 VIDEO_CATEGORY_VIDEO = "影视"
+ANIME_SERIES_FALLBACK_TITLE = "未分类"
 
 # 入库整理使用的来源 / 目标目录名。
 SOURCE_DOWNLOAD_DIR_NAME = "download"
@@ -86,6 +87,17 @@ PDF_EXT = ".pdf"
 
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
 SUBTITLE_DIR_NAMES = {"subs", "subtitles", "sub", "字幕"}
+
+# 动漫入库与视频扫描共用的忽略规则：预览 / 测试 / 废案等不应进入媒体库。
+# 英文按完整单词匹配（latest 里的 test 不算），避免误伤正常片名。
+ANIME_IGNORE_NAME_KEYWORDS = (
+    "预览", "测试", "废案", "无主题", "其他", "已废", "预告", "临时",
+)
+ANIME_IGNORE_ENGLISH_TOKENS = frozenset({
+    "preview", "sample", "test", "trailer", "debug",
+})
+_ANIME_IGNORE_ENGLISH_RE = re.compile(r"[a-z]+")
+
 TEXT_SUBTITLE_CODECS = {
     "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
     "microdvd", "sami", "subviewer", "subviewer1", "jacosub",
@@ -382,17 +394,78 @@ def _natural_path_key(value: str) -> tuple:
     return tuple(_natural_key(part) for part in PurePosixPath(text).parts)
 
 
-def video_category(relative_path: str, root_path: Optional[str] = None) -> str:
-    """判断视频分类：独立动漫根目录或旧版 library/动漫 归为动漫。"""
+def anime_relative_path(relative_path: str, root_path: Optional[str] = None) -> Optional[str]:
+    """返回视频在动漫根内的相对路径；不是动漫条目时返回 None。
+
+    旧版 /library/动漫 路径会去掉开头的「动漫」目录。
+    """
     text = str(relative_path or "").replace("\\", "/").strip("/")
-    first = text.split("/", 1)[0] if text else ""
-    if first == ANIME_DIR_NAME:
-        return VIDEO_CATEGORY_ANIME
+    parts = [part for part in text.split("/") if part]
     if root_path:
         root_name = Path(str(root_path)).name.lower()
         if root_name in (ANIME_ROOT_NAME, "anime"):
-            return VIDEO_CATEGORY_ANIME
+            return "/".join(parts)
+    if parts and parts[0] == ANIME_DIR_NAME:
+        return "/".join(parts[1:])
+    return None
+
+
+def video_category(relative_path: str, root_path: Optional[str] = None) -> str:
+    """判断视频分类：独立动漫根目录或旧版 library/动漫 归为动漫。"""
+    if anime_relative_path(relative_path, root_path) is not None:
+        return VIDEO_CATEGORY_ANIME
     return VIDEO_CATEGORY_VIDEO
+
+
+def is_ignored_media_name(name: str) -> bool:
+    """判断单个文件 / 目录名是否属于预览、测试、废案等忽略内容。"""
+    text = str(name or "").casefold()
+    if any(keyword in text for keyword in ANIME_IGNORE_NAME_KEYWORDS):
+        return True
+    return any(
+        token in ANIME_IGNORE_ENGLISH_TOKENS
+        for token in _ANIME_IGNORE_ENGLISH_RE.findall(text)
+    )
+
+
+def is_ignored_anime_path(relative_path: str) -> bool:
+    """动漫路径中任意一级目录或文件名命中忽略规则即忽略。"""
+    text = str(relative_path or "").replace("\\", "/")
+    return any(
+        is_ignored_media_name(part)
+        for part in text.split("/")
+        if part not in ("", ".")
+    )
+
+
+def apply_anime_series_metadata(items: list[dict[str, Any]]) -> None:
+    """按动漫根下的直接父目录为视频标注系列信息。"""
+    grouped: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
+    for item in items:
+        if item.get("category") != VIDEO_CATEGORY_ANIME:
+            continue
+        relative = anime_relative_path(item.get("relative_path") or "", item.get("root"))
+        if relative is None:
+            relative = str(item.get("relative_path") or "").replace("\\", "/").strip("/")
+        parts = [part for part in relative.split("/") if part not in ("", ".")]
+        series_path = "/".join(parts[:-1])
+        root_text = str(item.get("root") or "")
+        series_key = hashlib.sha1(
+            f"{root_text}\0{series_path}".encode("utf-8", "surrogateescape")
+        ).hexdigest()[:16]
+        grouped.setdefault((series_key, series_path), []).append((relative, item))
+    for (series_key, series_path), entries in grouped.items():
+        entries.sort(key=lambda entry: _natural_path_key(entry[0]))
+        series_count = len(entries)
+        series_title = (
+            PurePosixPath(series_path).name if series_path else ANIME_SERIES_FALLBACK_TITLE
+        ) or ANIME_SERIES_FALLBACK_TITLE
+        for index, (_relative, item) in enumerate(entries, start=1):
+            item["anime_series_key"] = series_key
+            item["anime_series_title"] = series_title
+            item["anime_series_index"] = index
+            item["anime_series_count"] = series_count
+            item["anime_series_path"] = series_path
 
 
 def _safe_filename_part(value: str, fallback: str = "page", limit: int = 80) -> str:
@@ -1864,6 +1937,9 @@ class PlaybackManager:
             cmd += [
                 "-hwaccel", "cuda", "-hwaccel_device", method.device or "0",
                 "-hwaccel_output_format", "cuda",
+                # 1080p H.264（带 B 帧）在 NVDEC 输出队列不足时会启动失败，
+                # 预留额外硬件帧后 CUDA 路径即可正常解码。
+                "-extra_hw_frames", "8",
             ]
         elif method.id == "vaapi":
             cmd += [
@@ -2096,6 +2172,16 @@ class PlaybackManager:
             return max(start, 0.0) + window
         return None
 
+    @staticmethod
+    def _retry_methods(methods: list[TranscodeMethod]) -> list[TranscodeMethod]:
+        """CUDA 失败后先原路重试一次，再切换到其他显卡 / 软件路径。"""
+        expanded: list[TranscodeMethod] = []
+        for method in methods:
+            expanded.append(method)
+            if method.id == "cuda":
+                expanded.append(method)
+        return expanded
+
     def _vod_response(
         self,
         session: Session,
@@ -2139,11 +2225,11 @@ class PlaybackManager:
         if mode == "gpu" and not hardware_methods:
             raise ApiError(400, "未检测到可用 GPU，无法强制 GPU 硬解")
         if mode == "gpu":
-            candidates = list(hardware_methods)
+            candidates = self._retry_methods(hardware_methods)
         elif mode == "software":
             candidates = [CPU_METHOD]
         else:
-            candidates = list(hardware_methods)
+            candidates = self._retry_methods(hardware_methods)
             candidates.append(CPU_METHOD)
 
         failures: list[str] = []
@@ -2218,13 +2304,13 @@ class PlaybackManager:
                 if rotation:
                     raise ApiError(400, "带旋转元数据的视频暂不支持 GPU 硬解，请使用原画或普通转码")
                 raise ApiError(400, "未检测到可用 GPU，无法强制 GPU 硬解")
-            attempts.extend(("hls", method) for method in hardware_methods)
+            attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
         elif mode == "transcode":
-            attempts.extend(("hls", method) for method in hardware_methods)
+            attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
             attempts.append(("hls", CPU_METHOD))
         else:
             if hardware_methods:
-                attempts.extend(("hls", method) for method in hardware_methods)
+                attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
                 if direct_ok:
                     attempts.append(("direct", None))
                 attempts.append(("hls", CPU_METHOD))
@@ -3114,6 +3200,14 @@ class Library:
                     continue
                 root_resolved = root.resolve()
                 onerror = lambda exc: errors.append(f"无法读取目录：{getattr(exc, 'filename', root_resolved)}")
+
+                def ignored_anime_dir(dirpath: str) -> bool:
+                    relative = os.path.relpath(dirpath, str(root_resolved)).replace(os.sep, "/")
+                    return (
+                        video_category(relative, str(root_resolved)) == VIDEO_CATEGORY_ANIME
+                        and is_ignored_anime_path(relative)
+                    )
+
                 for current, dirnames, _filenames in os.walk(root_resolved, topdown=True, followlinks=False, onerror=onerror):
                     dirnames[:] = sorted(
                         name for name in dirnames
@@ -3122,6 +3216,7 @@ class Library:
                         and not os.path.islink(os.path.join(current, name))
                         and Path(current, name).resolve() != self.cache_dir.resolve()
                         and Path(current, name).resolve() not in manga_dirs
+                        and not ignored_anime_dir(os.path.join(current, name))
                     )
                     listing = dir_info(current)
                     videos = listing["videos"]
@@ -3129,6 +3224,12 @@ class Library:
                         continue
                     for entry in videos:
                         video_path = entry["path"]
+                        relative_path = os.path.relpath(video_path, str(root_resolved)).replace(os.sep, "/")
+                        if (
+                            video_category(relative_path, str(root_resolved)) == VIDEO_CATEGORY_ANIME
+                            and is_ignored_anime_path(relative_path)
+                        ):
+                            continue
                         if video_path in seen_video_paths:
                             continue
                         seen_video_paths.add(video_path)
@@ -3175,6 +3276,7 @@ class Library:
             errors.append("扫描过程中出现内部错误")
             _log("扫描失败：\n" + traceback.format_exc())
 
+        apply_anime_series_metadata(items)
         items.sort(key=lambda item: (-(item.get("added_at") or 0.0), (item.get("title") or "").lower(), item["id"]))
         signature = hashlib.sha256(
             json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8", "replace")
@@ -3912,6 +4014,34 @@ class AnimeOrganizer:
         files.sort(key=lambda entry: _natural_path_key(entry[0]))
         return files
 
+    @staticmethod
+    def _included(relative: str) -> bool:
+        """只入库视频与字幕；预览 / 测试 / 图片等旧输出由清理流程移除。"""
+        extension = Path(relative).suffix.lower()
+        if extension not in VIDEO_EXTS and extension not in SUBTITLE_EXTS:
+            return False
+        return not is_ignored_anime_path(relative)
+
+    def _prune_empty_target_dirs(self, directory: Path) -> None:
+        """删除空的库内目录，止于目标根目录（保留目标根自身）。"""
+        try:
+            root_resolved = self.target.resolve()
+        except OSError:
+            return
+        current = directory
+        while True:
+            try:
+                current_resolved = current.resolve(strict=True)
+            except OSError:
+                return
+            if current_resolved == root_resolved or not _is_within(current_resolved, root_resolved):
+                return
+            try:
+                current.rmdir()
+            except OSError:
+                return
+            current = current.parent
+
     def _target_available(self) -> bool:
         if self.target.exists() or self.target.is_symlink():
             try:
@@ -3927,8 +4057,23 @@ class AnimeOrganizer:
         with self._lock:
             files = self._scan_files()
             grouped: dict[str, list[dict[str, Any]]] = {}
-            summary = {"files": 0, "new": 0, "exists": 0, "conflicts": 0, "bytes": 0, "video_count": 0}
+            summary = {
+                "files": 0, "new": 0, "exists": 0, "conflicts": 0,
+                "bytes": 0, "video_count": 0, "ignored": 0, "removed": 0,
+            }
             for relative, source_path, size in files:
+                if not self._included(relative):
+                    summary["ignored"] += 1
+                    try:
+                        target_path = _safe_target_path(self.target, relative)
+                    except OSError:
+                        continue
+                    if (
+                        target_path != source_path
+                        and _hardlink_status(source_path, target_path) == "exists"
+                    ):
+                        summary["removed"] += 1
+                    continue
                 try:
                     target_path = _safe_target_path(self.target, relative)
                     status = _hardlink_status(source_path, target_path)
@@ -3981,6 +4126,7 @@ class AnimeOrganizer:
             files = self._scan_files()
             linked = 0
             skipped = 0
+            removed = 0
             conflicts: list[str] = []
             errors: list[str] = []
             for relative, source_path, _size in files:
@@ -3988,6 +4134,20 @@ class AnimeOrganizer:
                     target_path = _safe_target_path(self.target, relative)
                 except OSError as exc:
                     errors.append(f"{self.target / relative}：{exc.strerror or exc}")
+                    continue
+                if not self._included(relative):
+                    # 只移除仍与源文件同 inode 的旧硬链接；不同文件绝不删除。
+                    if (
+                        target_path != source_path
+                        and _hardlink_status(source_path, target_path) == "exists"
+                    ):
+                        try:
+                            target_path.unlink()
+                        except OSError as exc:
+                            errors.append(f"{target_path}：{exc.strerror or exc}")
+                        else:
+                            removed += 1
+                            self._prune_empty_target_dirs(target_path.parent)
                     continue
                 status = _hardlink_status(source_path, target_path)
                 if status == "exists":
@@ -4013,6 +4173,7 @@ class AnimeOrganizer:
                 "kind": "anime",
                 "linked": linked,
                 "skipped": skipped,
+                "removed": removed,
                 "conflicts": conflicts,
                 "errors": errors,
             }
@@ -6799,6 +6960,7 @@ class App:
             copied = dict(item)
             copied["progress"] = progress.get(item["id"])
             copied_items.append(copied)
+        apply_anime_series_metadata(copied_items)
         payload["items"] = copied_items
         return payload
 

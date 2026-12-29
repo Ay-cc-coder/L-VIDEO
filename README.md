@@ -1,13 +1,14 @@
 # L-VIDEO
 
-自用媒体库和播放器：WebUI + 原生 iOS 客户端，支持 **影视 / 动漫 / 漫画** 三大分类、服务端转码播放、三处联动删除、动漫硬链接入库、漫画 ZIP/PDF 解压与上下滑动阅读。
+自用媒体库和播放器：WebUI + 原生 iOS 客户端，支持 **影视 / 动漫 / 漫画** 三大分类、服务端转码播放、三处联动删除、动漫硬链接入库与电视剧式连续播放、漫画 ZIP/PDF 解压与上下滑动阅读。
 
 ## 功能简述
 
 - 影视/动漫/漫画三大分类；WebUI 顶部切换，iOS App 底部 Dock 切换。
 - 视频支持服务端 GPU/CPU 转码、VOD 窗口播放、播放记录续播、字幕与字幕记忆、拖动手势微调。
 - 三方监控：外部删除种子任务、源文件或库内硬链接任意一处后，下一轮轻量检查会同步清理其余两处；默认每 5 分钟检查，完整映射每 30 分钟或库变化时刷新。
-- 动漫入库：`/media/download/成人动漫`（宿主 `/vol1/1000/media/download/成人动漫`）硬链接到 `/media/cartoon`，保留目录树；在 WebUI 点击“入库整理”。
+- 动漫入库：`/media/download/成人动漫`（宿主 `/vol1/1000/media/download/成人动漫`）硬链接到 `/media/cartoon`，保留目录树，只硬链接视频和字幕；预览、测试、废案、无主题片段等自动忽略，旧的测试/预览硬链接会在再次“入库整理”时清理。在 WebUI 点击“入库整理”。
+- 动漫系列：同一文件夹下的多个视频自动识别为一部电视剧，以系列卡片显示（文件夹标题为剧名），点开可查看剧集并从第 1 集连续播放；WebUI 和 iOS 均支持自动播放下一集、全部播完后标记看完。
 - 漫画入库：`/media/download/成人漫画` 中的 ZIP/CBZ 会先硬链接到 `/media/comics/_archives`，再解压图片页面；PDF 直接链接。支持竖屏上下滑动阅读。入库整理在后台运行，关闭窗口不会中断；大型漫画库首次解压可能较久。
 - iOS IPA 发布在 [GitHub Releases](https://github.com/Ay-cc-coder/L-VIDEO/releases)。
 
@@ -89,5 +90,5 @@ GPU 硬解需要当前用户能访问 `/dev/dri`（NVIDIA 还需要驱动与 `/d
 
 - Docker Compose：`docker compose up -d --build`
 - Linux 直接运行：`git pull` 后执行 `./service.sh restart ...`
-- 当前服务版本：`0.18.0`
-- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.4.1` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。
+- 当前服务版本：`0.19.0`
+- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.0` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。

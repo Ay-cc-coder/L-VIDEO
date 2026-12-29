@@ -95,6 +95,8 @@
     mangaRevision: -1,
     mangaReader: null,
     mangaReaderRequest: 0,
+    seriesKey: null,
+    seriesTrigger: null,
     organizeKind: 'anime',
     organizePreview: null,
     organizeBusy: false,
@@ -109,6 +111,8 @@
       'mediaSwitch', 'pageTitle', 'organizeButton', 'mangaLibrary', 'mangaGrid', 'mangaEmpty',
       'mangaNoResults', 'mangaSkeleton', 'mangaClearSearchBtn', 'mangaReaderDialog',
       'mangaReaderClose', 'mangaReaderTitle', 'mangaReaderMeta', 'mangaPages', 'organizeDialog',
+      'seriesDialog', 'seriesClose', 'seriesTitle', 'seriesMeta', 'seriesPlayAll', 'seriesProgress',
+      'seriesEpisodes',
       'organizeClose', 'organizeSource', 'organizeSummary', 'organizeList', 'organizePreview',
       'organizeRun', 'organizeStatus',
       'scanState', 'scanText', 'sortSelect', 'refreshBtn', 'skeletonGrid',
@@ -677,6 +681,7 @@
           item.title,
           item.original_title,
           item.series_title,
+          item.anime_series_title,
           item.filename,
           item.path,
         ].filter(Boolean).join(' ').toLowerCase();
@@ -914,7 +919,7 @@
       }
       els.organizeList.replaceChildren(fragment);
     } else {
-      els.organizeSummary.textContent = `共 ${summary.files || 0} 个文件；新增 ${summary.new || 0}，已存在 ${summary.exists || 0}，冲突 ${summary.conflicts || 0}；${summary.video_count || summary.videos || 0} 个视频`;
+      els.organizeSummary.textContent = `共 ${summary.files || 0} 个文件；新增 ${summary.new || 0}，已存在 ${summary.exists || 0}，冲突 ${summary.conflicts || 0}；${summary.video_count || summary.videos || 0} 个视频；忽略 ${summary.ignored || 0} 项；清理旧硬链接 ${summary.removed || 0} 项`;
       const fragment = document.createDocumentFragment();
       const groups = data.groups || [];
       let count = 0;
@@ -967,7 +972,7 @@
 
   async function applyOrganizeResult(kind, data) {
     if (kind === 'anime') {
-      els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+      els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，跳过 ${data.skipped || 0} 个，清理旧硬链接 ${data.removed || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
     } else {
       els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，解压 ${data.extracted || 0} 页，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
     }
@@ -1081,6 +1086,179 @@
     }
   }
 
+  function itemIsFinished(item) {
+    const progress = item && item.progress;
+    if (!progress) return false;
+    if (progress.finished === true) return true;
+    const duration = Number(progress.duration) || Number(((item.media || {}).duration) || 0);
+    const position = Number(progress.position) || 0;
+    if (!(duration > 0)) return false;
+    return position / duration >= 0.95 || (duration > 10 && position >= duration - 5);
+  }
+
+  function itemResumeText(item) {
+    const progress = item && item.progress;
+    if (!progress) return '';
+    const position = Number(progress.position) || 0;
+    if (itemIsFinished(item)) return '已看完';
+    if (position >= 3) return `看到 ${formatDuration(position)}`;
+    return '';
+  }
+
+  function animeSeriesMap() {
+    const groups = new Map();
+    for (const item of state.items) {
+      if (item.category !== '动漫') continue;
+      const key = String(item.anime_series_key || '').trim();
+      if (!key) continue;
+      let group = groups.get(key);
+      if (!group) {
+        const title = String(item.anime_series_title || item.anime_series_path || '未分类').trim();
+        group = { key, title: title || '未分类', episodes: [] };
+        groups.set(key, group);
+      }
+      group.episodes.push(item);
+    }
+    for (const group of groups.values()) {
+      group.episodes.sort((a, b) => {
+        const ai = Number(a.anime_series_index) || 0;
+        const bi = Number(b.anime_series_index) || 0;
+        if (ai && bi && ai !== bi) return ai - bi;
+        return state.titleCollator.compare(a.relative_path || a.filename || '', b.relative_path || b.filename || '');
+      });
+    }
+    return groups;
+  }
+
+  function seriesWatchedCount(group) {
+    return group.episodes.reduce((count, item) => count + (itemIsFinished(item) ? 1 : 0), 0);
+  }
+
+  function createSeriesCard(group) {
+    const first = group.episodes[0];
+    const total = group.episodes.length;
+    const watched = seriesWatchedCount(group);
+    const card = makeEl('div', 'media-card series-card');
+    card.dataset.seriesKey = group.key;
+    card.setAttribute('aria-label', `打开电视剧 ${group.title}，共 ${total} 集，已看 ${watched} 集`);
+    const hitbox = makeEl('button', 'card-hitbox');
+    hitbox.type = 'button';
+    hitbox.setAttribute('aria-label', `打开电视剧 ${group.title}`);
+    card.appendChild(hitbox);
+    const poster = makeEl('span', 'media-poster');
+    const fallback = makeEl('span', 'poster-fallback');
+    fillFallback(fallback, { id: group.key, title: group.title });
+    poster.appendChild(fallback);
+    if (first.poster_url) {
+      const image = document.createElement('img');
+      image.alt = '';
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
+      image.addEventListener('error', () => image.remove(), { once: true });
+      image.src = first.poster_url;
+      poster.appendChild(image);
+    }
+    const badges = makeEl('span', 'poster-badges');
+    badges.appendChild(makeEl('span', 'poster-badge accent', '电视剧'));
+    badges.appendChild(makeEl('span', 'poster-badge', `${total} 集`));
+    poster.appendChild(badges);
+    const progress = makeEl('span', 'series-progress');
+    const progressFill = makeEl('span', 'series-progress-fill');
+    progressFill.style.width = `${total > 0 ? Math.round((watched / total) * 100) : 0}%`;
+    progress.appendChild(progressFill);
+    poster.appendChild(progress);
+    card.appendChild(poster);
+    const copy = makeEl('span', 'card-copy');
+    copy.appendChild(makeEl('span', 'card-title', group.title));
+    copy.appendChild(makeEl('span', 'card-meta', watched > 0
+      ? `${total} 集 · 已看 ${watched} 集`
+      : `${total} 集 · 电视剧`));
+    card.appendChild(copy);
+    const quickPlay = makeEl('button', 'series-quick-play');
+    quickPlay.type = 'button';
+    quickPlay.dataset.seriesPlay = 'true';
+    quickPlay.setAttribute('aria-label', `从第 1 集播放 ${group.title}`);
+    quickPlay.innerHTML = SVG.play;
+    poster.appendChild(quickPlay);
+    return card;
+  }
+
+  function playbackSpecFor(item) {
+    const quality = item.direct_playable ? 'original' : defaultTranscodeQuality(item);
+    const mode = quality === 'original' ? 'direct' : 'transcode';
+    return { mode, quality };
+  }
+
+  function closeSeriesDialog({ restoreFocus = true } = {}) {
+    if (!els.seriesDialog || !els.seriesDialog.open) return;
+    const trigger = state.seriesTrigger;
+    state.seriesKey = null;
+    state.seriesTrigger = null;
+    els.seriesDialog.close();
+    syncBodyLock();
+    if (restoreFocus && trigger && trigger.isConnected) {
+      window.requestAnimationFrame(() => trigger.focus({ preventScroll: true }));
+    }
+  }
+
+  function openSeriesView(seriesKey, trigger = null) {
+    const group = animeSeriesMap().get(String(seriesKey));
+    if (!group || group.episodes.length < 2) return;
+    state.seriesKey = group.key;
+    state.seriesTrigger = trigger || document.activeElement;
+    const total = group.episodes.length;
+    const watched = seriesWatchedCount(group);
+    const finishedAll = total > 0 && watched >= total;
+    els.seriesTitle.textContent = group.title;
+    els.seriesMeta.textContent = finishedAll ? `共 ${total} 集 · 已全部看完` : `共 ${total} 集 · 已看 ${watched} 集`;
+    els.seriesProgress.textContent = `${watched} / ${total} 集`;
+    els.seriesPlayAll.textContent = finishedAll ? '重新从第 1 集播放' : '从第 1 集开始播放';
+    const fragment = document.createDocumentFragment();
+    group.episodes.forEach((item, index) => {
+      fragment.appendChild(createSeriesEpisodeRow(item, index));
+    });
+    els.seriesEpisodes.replaceChildren(fragment);
+    if (!els.seriesDialog.open) els.seriesDialog.showModal();
+    syncBodyLock();
+  }
+
+  function createSeriesEpisodeRow(item, index) {
+    const finished = itemIsFinished(item);
+    const row = makeEl('div', `series-episode${finished ? ' is-finished' : ''}`);
+    const play = makeEl('button', 'series-episode-play');
+    play.type = 'button';
+    play.dataset.itemId = item.id;
+    const number = Number(item.anime_series_index) || index + 1;
+    play.appendChild(makeEl('span', 'series-episode-index', String(number).padStart(2, '0')));
+    const copy = makeEl('span', 'series-episode-copy');
+    copy.appendChild(makeEl('span', 'series-episode-title', item.title || item.filename || `第 ${number} 集`));
+    const metaParts = [];
+    const duration = Number((item.media || {}).duration) || 0;
+    if (duration > 0) metaParts.push(formatDuration(duration));
+    const resumed = itemResumeText(item);
+    if (resumed) metaParts.push(resumed);
+    copy.appendChild(makeEl('span', 'series-episode-meta', metaParts.join(' · ') || `第 ${number} 集`));
+    play.appendChild(copy);
+    if (finished) play.appendChild(makeEl('span', 'series-episode-check', '✓'));
+    const detail = makeEl('button', 'series-episode-detail', '详情');
+    detail.type = 'button';
+    detail.dataset.itemId = item.id;
+    row.append(play, detail);
+    return row;
+  }
+
+  function startSeriesPlayback(seriesKey, startIndex = 0) {
+    const group = animeSeriesMap().get(String(seriesKey));
+    if (!group || group.episodes.length === 0) return;
+    const index = Math.min(Math.max(0, Number(startIndex) || 0), group.episodes.length - 1);
+    const item = group.episodes[index];
+    const spec = playbackSpecFor(item);
+    const queue = { items: group.episodes, index, key: group.key };
+    closeSeriesDialog({ restoreFocus: false });
+    openPlayer(item, spec.mode, spec.quality, 0, queue);
+  }
+
   function render() {
     updateMediaSwitch();
     if (isMangaMode()) {
@@ -1105,7 +1283,21 @@
       clearNode(els.mediaGrid);
     } else {
       const fragment = document.createDocumentFragment();
-      for (const item of filtered) fragment.appendChild(createCard(item));
+      const seriesMap = state.mediaType === '动漫' ? animeSeriesMap() : null;
+      const emittedSeries = new Set();
+      for (const item of filtered) {
+        const group = seriesMap && item.anime_series_key
+          ? seriesMap.get(String(item.anime_series_key))
+          : null;
+        if (group && group.episodes.length >= 2) {
+          if (!emittedSeries.has(group.key)) {
+            emittedSeries.add(group.key);
+            fragment.appendChild(createSeriesCard(group));
+          }
+        } else {
+          fragment.appendChild(createCard(item));
+        }
+      }
       els.mediaGrid.replaceChildren(fragment);
     }
     if (showEmpty) {
@@ -1337,6 +1529,19 @@
   }
 
   function handleCardClick(event) {
+    const quickPlay = event.target.closest('[data-series-play]');
+    if (quickPlay) {
+      event.preventDefault();
+      const owner = quickPlay.closest('.series-card[data-series-key]');
+      if (owner) startSeriesPlayback(owner.dataset.seriesKey, 0);
+      return;
+    }
+    const seriesCard = event.target.closest('.series-card[data-series-key]');
+    if (seriesCard) {
+      event.preventDefault();
+      openSeriesView(seriesCard.dataset.seriesKey, seriesCard);
+      return;
+    }
     const card = event.target.closest('.media-card');
     if (!card) return;
     const item = findItem(card.dataset.id);
@@ -3191,7 +3396,7 @@
     player.portrait = portrait;
   }
 
-  function openPlayer(item, mode, quality, start = 0) {
+  function openPlayer(item, mode, quality, start = 0, queue = null) {
     closeCardMenu({ restoreFocus: false });
     if (state.player) closePlayer({ restoreFocus: false });
     const player = {
@@ -3206,6 +3411,7 @@
       session: null,
       kind: null,
       response: null,
+      queue: queue || null,
       started: false,
       busy: true,
       canSeek: false,
@@ -3922,10 +4128,12 @@
     const settingsOpen = Boolean(els.settingsDialog && els.settingsDialog.open);
     const mangaOpen = Boolean(els.mangaReaderDialog && els.mangaReaderDialog.open);
     const organizeOpen = Boolean(els.organizeDialog && els.organizeDialog.open);
+    const seriesOpen = Boolean(els.seriesDialog && els.seriesDialog.open);
     const locked = deleteOpen
       || settingsOpen
       || mangaOpen
       || organizeOpen
+      || seriesOpen
       || !els.categoryLayer.hidden
       || !els.detailLayer.hidden
       || !els.statusLayer.hidden
@@ -4197,6 +4405,37 @@
       state.mangaReader = null;
       els.mangaPages.replaceChildren();
       syncBodyLock();
+    });
+    els.seriesClose.addEventListener('click', () => closeSeriesDialog());
+    els.seriesDialog.addEventListener('click', (event) => {
+      if (event.target === els.seriesDialog) closeSeriesDialog();
+    });
+    els.seriesDialog.addEventListener('close', () => {
+      state.seriesKey = null;
+      state.seriesTrigger = null;
+      syncBodyLock();
+    });
+    els.seriesPlayAll.addEventListener('click', () => {
+      if (state.seriesKey) startSeriesPlayback(state.seriesKey, 0);
+    });
+    els.seriesEpisodes.addEventListener('click', (event) => {
+      const key = state.seriesKey;
+      const detail = event.target.closest('.series-episode-detail');
+      if (detail) {
+        event.preventDefault();
+        closeSeriesDialog({ restoreFocus: false });
+        openDetail(detail.dataset.itemId, null);
+        return;
+      }
+      const play = event.target.closest('.series-episode-play');
+      if (play && key) {
+        event.preventDefault();
+        const group = animeSeriesMap().get(key);
+        const index = group
+          ? group.episodes.findIndex((item) => item.id === play.dataset.itemId)
+          : -1;
+        if (index >= 0) startSeriesPlayback(key, index);
+      }
     });
     els.organizeButton.addEventListener('click', openOrganizeDialog);
     els.organizeClose.addEventListener('click', () => closeOrganizeDialog());
@@ -4521,6 +4760,27 @@
       endPlayerFastForward(player);
       player.resumeAfterLoad = false;
       savePlayerProgress(player, { force: true, finished: true });
+      const queue = player.queue;
+      if (queue && Array.isArray(queue.items)) {
+        const nextIndex = Number(queue.index) + 1;
+        if (nextIndex < queue.items.length) {
+          const nextItem = queue.items[nextIndex];
+          if (nextItem) {
+            openPlayer(nextItem, player.mode, player.quality, 0, {
+              items: queue.items,
+              index: nextIndex,
+              key: queue.key,
+            });
+            return;
+          }
+        }
+        const seriesKey = queue.key;
+        closePlayer({ restoreFocus: false });
+        if (seriesKey) {
+          window.requestAnimationFrame(() => openSeriesView(seriesKey));
+        }
+        return;
+      }
       els.playerBuffering.hidden = true;
       updatePlayerControlIcons();
       showPlayerControls();
@@ -4537,7 +4797,8 @@
 
     document.addEventListener('keydown', (event) => {
       if ((els.mangaReaderDialog && els.mangaReaderDialog.open)
-        || (els.organizeDialog && els.organizeDialog.open)) {
+        || (els.organizeDialog && els.organizeDialog.open)
+        || (els.seriesDialog && els.seriesDialog.open)) {
         return;
       }
       if (els.deleteDialog && els.deleteDialog.open) {
@@ -4612,7 +4873,8 @@
         || (els.deleteDialog && els.deleteDialog.open)
         || (els.settingsDialog && els.settingsDialog.open)
         || (els.mangaReaderDialog && els.mangaReaderDialog.open)
-        || (els.organizeDialog && els.organizeDialog.open);
+        || (els.organizeDialog && els.organizeDialog.open)
+        || (els.seriesDialog && els.seriesDialog.open);
       if (
         event.key === '/'
         && !event.ctrlKey && !event.metaKey && !event.altKey
