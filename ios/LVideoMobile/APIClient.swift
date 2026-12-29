@@ -117,9 +117,10 @@ final class APIClient {
             "mode": mode,
             "quality": quality,
             "start": start,
-            // 新服务端会用 VOD HLS（带 ENDLIST）避免 AVPlayer 把增长中的 EVENT 节目单当直播。
-            // 旧服务端会忽略该字段，仍按原方式播放。
-            "vod": true
+            // progressive 让服务端把窗口作为 EVENT 播放列表流式返回，首分片就绪即可播放；
+            // 旧服务端会忽略该字段，仍按完整 VOD 窗口返回。
+            "vod": true,
+            "progressive": true
         ]
         if let window, window > 0 {
             // 原生端首段使用短窗口以尽快开播，后续窗口在后台预取。
@@ -135,7 +136,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.0", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.1", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {

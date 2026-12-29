@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.2"
+APP_VERSION = "0.19.3"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -1963,6 +1963,7 @@ class PlaybackManager:
         start: float = 0.0,
         vod: bool = False,
         window: Optional[float] = None,
+        progressive: bool = False,
     ) -> tuple[list[str], int, int, int, int]:
         media = item.get("media") or {}
         video = media.get("video")
@@ -2059,7 +2060,7 @@ class PlaybackManager:
             "-f", "hls",
             "-hls_time", "3",
             "-hls_list_size", "0",
-            "-hls_playlist_type", "vod" if vod else "event",
+            "-hls_playlist_type", "vod" if vod and not progressive else "event",
             "-hls_segment_type", "mpegts",
             "-hls_flags", "independent_segments",
             "-hls_segment_filename", str(session_dir / "seg_%05d.ts"),
@@ -2139,13 +2140,17 @@ class PlaybackManager:
         start: float = 0.0,
         vod: bool = False,
         window: Optional[float] = None,
+        progressive: bool = False,
     ) -> Session:
         if not self.ffmpeg:
             raise PlaybackError("未找到 ffmpeg，无法转码")
         token = secrets.token_urlsafe(18)
         session_dir = self._hls_root / token
         session_dir.mkdir(parents=True, exist_ok=False)
-        cmd, width, height, _, _ = self._build_command(item, method, quality, session_dir, start, vod=vod, window=window)
+        cmd, width, height, _, _ = self._build_command(
+            item, method, quality, session_dir, start, vod=vod, window=window,
+            progressive=progressive,
+        )
         log_path = session_dir / "ffmpeg.log"
         try:
             log_handle = open(log_path, "wb")
@@ -2172,15 +2177,16 @@ class PlaybackManager:
             except Exception:
                 pass
 
-        if vod:
-            # 一个有限窗口需要等 ENDLIST 才能作为可拖动 VOD。
+        if vod and not progressive:
+            # 旧客户端仍等待完整 VOD 窗口和 ENDLIST。
             timeout = 900.0
         else:
+            # 渐进式 EVENT 窗口只要首个分片可播放就立即返回；编码会在后台继续。
             timeout = 25.0 if method.id != "cpu" else 180.0
         deadline = time.monotonic() + timeout
         ready = False
         while time.monotonic() < deadline:
-            if self._hls_vod_ready(session_dir) if vod else self._hls_ready(session_dir):
+            if self._hls_vod_ready(session_dir) if (vod and not progressive) else self._hls_ready(session_dir):
                 ready = True
                 break
             if proc.poll() is not None:
@@ -2309,6 +2315,7 @@ class PlaybackManager:
         quality: str,
         start: float,
         requested_window: Optional[float] = None,
+        progressive: bool = False,
     ) -> dict[str, Any]:
         video_info = (item.get("media") or {}).get("video") or {}
         rotation = _safe_int(video_info.get("rotation")) or 0
@@ -2336,8 +2343,11 @@ class PlaybackManager:
             else:
                 window = 300.0 if method.id != "cpu" else 120.0
             try:
+                start_kwargs: dict[str, Any] = {"vod": True, "window": window}
+                if progressive:
+                    start_kwargs["progressive"] = True
                 session = self._start_hls(
-                    item, method, quality, quality, start, vod=True, window=window
+                    item, method, quality, quality, start, **start_kwargs
                 )
             except PlaybackError as exc:
                 failures.append(str(exc))
@@ -2360,6 +2370,7 @@ class PlaybackManager:
         start: float = 0.0,
         vod: bool = False,
         window: Optional[float] = None,
+        progressive: bool = False,
     ) -> dict[str, Any]:
         if mode not in ("auto", "direct", "transcode", "gpu", "software"):
             raise ApiError(400, f"不支持的播放模式：{mode}")
@@ -2381,7 +2392,10 @@ class PlaybackManager:
             return self._direct_response(item, start)
 
         if vod:
-            return self._play_vod(item, mode, quality, start, requested_window=window)
+            return self._play_vod(
+                item, mode, quality, start,
+                requested_window=window, progressive=progressive,
+            )
 
         video_info = (item.get("media") or {}).get("video") or {}
         rotation = _safe_int(video_info.get("rotation")) or 0
@@ -7801,6 +7815,7 @@ class Handler(BaseHTTPRequestHandler):
             quality = str(payload.get("quality") or "auto")
             start = _safe_float(payload.get("start")) or 0.0
             vod = bool(payload.get("vod"))
+            progressive = bool(payload.get("progressive"))
             window = _safe_float(payload.get("window")) or None
             item = app.library.get_item(item_id)
             if not item:
@@ -7808,7 +7823,10 @@ class Handler(BaseHTTPRequestHandler):
             if not item.get("playable"):
                 raise ApiError(400, "该文件无法读取视频流：" + str(((item.get("media") or {}).get("error")) or "未知错误"))
             try:
-                result = app.playback.play(item, mode, quality, start, vod=vod, window=window)
+                result = app.playback.play(
+                    item, mode, quality, start,
+                    vod=vod, window=window, progressive=progressive,
+                )
             except PlaybackError as exc:
                 _log(f"播放创建失败：{item.get('title')} — {exc}")
                 raise ApiError(500, str(exc))

@@ -58,6 +58,7 @@ final class PlayerModel: ObservableObject {
     private var prefetchSerial = 0
     private var prefetchInFlight = false
     private var prefetchStart: Double?
+    private var prefetchAttemptedFor: Double?
     private var prefetchedResponse: PlaybackResponse?
     private var prefetchedSessionToken: String?
 
@@ -355,10 +356,12 @@ final class PlayerModel: ObservableObject {
             let shouldResume = isPlaying || player.timeControlStatus != .paused
             let sessionStart = max(0, startOffset)
             let sessionEnd = hlsWindowEnd ?? duration
-            // 如果目标仍在当前 VOD 窗口内，直接在当前会话内跳转；
-            // 超出窗口或早于窗口起点时才需要向服务端请求新窗口。
-            if clamped >= sessionStart - 0.05 && clamped <= sessionEnd - 0.05 {
-                let relative = max(0, clamped - sessionStart)
+            let relative = max(0, clamped - sessionStart)
+            // EVENT 窗口会持续增长。只有目标已在 AVPlayer 已生成/可寻址范围内时
+            // 才复用当前会话；否则直接向服务端请求目标位置的新窗口，首分片到达即可播放。
+            if clamped >= sessionStart - 0.05
+                && clamped <= sessionEnd - 0.05
+                && currentItemCanSeek(to: relative) {
                 displayTime = clamped
                 player.seek(
                     to: CMTime(seconds: relative, preferredTimescale: 600),
@@ -375,6 +378,19 @@ final class PlayerModel: ObservableObject {
             displayTime = clamped
             player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
+    }
+
+    private func currentItemCanSeek(to seconds: Double) -> Bool {
+        guard seconds >= 0, let current = player.currentItem else { return false }
+        for value in current.seekableTimeRanges {
+            let range = value.timeRangeValue
+            let start = CMTimeGetSeconds(range.start)
+            let end = start + CMTimeGetSeconds(range.duration)
+            if start.isFinite && end.isFinite && seconds >= start && seconds <= end - 0.15 {
+                return true
+            }
+        }
+        return false
     }
 
     private func configureAudio() {
@@ -395,6 +411,7 @@ final class PlayerModel: ObservableObject {
             self.displayTime = min(max(0, value), upper)
             self.isPlaying = self.player.timeControlStatus == .playing
             self.isBuffering = self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            self.maybeScheduleNextWindowPrefetch()
             if self.isPlaying {
                 self.saveProgress(finished: false)
             }
@@ -493,10 +510,9 @@ final class PlayerModel: ObservableObject {
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
-        scheduleNextWindowPrefetch()
     }
 
-    /// AVPlayer 播放到结尾。需要区分“当前 VOD 窗口结束”和“整集播放结束”：
+    /// AVPlayer 播放到结尾。需要区分“当前窗口结束”和“整集播放结束”：
     /// 前者继续加载同一集的下一段 60 秒窗口，后者保存本集看完并推进系列队列。
     private func handlePlaybackEnded() {
         guard !stopped else { return }
@@ -507,7 +523,7 @@ final class PlayerModel: ObservableObject {
         if mode == "hls",
            let windowEnd = hlsWindowEnd,
            windowEnd < duration - 0.5 {
-            // 原生端使用有限 VOD 窗口：窗口末尾自动接下一段，不能当成整个视频结束。
+            // 原生端使用有限窗口：窗口末尾自动接下一段，不能当成整个视频结束。
             displayTime = windowEnd
             saveProgress(finished: false, force: true)
             if consumePrefetchedResponse(expectedStart: windowEnd) {
@@ -580,11 +596,24 @@ final class PlayerModel: ObservableObject {
         prefetchSerial += 1
         prefetchInFlight = false
         prefetchStart = nil
+        prefetchAttemptedFor = nil
         prefetchedResponse = nil
         if let token = prefetchedSessionToken {
             client.stopSession(token)
         }
         prefetchedSessionToken = nil
+    }
+
+    private func maybeScheduleNextWindowPrefetch() {
+        guard mode == "hls",
+              !prefetchInFlight,
+              prefetchedResponse == nil,
+              let windowEnd = hlsWindowEnd,
+              windowEnd < duration - 0.5,
+              prefetchAttemptedFor != windowEnd,
+              displayTime >= windowEnd - 15.0,
+              !stopped else { return }
+        scheduleNextWindowPrefetch()
     }
 
     private func scheduleNextWindowPrefetch() {
@@ -596,6 +625,7 @@ final class PlayerModel: ObservableObject {
         let serial = prefetchSerial
         prefetchInFlight = true
         prefetchStart = windowEnd
+        prefetchAttemptedFor = windowEnd
         client.play(
             itemID: item.id,
             mode: "transcode",
@@ -637,6 +667,7 @@ final class PlayerModel: ObservableObject {
         prefetchInFlight = false
         prefetchedResponse = nil
         prefetchStart = nil
+        prefetchAttemptedFor = nil
         prefetchedSessionToken = nil
         stopCurrentSession()
         apply(data, requestedStart: expectedStart, autoPlay: true)
@@ -649,7 +680,7 @@ final class PlayerModel: ObservableObject {
         case .readyToPlay:
             if let seek = pendingSeek {
                 pendingSeek = nil
-                // 初始 VOD 从 0 生成、应用再 seek 到续播位置；seek 完成前保持 loading，
+                // 初始窗口从 0 生成、应用再 seek 到续播位置；seek 完成前保持 loading，
                 // 避免进度条先闪到 0 再跳回目标时间。
                 isLoading = true
                 let time = CMTime(seconds: seek, preferredTimescale: 600)

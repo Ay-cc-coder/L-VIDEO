@@ -517,6 +517,19 @@ class CommandBuilderTests(unittest.TestCase):
                 self.assertNotIn("-hwaccel", nvenc_cmd)
                 self.assertIn("h264_nvenc", nvenc_cmd)
 
+                vod_cmd, *_ = manager._build_command(
+                    item, server.CPU_METHOD, "720", cache / "out",
+                    vod=True, window=60, progressive=False
+                )
+                self.assertEqual(vod_cmd[vod_cmd.index("-hls_playlist_type") + 1], "vod")
+                progressive_cmd, *_ = manager._build_command(
+                    item, server.CPU_METHOD, "720", cache / "out",
+                    vod=True, window=60, progressive=True
+                )
+                self.assertEqual(
+                    progressive_cmd[progressive_cmd.index("-hls_playlist_type") + 1], "event"
+                )
+
                 seek_cmd, *_ = manager._build_command(
                     item, server.CPU_METHOD, "480", cache / "out", 12.5
                 )
@@ -1053,6 +1066,36 @@ class VodHlsTests(unittest.TestCase):
                 self.assertTrue(result["vod"])
                 self.assertEqual(result["start"], 30.0)
                 self.assertEqual(result["window_end"], 120.0)
+            finally:
+                manager.shutdown()
+
+    def test_vod_progressive_forwards_early_event_window(self) -> None:
+        class FakeSession:
+            token = "progressive"
+            start = 30.0
+            dimensions = "1920x1080"
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(None, cache, self.FakeHardware())
+            calls: list[tuple] = []
+
+            def fake_start_hls(
+                item, method, quality, quality_label, start=0.0, vod=False, window=None,
+                progressive=False
+            ):
+                calls.append((method.id, start, vod, window, progressive))
+                return FakeSession()
+
+            manager._start_hls = fake_start_hls  # type: ignore[method-assign]
+            try:
+                result = manager.play(
+                    self._item(cache), mode="transcode", quality="1080",
+                    start=30.0, vod=True, window=60.0, progressive=True
+                )
+                self.assertEqual(calls, [("cuda", 30.0, True, 60.0, True)])
+                self.assertTrue(result["vod"])
+                self.assertEqual(result["window_end"], 90.0)
             finally:
                 manager.shutdown()
 
