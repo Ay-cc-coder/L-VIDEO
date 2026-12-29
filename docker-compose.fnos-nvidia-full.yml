@@ -1,0 +1,76 @@
+name: lvideo-mdc
+
+# FNOS 应用商店 NVIDIA 驱动的完整手动 N 卡模式（单文件，不依赖 .env）。
+# 适用：只有 FNOS 应用中心的 NVIDIA 驱动，没有安装 nvidia-container-toolkit。
+# 用法：
+#   docker compose -f docker-compose.fnos-nvidia-full.yml up -d --build --force-recreate
+#
+# 注意：
+#   1. ./lvideo 和 ./mdc 是配置目录；如果旧部署不是这两个路径，请改成原来的路径。
+#   2. MDC_PASSWORD 必须改成你原来的 MDC 密码。
+#   3. 该模式用 runc + 挂载宿主机 NVIDIA 用户态库 + 挂载 /dev/nvidia-*，
+#      入口脚本会把驱动库放进容器 ldconfig，并放宽 caps 权限。
+services:
+  lvideo:
+    build:
+      context: https://github.com/Ay-cc-coder/L-VIDEO.git#main
+      dockerfile: Dockerfile
+    image: l-video:local
+    pull_policy: build
+    container_name: lvideo
+    restart: unless-stopped
+    init: true
+    runtime: runc
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "18888:18888"
+    volumes:
+      - "./lvideo:/config"
+      - "/vol1/1000/media/library:/library"
+      - "/vol1/1000/media:/media"
+      - "/usr/lib/x86_64-linux-gnu:/host-nvidia-libs:ro"
+    devices:
+      - "/dev/dri:/dev/dri"
+      - "/dev/nvidia0:/dev/nvidia0"
+      - "/dev/nvidiactl:/dev/nvidiactl"
+      - "/dev/nvidia-uvm:/dev/nvidia-uvm"
+      - "/dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools"
+      - "/dev/nvidia-modeset:/dev/nvidia-modeset"
+      - "/dev/nvidia-caps/nvidia-cap1:/dev/nvidia-caps/nvidia-cap1"
+      - "/dev/nvidia-caps/nvidia-cap2:/dev/nvidia-caps/nvidia-cap2"
+    environment:
+      - "TZ=Asia/Shanghai"
+      - "PUID=1000"
+      - "PGID=1000"
+      - "VIDEO_GID=44"
+      - "RENDER_GID=105"
+      - "LVIDEO_SOURCE_MOUNT=/media"
+      - "LVIDEO_ANIME_ROOT=/media/cartoon"
+      - "LVIDEO_MANGA_ROOT=/media/comics"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mdc:
+    image: mdcng/mdc:v1.50.5
+    container_name: mdc
+    restart: unless-stopped
+    ports:
+      - "9208:9208"
+    volumes:
+      - "./mdc:/config"
+      - "/vol1/1000/media:/media"
+    environment:
+      - "TZ=Asia/Shanghai"
+      - "PUID=1000"
+      - "PGID=1000"
+      - "MDC_USERNAME=admin"
+      - "MDC_PASSWORD=请填写你的MDC密码"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

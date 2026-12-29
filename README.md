@@ -29,7 +29,9 @@ docker compose up -d --build
 
 - `/vol1/1000/media` 挂载为容器内 `/media`（可写），影视库仍挂载为 `/library`；动漫和漫画分别整理到 `/vol1/1000/media/cartoon`、`/vol1/1000/media/comics`。下载源、动漫、漫画必须在同一个 `/media` 挂载内，否则跨挂载点硬链接会失败。
 - 启动时会自动创建 `/vol1/1000/media/cartoon` 和 `/vol1/1000/media/comics`；当前 L-VIDEO 以 `PUID/PGID` 写入媒体父目录，需有权限。
-- 没有 NVIDIA 显卡时在 `.env` 设置 `LVIDEO_NVIDIA_RUNTIME=runc`；Intel/AMD 使用 `/dev/dri`。FNOS 应用商店驱动可改用 `docker-compose.fnos-nvidia.yml`。
+- 没有 NVIDIA 显卡时在 `.env` 设置 `LVIDEO_NVIDIA_RUNTIME=runc`；Intel/AMD 使用 `/dev/dri`。
+- FNOS 只有应用商店 NVIDIA 驱动、没有 nvidia-container-toolkit 时，使用仓库里的完整单文件 `docker-compose.fnos-nvidia-full.yml`；它使用 `runc`、宿主机 NVIDIA 用户态库和 `/dev/nvidia-caps`，不依赖 `.env`。使用前把其中 `./lvideo`、`./mdc` 和 `MDC_PASSWORD` 改成你的实际值。
+- 主 compose + FNOS overlay 的用法仍然保留：`docker compose -f docker-compose.yml -f docker-compose.fnos-nvidia.yml up -d --build --force-recreate lvideo`。
 - Compose 里的 MDC 是可选配套服务；`MDC_PASSWORD` 必须设置。
 - 旧的 `LVIDEO_SOURCE_MOUNT=/source` 已不再使用；新版 compose 固定使用 `/media`，无需手动修改 `.env` 中的该变量。
 - 首次启动后等待约 5 分钟建立三方监控基线，再依赖自动删除。

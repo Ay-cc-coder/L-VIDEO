@@ -10,7 +10,7 @@
 #   docker compose -f docker-compose.yml -f docker-compose.fnos-nvidia.yml \
 #     up -d --build --force-recreate lvideo
 #
-# 要求宿主机存在 /dev/nvidia0、/dev/nvidiactl、/dev/nvidia-uvm；
+# 要求宿主机存在 /dev/nvidia0、/dev/nvidiactl、/dev/nvidia-uvm 和 /dev/nvidia-caps；
 # 如果驱动库不在标准位置，在 .env 设置 LVIDEO_NVIDIA_LIB_DIR 为包含 libcuda.so.1 的目录。
 services:
   lvideo:
@@ -22,6 +22,9 @@ services:
       - /dev/nvidia-uvm:/dev/nvidia-uvm
       - /dev/nvidia-uvm-tools:/dev/nvidia-uvm-tools
       - /dev/nvidia-modeset:/dev/nvidia-modeset
+      # 新版 NVIDIA 驱动需要 caps 才能启用 CUDA/NVDEC/NVENC；入口脚本会放宽权限。
+      - /dev/nvidia-caps/nvidia-cap1:/dev/nvidia-caps/nvidia-cap1
+      - /dev/nvidia-caps/nvidia-cap2:/dev/nvidia-caps/nvidia-cap2
     volumes:
       # 启动脚本只复制 libcuda/libnvcuvid/libnvidia* 等驱动库，不会使用宿主机 glibc。
       - "${LVIDEO_NVIDIA_LIB_DIR:-/usr/lib/x86_64-linux-gnu}:/host-nvidia-libs:ro"
