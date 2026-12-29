@@ -4,17 +4,26 @@ import UIKit
 import Combine
 
 struct LibraryView: View {
-    @StateObject private var store = LibraryStore()
+    @StateObject private var store: LibraryStore
+    @StateObject private var mangaStore: MangaStore
     @State private var query = ""
     @State private var selectedCategory: String?
     @State private var detailItem: MediaItem?
     @State private var deleteCandidate: MediaItem?
     @State private var showSettings = false
     @State private var refreshTimer: Timer?
+    @State private var selectedSection: LibrarySection = .film
 
     private let columns = [
         GridItem(.adaptive(minimum: 148), spacing: 16, alignment: .top)
     ]
+
+    init() {
+        let library = LibraryStore()
+        _store = StateObject(wrappedValue: library)
+        // 漫画与视频共用同一个 APIClient，切换服务器地址后两边同时生效。
+        _mangaStore = StateObject(wrappedValue: MangaStore(client: library.client))
+    }
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24,8 +33,14 @@ struct LibraryView: View {
         !trimmedQuery.isEmpty
     }
 
+    /// 当前“影视 / 动漫”大类下的视频；旧的“按文件夹分类”筛选在这之后进行。
+    private var visibleVideoItems: [MediaItem] {
+        guard let mediaCategory = selectedSection.mediaCategory else { return [] }
+        return store.items.filter { $0.mediaCategory == mediaCategory }
+    }
+
     private var continueItems: [MediaItem] {
-        store.items
+        visibleVideoItems
             .filter { $0.resumableProgress != nil }
             .sorted {
                 ($0.resumableProgress?.updatedAt ?? 0) > ($1.resumableProgress?.updatedAt ?? 0)
@@ -33,7 +48,7 @@ struct LibraryView: View {
     }
 
     private var filteredItems: [MediaItem] {
-        var items = store.items
+        var items = visibleVideoItems
         if let selectedCategory = selectedCategory {
             items = items.filter { $0.categoryName == selectedCategory }
         }
@@ -50,9 +65,19 @@ struct LibraryView: View {
         }
     }
 
+    private var emptyFilteredMessage: String {
+        if isSearching {
+            return "没有匹配的视频"
+        }
+        if let selectedCategory = selectedCategory {
+            return "「\(selectedCategory)」里还没有\(selectedSection.rawValue)视频"
+        }
+        return "还没有\(selectedSection.rawValue)视频"
+    }
+
     private var categories: [MediaCategory] {
         var counts: [String: Int] = [:]
-        for item in store.items {
+        for item in visibleVideoItems {
             counts[item.categoryName, default: 0] += 1
         }
         return counts.map { MediaCategory(name: $0.key, count: $0.value) }
@@ -68,21 +93,12 @@ struct LibraryView: View {
                 Color(UIColor.systemGroupedBackground).ignoresSafeArea()
                 VStack(spacing: 0) {
                     topHeader
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            if !isSearching && !continueItems.isEmpty {
-                                continueSection
-                            }
-                            searchBar
-                            if let error = store.errorMessage {
-                                errorBanner(error)
-                            }
-                            libraryContent
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
-                        .padding(.bottom, 28)
+                    if selectedSection == .manga {
+                        MangaTabView(store: mangaStore)
+                    } else {
+                        videoTab
                     }
+                    bottomDock
                 }
             }
             .navigationBarHidden(true)
@@ -98,6 +114,12 @@ struct LibraryView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 store.silentRefresh()
+            }
+            .onChange(of: store.serverURLString) { _ in
+                mangaStore.resetForServerChange()
+                if selectedSection == .manga {
+                    mangaStore.load()
+                }
             }
             .sheet(item: $detailItem) { item in
                 DetailView(item: item, store: store)
@@ -120,6 +142,24 @@ struct LibraryView: View {
         .accentColor(Color(red: 0.68, green: 0.47, blue: 0.10))
     }
 
+    private var videoTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                if !isSearching && !continueItems.isEmpty {
+                    continueSection
+                }
+                searchBar
+                if let error = store.errorMessage {
+                    errorBanner(error)
+                }
+                libraryContent
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+    }
+
     private var topHeader: some View {
         HStack(spacing: 12) {
             Button {
@@ -139,18 +179,68 @@ struct LibraryView: View {
             Spacer()
 
             Button {
-                store.refresh()
+                if selectedSection == .manga {
+                    mangaStore.refresh()
+                } else {
+                    store.refresh()
+                }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .frame(width: 32, height: 32)
             }
-            .disabled(store.isLoading)
-            .accessibilityLabel("刷新媒体库")
+            .disabled(selectedSection == .manga ? mangaStore.isLoading : store.isLoading)
+            .accessibilityLabel(selectedSection == .manga ? "刷新漫画库" : "刷新媒体库")
         }
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 10)
         .background(Color(UIColor.systemGroupedBackground))
+    }
+
+    private var bottomDock: some View {
+        HStack(spacing: 0) {
+            ForEach(LibrarySection.allCases) { section in
+                Button {
+                    selectSection(section)
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: section.iconName)
+                            .font(.system(size: 19, weight: .semibold))
+                        Text(section.rawValue)
+                            .font(.caption.weight(selectedSection == section ? .bold : .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 9)
+                    .padding(.bottom, 7)
+                    .foregroundColor(selectedSection == section ? Color.accentColor : Color.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .accessibilityLabel(section.rawValue)
+                .accessibility(addTraits: selectedSection == section ? [.isSelected] : [])
+            }
+        }
+        .background(
+            Color(UIColor.systemBackground)
+                .ignoresSafeArea(edges: .bottom)
+        )
+        .overlay(
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5),
+            alignment: .top
+        )
+    }
+
+    private func selectSection(_ section: LibrarySection) {
+        guard selectedSection != section else { return }
+        selectedSection = section
+        // 切换大类时清掉上一个标签页的搜索词和文件夹筛选，避免出现莫名的空列表。
+        selectedCategory = nil
+        query = ""
+        if section == .manga {
+            mangaStore.loadIfNeeded()
+        }
     }
 
     private var searchBar: some View {
@@ -237,7 +327,7 @@ struct LibraryView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 30))
                         .foregroundColor(.secondary)
-                    Text(isSearching ? "没有匹配的视频" : "这个分类还没有视频")
+                    Text(emptyFilteredMessage)
                         .font(.headline)
                 }
                 .frame(maxWidth: .infinity)
@@ -278,7 +368,7 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 categoryChip(
                     title: "全部",
-                    count: store.items.count,
+                    count: visibleVideoItems.count,
                     active: selectedCategory == nil
                 ) {
                     selectedCategory = nil
@@ -380,6 +470,32 @@ private struct MediaCategory: Identifiable {
     let count: Int
 
     var id: String { name }
+}
+
+/// 底部切换栏的三个大类。
+private enum LibrarySection: String, CaseIterable, Identifiable {
+    case film = "影视"
+    case anime = "动漫"
+    case manga = "漫画"
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .film: return "film.fill"
+        case .anime: return "tv.fill"
+        case .manga: return "book.fill"
+        }
+    }
+
+    /// 影视 / 动漫对应服务端 item.category；“漫画”不是视频分类。
+    var mediaCategory: String? {
+        switch self {
+        case .film: return "影视"
+        case .anime: return "动漫"
+        case .manga: return nil
+        }
+    }
 }
 
 private struct ContinueCard: View {

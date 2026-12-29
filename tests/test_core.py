@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -681,16 +683,61 @@ class VodHlsTests(unittest.TestCase):
             finally:
                 manager.shutdown()
 
+    def test_vod_can_request_short_initial_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(None, cache, self.FakeHardware())
+            calls: list[tuple] = []
+
+            def fake_start_hls(
+                item, method, quality, quality_label, start=0.0, vod=False, window=None
+            ):
+                calls.append((method.id, start, vod, window))
+                return server.Session(
+                    token="short",
+                    item_id=item["id"],
+                    method=method,
+                    directory=cache / "hls" / "short",
+                    process=None,  # type: ignore[arg-type]
+                    log_path=cache / "hls" / "short" / "ffmpeg.log",
+                    started_at=0.0,
+                    last_access=0.0,
+                    quality=quality_label,
+                    start=start,
+                    dimensions="1280x720",
+                    width=1280,
+                    height=720,
+                )
+
+            manager._start_hls = fake_start_hls  # type: ignore[method-assign]
+            try:
+                result = manager.play(
+                    self._item(cache),
+                    mode="transcode",
+                    quality="720",
+                    start=0.0,
+                    vod=True,
+                    window=60.0,
+                )
+                self.assertEqual(calls, [("cuda", 0.0, True, 60.0)])
+                self.assertEqual(result["window_end"], 60.0)
+            finally:
+                manager.shutdown()
+
 
 class LinkSyncMonitorTests(unittest.TestCase):
     class FakeLibrary:
         def __init__(self, root):
             self.roots = [root]
+        def snapshot(self):
+            return {"revision": 0}
 
     def _app(self, base, current_groups, snapshot):
         app = object.__new__(server.App)
         app._link_sync_lock = threading.RLock()
         app._link_sync_path = base / "link_sync.json"
+        app._link_sync_last_refresh = 0.0
+        app._link_sync_last_revision = None
         app.source_root = base / "source"
         app.delete_source_enabled = True
         app.transmission_url = "http://tr/transmission/rpc"
@@ -1666,6 +1713,552 @@ class DeleteTests(unittest.TestCase):
                 self.assertTrue(outside.exists())
             finally:
                 library.stop()
+
+
+class MediaCategoryTests(unittest.TestCase):
+    def test_video_category_helper(self) -> None:
+        cases = {
+            "动漫/One Piece/001.mkv": "动漫",
+            "动漫/001.mkv": "动漫",
+            "电影/Demo/001.mkv": "影视",
+            "动漫合集/001.mkv": "影视",
+            "001.mkv": "影视",
+        }
+        for relative, expected in cases.items():
+            with self.subTest(relative=relative):
+                self.assertEqual(server.video_category(relative), expected)
+
+
+class MangaLibraryTests(unittest.TestCase):
+    def test_scan_image_directories_in_natural_page_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            chapter = root / "Series" / "Chapter 1"
+            chapter.mkdir(parents=True)
+            (chapter / "page_10.jpg").write_bytes(b"10")
+            (chapter / "page_2.jpg").write_bytes(b"2")
+            (chapter / "page_1.jpg").write_bytes(b"1")
+            other = root / "Series" / "Chapter 2"
+            other.mkdir(parents=True)
+            (other / "cover.png").write_bytes(b"cover")
+            # 以下两个目录都必须被漫画扫描器忽略。
+            ignored = root / "_archives" / "Ignored"
+            ignored.mkdir(parents=True)
+            (ignored / "page.jpg").write_bytes(b"ignored")
+            hidden = root / ".hidden"
+            hidden.mkdir()
+            (hidden / "page.jpg").write_bytes(b"hidden")
+
+            library = server.MangaLibrary(root, base / "cache")
+            snapshot = library.snapshot()
+            self.assertEqual(snapshot["count"], 2)
+            self.assertGreaterEqual(snapshot["revision"], 1)
+            by_title = {item["title"]: item for item in snapshot["items"]}
+            self.assertEqual(set(by_title), {"Chapter 1", "Chapter 2"})
+            chapter_item = by_title["Chapter 1"]
+            self.assertEqual(chapter_item["type"], "images")
+            self.assertEqual(chapter_item["series"], "Series")
+            self.assertEqual(chapter_item["page_count"], 3)
+            self.assertEqual(
+                chapter_item["cover_url"],
+                f"/api/manga/{chapter_item['id']}/page/0",
+            )
+            detail = library.detail(chapter_item["id"])
+            self.assertEqual(detail["page_count"], 3)
+            self.assertEqual(
+                [page["url"] for page in detail["pages"]],
+                [
+                    f"/api/manga/{chapter_item['id']}/page/{index}"
+                    for index in range(3)
+                ],
+            )
+            paths = [
+                library.page_file(chapter_item["id"], index)[0].name
+                for index in range(3)
+            ]
+            self.assertEqual(paths, ["page_1.jpg", "page_2.jpg", "page_10.jpg"])
+            with self.assertRaises(server.ApiError) as raised:
+                library.page_file(chapter_item["id"], 3)
+            self.assertEqual(raised.exception.status, 404)
+            with self.assertRaises(server.ApiError) as raised:
+                library.page_file("0" * 16, 0)
+            self.assertEqual(raised.exception.status, 404)
+
+    def test_pdf_page_count_and_on_demand_render(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            pdf = root / "Series" / "Book.pdf"
+            pdf.parent.mkdir(parents=True)
+            pdf.write_bytes(b"%PDF-1.4\nfake\n")
+            # 用假工具验证 pdfinfo 页数解析与缓存目录中的按需渲染，
+            # 这样即使测试机没有安装 poppler 也能覆盖完整流程。
+            tools = base / "tools"
+            tools.mkdir()
+            pdfinfo = tools / "pdfinfo"
+            pdfinfo.write_text(
+                "#!/bin/sh\nprintf 'Pages:           2\\n'\n",
+                encoding="utf-8",
+            )
+            pdfinfo.chmod(0o755)
+            pdftoppm = tools / "pdftoppm"
+            pdftoppm.write_text(
+                "#!/bin/sh\n"
+                "for arg in \"$@\"; do last=\"$arg\"; done\n"
+                "printf '\\377\\330\\377\\331' > \"$last.jpg\"\n",
+                encoding="utf-8",
+            )
+            pdftoppm.chmod(0o755)
+            library = server.MangaLibrary(
+                root,
+                base / "cache",
+                pdfinfo=str(pdfinfo),
+                pdftoppm=str(pdftoppm),
+            )
+            snapshot = library.snapshot()
+            self.assertEqual(snapshot["count"], 1)
+            item = snapshot["items"][0]
+            self.assertEqual(item["type"], "pdf")
+            self.assertEqual(item["title"], "Book")
+            self.assertEqual(item["series"], "Series")
+            self.assertEqual(item["page_count"], 2)
+            self.assertEqual(item["cover_url"], f"/api/manga/{item['id']}/page/0")
+            detail = library.detail(item["id"])
+            self.assertEqual([page["index"] for page in detail["pages"]], [0, 1])
+            cache_path, content_type = library.page_file(item["id"], 1)
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertEqual(cache_path.name, "page-2.jpg")
+            self.assertEqual(cache_path.parent.name, item["id"])
+            self.assertEqual(cache_path.read_bytes(), b"\xff\xd8\xff\xd9")
+
+
+class AnimeOrganizerTests(unittest.TestCase):
+    def _make_tree(self, base: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+        (base / "library").mkdir()
+        source = base / "source"
+        (source / "Series A" / "subs").mkdir(parents=True)
+        (source / "Series A" / "ep1.mp4").write_bytes(b"episode")
+        (source / "Series A" / "subs" / "ep1.srt").write_bytes(b"sub")
+        (source / "Series B").mkdir()
+        (source / "Series B" / "movie.mkv").write_bytes(b"movie")
+        (source / "loose.txt").write_bytes(b"loose")
+        return source, base / "library" / "动漫"
+
+    def test_plan_execute_and_idempotence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target = self._make_tree(base)
+            organizer = server.AnimeOrganizer(source, target)
+            plan = organizer.plan()
+            self.assertTrue(plan["available"])
+            self.assertEqual(plan["kind"], "anime")
+            self.assertEqual(plan["source"], str(source))
+            self.assertEqual(plan["target"], str(target))
+            self.assertEqual(plan["summary"]["files"], 4)
+            self.assertEqual(plan["summary"]["new"], 4)
+            self.assertEqual(plan["summary"]["exists"], 0)
+            self.assertEqual(plan["summary"]["conflicts"], 0)
+            self.assertEqual(plan["summary"]["bytes"], 20)
+            self.assertEqual(plan["summary"]["video_count"], 2)
+            groups = {group["series"]: group for group in plan["groups"]}
+            self.assertEqual(set(groups), {"", "Series A", "Series B"})
+            self.assertEqual(groups["Series A"]["video_count"], 1)
+            self.assertEqual(
+                [entry["status"] for entry in groups["Series A"]["files"]],
+                ["new", "new"],
+            )
+
+            result = organizer.execute()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["kind"], "anime")
+            self.assertEqual(result["linked"], 4)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["conflicts"], [])
+            self.assertEqual(result["errors"], [])
+            for relative in (
+                "Series A/ep1.mp4",
+                "Series A/subs/ep1.srt",
+                "Series B/movie.mkv",
+                "loose.txt",
+            ):
+                self.assertTrue(
+                    os.path.samefile(source / relative, target / relative),
+                    relative,
+                )
+            self.assertTrue((source / "Series A" / "ep1.mp4").is_file())
+
+            again = organizer.execute()
+            self.assertEqual(again["linked"], 0)
+            self.assertEqual(again["skipped"], 4)
+            self.assertEqual(again["conflicts"], [])
+            self.assertEqual(again["errors"], [])
+            self.assertEqual(
+                {
+                    entry["status"]
+                    for group in organizer.plan()["groups"]
+                    for entry in group["files"]
+                },
+                {"exists"},
+            )
+
+    def test_conflict_does_not_overwrite_existing_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target = self._make_tree(base)
+            existing = target / "Series A" / "ep1.mp4"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"different")
+            organizer = server.AnimeOrganizer(source, target)
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["conflicts"], 1)
+            self.assertEqual(plan["summary"]["new"], 3)
+            result = organizer.execute()
+            self.assertEqual(result["linked"], 3)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(len(result["conflicts"]), 1)
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(existing.read_bytes(), b"different")
+            self.assertTrue(
+                os.path.samefile(
+                    source / "Series B" / "movie.mkv",
+                    target / "Series B" / "movie.mkv",
+                )
+            )
+
+    def test_unavailable_source_returns_4xx_on_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "library").mkdir()
+            organizer = server.AnimeOrganizer(
+                base / "missing",
+                base / "library" / "动漫",
+            )
+            plan = organizer.plan()
+            self.assertFalse(plan["available"])
+            self.assertEqual(plan["groups"], [])
+            with self.assertRaises(server.ApiError) as raised:
+                organizer.execute()
+            self.assertEqual(raised.exception.status, 409)
+
+
+class MangaOrganizerTests(unittest.TestCase):
+    def _organizer(
+        self,
+        base: pathlib.Path,
+    ) -> tuple[pathlib.Path, pathlib.Path, server.MangaOrganizer]:
+        (base / "library").mkdir()
+        source = base / "source"
+        source.mkdir()
+        target = base / "library" / "漫画"
+        return source, target, server.MangaOrganizer(source, target)
+
+    def test_zip_extracts_pages_and_archive_is_ignored_by_scanner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            archive_path = source / "Series" / "vol1.zip"
+            archive_path.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("1.jpg", b"1")
+                archive.writestr("2.jpg", b"2")
+                archive.writestr("sub/10.jpg", b"10")
+                archive.writestr("__MACOSX/._1.jpg", b"junk")
+                archive.writestr("notes.txt", b"notes")
+
+            plan = organizer.plan()
+            self.assertTrue(plan["available"])
+            self.assertEqual(plan["summary"]["items"], 1)
+            self.assertEqual(plan["summary"]["new"], 1)
+            self.assertEqual(plan["summary"]["pages"], 3)
+            item = plan["items"][0]
+            self.assertEqual(item["kind"], "zip")
+            self.assertEqual(item["status"], "new")
+            self.assertEqual(item["pages"], 3)
+            self.assertEqual(item["target"], str(target / "Series" / "vol1"))
+
+            result = organizer.execute()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["kind"], "manga")
+            self.assertEqual(result["linked"], 1)
+            self.assertEqual(result["extracted"], 3)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["conflicts"], [])
+            self.assertEqual(result["errors"], [])
+            stored_archive = target / "_archives" / "Series" / "vol1.zip"
+            self.assertTrue(os.path.samefile(archive_path, stored_archive))
+            chapter = target / "Series" / "vol1"
+            self.assertEqual(
+                sorted(path.name for path in chapter.iterdir()),
+                ["page_0001_1.jpg", "page_0002_2.jpg", "page_0003_10.jpg"],
+            )
+            self.assertEqual((chapter / "page_0001_1.jpg").read_bytes(), b"1")
+            self.assertEqual((chapter / "page_0003_10.jpg").read_bytes(), b"10")
+            self.assertTrue(archive_path.is_file())
+
+            # _archives 内的图片不能被漫画扫描器当成章节。
+            ignored = target / "_archives" / "Ignored"
+            ignored.mkdir()
+            (ignored / "page.jpg").write_bytes(b"ignored")
+            library = server.MangaLibrary(target, base / "cache")
+            snapshot = library.snapshot()
+            self.assertEqual(snapshot["count"], 1)
+            self.assertEqual(snapshot["items"][0]["title"], "vol1")
+            self.assertEqual(snapshot["items"][0]["series"], "Series")
+            self.assertEqual(snapshot["items"][0]["page_count"], 3)
+
+            again = organizer.execute()
+            self.assertEqual(again["linked"], 0)
+            self.assertEqual(again["extracted"], 0)
+            self.assertEqual(again["skipped"], 1)
+            self.assertEqual(again["conflicts"], [])
+            self.assertEqual(organizer.plan()["items"][0]["status"], "exists")
+
+    def test_zip_without_images_extracts_pdfs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            archive_path = source / "Pack.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("sub/book.pdf", b"%PDF-book")
+                archive.writestr("notes.txt", b"notes")
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["items"], 1)
+            item = plan["items"][0]
+            self.assertEqual(item["kind"], "zip")
+            self.assertEqual(item["pages"], 1)
+            result = organizer.execute()
+            self.assertEqual(result["linked"], 1)
+            self.assertEqual(result["extracted"], 1)
+            self.assertEqual(result["errors"], [])
+            chapter = target / "Pack"
+            self.assertEqual(
+                sorted(path.name for path in chapter.iterdir()),
+                ["document_0001_book.pdf"],
+            )
+            self.assertEqual(
+                (chapter / "document_0001_book.pdf").read_bytes(),
+                b"%PDF-book",
+            )
+
+    def test_pdf_and_image_sources_are_hardlinked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            chapter = source / "Series" / "Chapter"
+            chapter.mkdir(parents=True)
+            (chapter / "1.jpg").write_bytes(b"1")
+            (chapter / "2.png").write_bytes(b"2")
+            pdf = source / "Series" / "Book.pdf"
+            pdf.write_bytes(b"%PDF")
+            (source / "Series" / "readme.txt").write_bytes(b"skip")
+
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["items"], 3)
+            kinds = {item["kind"] for item in plan["items"]}
+            self.assertEqual(kinds, {"images", "pdf"})
+            self.assertEqual(plan["summary"]["pages"], 2)
+            result = organizer.execute()
+            self.assertEqual(result["linked"], 3)
+            self.assertEqual(result["extracted"], 0)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["errors"], [])
+            for relative in ("Series/Chapter/1.jpg", "Series/Chapter/2.png", "Series/Book.pdf"):
+                self.assertTrue(
+                    os.path.samefile(source / relative, target / relative),
+                    relative,
+                )
+            self.assertFalse((target / "Series" / "readme.txt").exists())
+            again = organizer.execute()
+            self.assertEqual(again["linked"], 0)
+            self.assertEqual(again["extracted"], 0)
+            self.assertEqual(again["skipped"], 3)
+
+    def test_existing_different_page_is_reported_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            archive_path = source / "Series" / "vol2.zip"
+            archive_path.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("1.jpg", b"new")
+            existing = target / "Series" / "vol2" / "page_0001_1.jpg"
+            existing.parent.mkdir(parents=True)
+            existing.write_bytes(b"old")
+            plan = organizer.plan()
+            self.assertEqual(plan["summary"]["conflicts"], 1)
+            result = organizer.execute()
+            self.assertEqual(result["extracted"], 0)
+            self.assertTrue(result["conflicts"])
+            self.assertEqual(existing.read_bytes(), b"old")
+            self.assertFalse((target / "_archives" / "Series" / "vol2.zip").exists())
+
+    def test_unavailable_source_returns_4xx_on_execute(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "library").mkdir()
+            organizer = server.MangaOrganizer(
+                base / "missing",
+                base / "library" / "漫画",
+            )
+            plan = organizer.plan()
+            self.assertFalse(plan["available"])
+            self.assertEqual(plan["items"], [])
+            with self.assertRaises(server.ApiError) as raised:
+                organizer.execute()
+            self.assertEqual(raised.exception.status, 409)
+
+
+class MangaHttpApiTests(unittest.TestCase):
+    def test_manga_list_detail_and_page_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root = base / "漫画"
+            chapter = root / "Series" / "Chapter"
+            chapter.mkdir(parents=True)
+            (chapter / "1.jpg").write_bytes(b"page-one")
+
+            app = object.__new__(server.App)
+            app.manga = server.MangaLibrary(root, base / "cache")
+
+            class Handler(server.Handler):
+                pass
+
+            Handler.app = app  # type: ignore[assignment]
+            httpd = server.ThreadingServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(base_url + "/api/manga", timeout=10) as response:
+                    listing = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(set(listing), {"items", "count", "revision"})
+                self.assertEqual(listing["count"], 1)
+                item = listing["items"][0]
+                with urllib.request.urlopen(
+                    f"{base_url}/api/manga/{item['id']}",
+                    timeout=10,
+                ) as response:
+                    detail = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(detail["page_count"], 1)
+                self.assertEqual(
+                    detail["pages"][0]["url"],
+                    f"/api/manga/{item['id']}/page/0",
+                )
+                with urllib.request.urlopen(
+                    f"{base_url}/api/manga/{item['id']}/page/0",
+                    timeout=10,
+                ) as response:
+                    self.assertEqual(response.read(), b"page-one")
+                    self.assertEqual(response.headers.get("Content-Type"), "image/jpeg")
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(
+                        f"{base_url}/api/manga/{item['id']}/page/99",
+                        timeout=10,
+                    )
+                self.assertEqual(raised.exception.code, 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+
+class OrganizeHttpApiTests(unittest.TestCase):
+    class FakeLibrary:
+        def __init__(self) -> None:
+            self.refreshed = 0
+
+        def request_refresh(self) -> None:
+            self.refreshed += 1
+
+    def test_organize_preview_and_execute_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            (base / "library").mkdir()
+            anime_source = base / "anime-source"
+            (anime_source / "Series").mkdir(parents=True)
+            (anime_source / "Series" / "ep1.mp4").write_bytes(b"episode")
+            anime_target = base / "library" / "动漫"
+            manga_source = base / "manga-source"
+            manga_source.mkdir()
+            with zipfile.ZipFile(manga_source / "vol1.zip", "w") as archive:
+                archive.writestr("1.jpg", b"1")
+                archive.writestr("2.jpg", b"2")
+            manga_target = base / "library" / "漫画"
+
+            app = object.__new__(server.App)
+            app._organize_lock = threading.RLock()
+            app.anime_organizer = server.AnimeOrganizer(anime_source, anime_target)
+            app.manga_organizer = server.MangaOrganizer(manga_source, manga_target)
+            app.manga = server.MangaLibrary(manga_target, base / "cache")
+            fake_library = self.FakeLibrary()
+            app.library = fake_library
+
+            class Handler(server.Handler):
+                pass
+
+            Handler.app = app  # type: ignore[assignment]
+            httpd = server.ThreadingServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = httpd.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(
+                    base_url + "/api/organize/anime",
+                    timeout=10,
+                ) as response:
+                    preview = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(preview["available"])
+                self.assertEqual(preview["summary"]["files"], 1)
+                self.assertEqual(preview["summary"]["video_count"], 1)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        base_url + "/api/organize/anime",
+                        data=b"{}",
+                        method="POST",
+                    ),
+                    timeout=10,
+                ) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["linked"], 1)
+                self.assertEqual(fake_library.refreshed, 1)
+
+                with urllib.request.urlopen(
+                    base_url + "/api/organize/manga",
+                    timeout=10,
+                ) as response:
+                    preview = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(preview["available"])
+                self.assertEqual(preview["summary"]["items"], 1)
+                self.assertEqual(preview["summary"]["pages"], 2)
+                self.assertEqual(preview["items"][0]["kind"], "zip")
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        base_url + "/api/organize/manga",
+                        data=b"{}",
+                        method="POST",
+                    ),
+                    timeout=10,
+                ) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["linked"], 1)
+                self.assertEqual(result["extracted"], 2)
+
+                with urllib.request.urlopen(
+                    base_url + "/api/manga",
+                    timeout=10,
+                ) as response:
+                    listing = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(listing["count"], 1)
+                self.assertEqual(listing["items"][0]["title"], "vol1")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

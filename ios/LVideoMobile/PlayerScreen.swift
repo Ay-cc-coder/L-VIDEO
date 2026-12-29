@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import AVFoundation
 import UIKit
+import Foundation
 
 struct PlayerScreen: View {
     @ObservedObject var model: PlayerModel
@@ -552,7 +553,11 @@ struct PlayerScreen: View {
                 controlsVisible = true
                 hideWorkItem?.cancel()
             }
-            let delta = Double(dx / width) * model.duration
+            // 非线性拖动：小幅拖动按秒微调，大幅拖动才按分钟跳转。
+            // 0.5 次方以上会明显偏向精细控制；2.5 次方在本地测试中兼顾手感与大跨度。
+            let fraction = min(1.0, abs(Double(dx / width)))
+            let magnitude = model.duration * pow(fraction, 2.5)
+            let delta = dx >= 0 ? magnitude : -magnitude
             let upper = max(0, model.duration - 0.2)
             let target = min(max(screenScrubStart + delta, 0), upper)
             sliderValue = target

@@ -84,6 +84,21 @@
     toastTimer: null,
     titleCollator: new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
     emptyRootsRendered: '',
+    mediaType: '影视',
+    manga: null,
+    mangaLoaded: false,
+    mangaLoading: false,
+    mangaFetchInFlight: false,
+    mangaError: null,
+    mangaItems: [],
+    mangaFiltered: [],
+    mangaRevision: -1,
+    mangaReader: null,
+    mangaReaderRequest: 0,
+    organizeKind: 'anime',
+    organizePreview: null,
+    organizeBusy: false,
+    organizeRequest: 0,
   };
 
   document.addEventListener('DOMContentLoaded', init);
@@ -91,6 +106,11 @@
   function cacheElements() {
     const ids = [
       'gpuPill', 'gpuName', 'updateButton', 'searchInput', 'searchClear', 'librarySummary',
+      'mediaSwitch', 'pageTitle', 'organizeButton', 'mangaLibrary', 'mangaGrid', 'mangaEmpty',
+      'mangaNoResults', 'mangaSkeleton', 'mangaClearSearchBtn', 'mangaReaderDialog',
+      'mangaReaderClose', 'mangaReaderTitle', 'mangaReaderMeta', 'mangaPages', 'organizeDialog',
+      'organizeClose', 'organizeSource', 'organizeSummary', 'organizeList', 'organizePreview',
+      'organizeRun', 'organizeStatus',
       'scanState', 'scanText', 'sortSelect', 'refreshBtn', 'skeletonGrid',
       'emptyState', 'noResults', 'mediaGrid', 'emptyRootList', 'emptyStatusBtn',
       'emptyWatchLabel', 'clearSearchBtn', 'detailLayer',
@@ -141,12 +161,73 @@
     const savedSort = storageGet('fnplayer.sort', 'added');
     state.sort = ['added', 'title', 'year', 'duration'].includes(savedSort) ? savedSort : 'added';
     els.sortSelect.value = state.sort;
+    const savedMediaType = storageGet('fnplayer.mediaType', '影视');
+    state.mediaType = ['影视', '动漫', '漫画'].includes(savedMediaType) ? savedMediaType : '影视';
     bindEvents();
+    updateMediaSwitch();
     updateSearchUI();
     render();
     void loadStatus({ silent: true });
     void loadLibrary({ initial: true });
+    if (isMangaMode()) {
+      void loadManga();
+      render();
+    }
     connectEvents();
+  }
+
+  function isMangaMode() {
+    return state.mediaType === '漫画';
+  }
+
+  function categoryLabel(value) {
+    return value === '动漫' ? '动漫' : '影视';
+  }
+
+  function categoryItems() {
+    return state.items.filter((item) => categoryLabel(item.category) === state.mediaType);
+  }
+
+  function updateMediaSwitch() {
+    const buttons = els.mediaSwitch ? [...els.mediaSwitch.querySelectorAll('.media-switch-btn')] : [];
+    for (const button of buttons) {
+      const active = button.dataset.mediaType === state.mediaType;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    const manga = isMangaMode();
+    if (els.mangaLibrary) els.mangaLibrary.hidden = !manga;
+    if (els.skeletonGrid) els.skeletonGrid.hidden = true;
+    if (els.emptyState) els.emptyState.hidden = true;
+    if (els.noResults) els.noResults.hidden = true;
+    if (els.mediaGrid) els.mediaGrid.hidden = true;
+    if (els.scanState) els.scanState.hidden = manga;
+    if (els.sortSelect) {
+      const control = els.sortSelect.closest('.sort-control');
+      if (control) control.hidden = manga;
+    }
+    if (els.pageTitle) els.pageTitle.textContent = manga ? '我的漫画库' : '我的媒体库';
+    if (els.searchInput) {
+      els.searchInput.placeholder = manga ? '搜索漫画标题或系列…' : '搜索片名、剧名或文件名…';
+    }
+    if (els.organizeButton) {
+      els.organizeButton.textContent = '入库整理';
+    }
+  }
+
+  function switchMediaType(value) {
+    if (!['影视', '动漫', '漫画'].includes(value) || value === state.mediaType) return;
+    state.mediaType = value;
+    storageSet('fnplayer.mediaType', value);
+    closeCardMenu({ restoreFocus: false });
+    updateMediaSwitch();
+    updateSearchUI();
+    if (isMangaMode() && !state.mangaLoaded) {
+      void loadManga();
+      render();
+    } else {
+      render();
+    }
   }
 
   function storageGet(key, fallback) {
@@ -344,6 +425,37 @@
     }
   }
 
+  async function loadManga({ initial = false, force = false } = {}) {
+    if (state.mangaFetchInFlight) return;
+    state.mangaFetchInFlight = true;
+    if (!state.mangaLoaded) state.mangaLoading = true;
+    try {
+      const data = await api('/api/manga', { timeoutMs: 30000 });
+      applyManga(data, { initial, force });
+    } catch (error) {
+      state.mangaLoading = false;
+      state.mangaError = (error && error.message) || '读取漫画目录失败';
+      state.mangaLoaded = true;
+      if (isMangaMode()) render();
+      if (!initial) showToast(state.mangaError);
+    } finally {
+      state.mangaFetchInFlight = false;
+    }
+  }
+
+  function applyManga(data, { force = false } = {}) {
+    if (!data || !Array.isArray(data.items)) return;
+    const revision = typeof data.revision === 'number' ? data.revision : state.mangaRevision;
+    if (!force && state.mangaLoaded && revision < state.mangaRevision) return;
+    state.manga = data;
+    state.mangaItems = data.items;
+    state.mangaRevision = revision;
+    state.mangaLoaded = true;
+    state.mangaLoading = false;
+    state.mangaError = null;
+    if (isMangaMode()) render();
+  }
+
   // ---- 应用数据 ----
 
   function applyStatus(status) {
@@ -515,16 +627,33 @@
   }
 
   function renderSummary() {
-    const total = state.items.length;
+    let summary;
+    if (isMangaMode()) {
+      const total = state.mangaItems.length;
+      const filtered = state.mangaFiltered.length;
+      if (state.mangaLoading && !state.mangaLoaded) {
+        summary = '正在读取漫画目录…';
+      } else if (state.mangaError && total === 0) {
+        summary = state.mangaError;
+      } else if (total === 0) {
+        summary = '还没有漫画，点击“入库整理”解压 ZIP/PDF。';
+      } else if (state.query && filtered !== total) {
+        summary = `找到 ${filtered} 本漫画（共 ${total} 本）`;
+      } else {
+        summary = `共 ${total} 本漫画 · 点击封面上下阅读`;
+      }
+      els.librarySummary.textContent = summary;
+      return;
+    }
+    const total = categoryItems().length;
     const filtered = state.filtered.length;
     const scanning = Boolean(state.library && state.library.scan && state.library.scan.scanning);
-    let summary;
     if (state.loading) {
       summary = '正在读取媒体目录…';
     } else if (!state.library) {
       summary = '无法连接媒体库服务，请确认程序仍在运行';
     } else if (total === 0) {
-      summary = scanning ? '正在读取新文件…' : '还没有识别到视频，正在实时监听新文件…';
+      summary = scanning ? '正在读取新文件…' : `还没有${state.mediaType}视频，正在实时监听新文件…`;
     } else if (state.query && filtered !== total) {
       summary = `找到 ${filtered} 个视频（共 ${total} 个）`;
     } else {
@@ -532,7 +661,7 @@
       const liveLabel = state.fallbackPolling
         ? '浏览器定时检查'
         : (watchMode === 'polling' ? '备用轮询检查' : '实时监听新文件');
-      summary = `共 ${total} 个视频 · ${liveLabel}`;
+      summary = `共 ${total} 个${state.mediaType}视频 · ${liveLabel}`;
     }
     els.librarySummary.textContent = summary;
   }
@@ -540,7 +669,7 @@
   // ---- 卡片 ----
 
   function getFilteredItems() {
-    let list = state.items;
+    let list = categoryItems();
     if (state.query) {
       const tokens = state.query.toLowerCase().split(/\s+/).filter(Boolean);
       list = list.filter((item) => {
@@ -586,12 +715,357 @@
     return sorted;
   }
 
+  function createMangaCard(item) {
+    const card = makeEl('button', 'manga-card');
+    card.type = 'button';
+    card.dataset.mangaId = item.id;
+    card.setAttribute('aria-label', `阅读漫画 ${item.title || '未命名'}`);
+    const cover = makeEl('span', 'manga-cover');
+    const fallback = makeEl('span', 'manga-cover-fallback', firstVisibleChar(item.title));
+    cover.appendChild(fallback);
+    if (item.cover_url) {
+      const image = document.createElement('img');
+      image.alt = '';
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
+      image.addEventListener('error', () => image.remove(), { once: true });
+      image.src = item.cover_url;
+      cover.appendChild(image);
+    }
+    card.appendChild(cover);
+    card.appendChild(makeEl('span', 'manga-card-title', item.title || '未命名'));
+    const metaParts = [];
+    if (item.series && item.series !== item.title) metaParts.push(item.series);
+    metaParts.push(`${Number(item.page_count) || 0} 页`);
+    if (item.type === 'pdf') metaParts.push('PDF');
+    card.appendChild(makeEl('span', 'manga-card-meta', metaParts.join(' · ')));
+    return card;
+  }
+
+  function mangaFilteredItems() {
+    const list = state.mangaItems;
+    if (!state.query) return list;
+    const tokens = state.query.toLowerCase().split(/\s+/).filter(Boolean);
+    return list.filter((item) => {
+      const haystack = [item.title, item.series, item.path]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return tokens.every((token) => haystack.includes(token));
+    });
+  }
+
+  function renderManga() {
+    const filtered = mangaFilteredItems();
+    state.mangaFiltered = filtered;
+    const showSkeleton = state.mangaLoading && !state.mangaLoaded;
+    const showEmpty = state.mangaLoaded && state.mangaItems.length === 0;
+    const showNoResults = state.mangaLoaded && state.mangaItems.length > 0 && filtered.length === 0;
+    els.mangaSkeleton.hidden = !showSkeleton;
+    els.mangaEmpty.hidden = !showEmpty;
+    els.mangaNoResults.hidden = !showNoResults;
+    els.mangaGrid.hidden = showSkeleton || showEmpty || showNoResults;
+    if (showSkeleton || showEmpty || showNoResults) {
+      clearNode(els.mangaGrid);
+    } else {
+      const fragment = document.createDocumentFragment();
+      for (const item of filtered) fragment.appendChild(createMangaCard(item));
+      els.mangaGrid.replaceChildren(fragment);
+    }
+  }
+
+  function closeMangaReader() {
+    if (!els.mangaReaderDialog || !els.mangaReaderDialog.open) return;
+    state.mangaReaderRequest += 1;
+    state.mangaReader = null;
+    els.mangaReaderDialog.close();
+  }
+
+  function mangaReaderMeta(item) {
+    const parts = [];
+    if (item.series && item.series !== item.title) parts.push(item.series);
+    parts.push(`${Number(item.page_count) || 0} 页`);
+    if (item.type === 'pdf') parts.push('PDF');
+    return parts.join(' · ');
+  }
+
+  async function openMangaReader(itemId, trigger) {
+    const summary = state.mangaItems.find((item) => item.id === itemId);
+    if (!summary) return;
+    state.mangaReaderRequest += 1;
+    const request = state.mangaReaderRequest;
+    state.mangaReader = { id: itemId, trigger };
+    els.mangaReaderTitle.textContent = summary.title || '漫画';
+    els.mangaReaderMeta.textContent = mangaReaderMeta(summary);
+    els.mangaPages.replaceChildren(makeEl('div', 'manga-reader-empty', '正在读取页面…'));
+    els.mangaPages.scrollTop = 0;
+    if (!els.mangaReaderDialog.open) els.mangaReaderDialog.showModal();
+    syncBodyLock();
+    try {
+      const detail = await api(`/api/manga/${encodeURIComponent(itemId)}`, { timeoutMs: 60000 });
+      if (request !== state.mangaReaderRequest || !els.mangaReaderDialog.open) return;
+      els.mangaReaderTitle.textContent = detail.title || summary.title || '漫画';
+      els.mangaReaderMeta.textContent = mangaReaderMeta(detail);
+      const pages = Array.isArray(detail.pages) ? detail.pages : [];
+      if (pages.length === 0) {
+        els.mangaPages.replaceChildren(makeEl('div', 'manga-reader-empty', '这本漫画没有可显示的页面'));
+        return;
+      }
+      const fragment = document.createDocumentFragment();
+      for (let index = 0; index < pages.length; index += 1) {
+        const page = pages[index];
+        const pageNode = makeEl('div', 'manga-page');
+        const loader = makeEl('div', 'manga-page-loading');
+        const image = document.createElement('img');
+        image.alt = `${detail.title || summary.title || '漫画'} 第 ${index + 1} 页`;
+        image.loading = index < 2 ? 'eager' : 'lazy';
+        image.decoding = 'async';
+        image.hidden = true;
+        image.addEventListener('load', () => {
+          image.hidden = false;
+          loader.remove();
+        }, { once: true });
+        image.addEventListener('error', () => {
+          loader.textContent = `第 ${index + 1} 页加载失败`;
+        }, { once: true });
+        image.src = page.url;
+        pageNode.appendChild(image);
+        pageNode.appendChild(loader);
+        pageNode.appendChild(makeEl('span', 'manga-page-number', `${index + 1}/${pages.length}`));
+        fragment.appendChild(pageNode);
+      }
+      els.mangaPages.replaceChildren(fragment);
+    } catch (error) {
+      if (request !== state.mangaReaderRequest) return;
+      els.mangaPages.replaceChildren(
+        makeEl('div', 'manga-reader-empty', (error && error.message) || '漫画读取失败')
+      );
+    }
+  }
+
+  function updateOrganizeTabs() {
+    if (!els.organizeDialog) return;
+    const tabs = [...els.organizeDialog.querySelectorAll('.organize-tab')];
+    for (const tab of tabs) {
+      const active = tab.dataset.organizeKind === state.organizeKind;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    const target = state.organizeKind === 'anime' ? '/library/动漫' : '/library/漫画';
+    const source = state.organizeKind === 'anime'
+      ? '/source/download/成人动漫'
+      : '/source/download/成人漫画';
+    clearNode(els.organizeSource);
+    els.organizeSource.append(
+      document.createTextNode('来源 '),
+      makeEl('code', '', source),
+      document.createTextNode(' → 目标 '),
+      makeEl('code', '', target),
+      document.createTextNode('（不会删除下载目录）')
+    );
+  }
+
+  function organizeStatusLabel(status) {
+    if (status === 'exists') return '已存在';
+    if (status === 'conflict') return '冲突';
+    return '新增';
+  }
+
+  function organizeStatusClass(status) {
+    if (status === 'exists') return ' is-exists';
+    if (status === 'conflict') return ' is-conflict';
+    return '';
+  }
+
+  function appendOrganizeRow(fragment, path, subline, status) {
+    const row = makeEl('div', 'organize-row');
+    const pathNode = makeEl('div', 'organize-row-path', path || '');
+    if (subline) pathNode.appendChild(makeEl('small', '', subline));
+    row.appendChild(pathNode);
+    row.appendChild(makeEl('span', `organize-row-state${organizeStatusClass(status)}`, organizeStatusLabel(status)));
+    fragment.appendChild(row);
+  }
+
+  function renderOrganizePreview(data) {
+    if (!data) return;
+    const available = data.available !== false;
+    const summary = data.summary || {};
+    if (!available) {
+      els.organizeSummary.textContent = `来源目录不可用：${data.source || ''}`;
+      els.organizeList.replaceChildren();
+      return;
+    }
+    if (data.kind === 'manga') {
+      els.organizeSummary.textContent = `共 ${summary.items || 0} 项；新增 ${summary.new || 0}，已存在 ${summary.exists || 0}，冲突 ${summary.conflicts || 0}；预计解压 ${summary.pages || 0} 页`;
+      const fragment = document.createDocumentFragment();
+      for (const item of (data.items || []).slice(0, 400)) {
+        appendOrganizeRow(
+          fragment,
+          item.source || item.target || '',
+          `目标 ${item.target || ''}${item.pages ? ` · ${item.pages} 页` : ''}`,
+          item.status
+        );
+      }
+      els.organizeList.replaceChildren(fragment);
+    } else {
+      els.organizeSummary.textContent = `共 ${summary.files || 0} 个文件；新增 ${summary.new || 0}，已存在 ${summary.exists || 0}，冲突 ${summary.conflicts || 0}；${summary.video_count || summary.videos || 0} 个视频`;
+      const fragment = document.createDocumentFragment();
+      const groups = data.groups || [];
+      let count = 0;
+      for (const group of groups) {
+        for (const file of (group.files || [])) {
+          if (count >= 400) break;
+          appendOrganizeRow(
+            fragment,
+            file.source || '',
+            `目标 ${file.target || ''}${file.size ? ` · ${formatBytes(file.size)}` : ''}`,
+            file.status
+          );
+          count += 1;
+        }
+        if (count >= 400) break;
+      }
+      els.organizeList.replaceChildren(fragment);
+    }
+  }
+
+  async function loadOrganizePreview() {
+    if (!els.organizeDialog || state.organizeBusy) return;
+    state.organizeRequest += 1;
+    const request = state.organizeRequest;
+    const kind = state.organizeKind;
+    els.organizePreview.disabled = true;
+    els.organizeRun.disabled = true;
+    els.organizeStatus.textContent = '正在生成预览…';
+    els.organizeStatus.classList.remove('is-error');
+    els.organizeList.replaceChildren();
+    try {
+      const data = await api(`/api/organize/${kind}`, { timeoutMs: 300000 });
+      if (request !== state.organizeRequest || kind !== state.organizeKind) return;
+      state.organizePreview = data;
+      renderOrganizePreview(data);
+      els.organizeStatus.textContent = data.available === false ? '来源目录不可用' : '';
+      els.organizeRun.disabled = data.available === false;
+    } catch (error) {
+      if (request !== state.organizeRequest) return;
+      state.organizePreview = null;
+      els.organizeSummary.textContent = '预览失败';
+      els.organizeStatus.textContent = (error && error.message) || '预览失败';
+      els.organizeStatus.classList.add('is-error');
+    } finally {
+      if (request === state.organizeRequest) {
+        els.organizePreview.disabled = false;
+      }
+    }
+  }
+
+  async function runOrganize() {
+    if (state.organizeBusy) return;
+    const kind = state.organizeKind;
+    if (!state.organizePreview) {
+      await loadOrganizePreview();
+      if (!state.organizePreview) return;
+    }
+    if (state.organizePreview.available === false) return;
+    state.organizeBusy = true;
+    els.organizeRun.disabled = true;
+    els.organizePreview.disabled = true;
+    els.organizeStatus.textContent = kind === 'anime' ? '正在建立动漫硬链接…' : '正在解压漫画…';
+    els.organizeStatus.classList.remove('is-error');
+    state.organizeRequest += 1;
+    const request = state.organizeRequest;
+    try {
+      const data = await api(`/api/organize/${kind}`, {
+        method: 'POST',
+        body: {},
+        timeoutMs: 1800000,
+      });
+      if (request !== state.organizeRequest) return;
+      if (kind === 'anime') {
+        els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+      } else {
+        els.organizeStatus.textContent = `完成：新增硬链接 ${data.linked || 0} 个，解压 ${data.extracted || 0} 页，跳过 ${data.skipped || 0} 个，冲突 ${(data.conflicts || []).length} 个。`;
+      }
+      const errors = data.errors || [];
+      if (errors.length) {
+        els.organizeStatus.textContent += ` 失败 ${errors.length} 项：${errors.slice(0, 3).join('；')}`;
+        els.organizeStatus.classList.add('is-error');
+      }
+      if (kind === 'anime') {
+        await loadLibrary({ silent: true });
+      } else {
+        await loadManga({ force: true });
+      }
+    } catch (error) {
+      if (request !== state.organizeRequest) return;
+      els.organizeStatus.textContent = (error && error.message) || '整理失败';
+      els.organizeStatus.classList.add('is-error');
+    } finally {
+      state.organizeBusy = false;
+      els.organizePreview.disabled = false;
+      els.organizeRun.disabled = !state.organizePreview || state.organizePreview.available === false;
+    }
+  }
+
+  function openOrganizeDialog() {
+    if (!els.organizeDialog || els.organizeDialog.open) return;
+    state.organizeKind = 'anime';
+    state.organizePreview = null;
+    state.organizeRequest += 1;
+    updateOrganizeTabs();
+    els.organizeSummary.textContent = '点击“预览”查看将要新增或跳过的项目。';
+    els.organizeList.replaceChildren();
+    els.organizeStatus.textContent = '';
+    els.organizeStatus.classList.remove('is-error');
+    els.organizeRun.disabled = true;
+    els.organizeDialog.showModal();
+    syncBodyLock();
+    void loadOrganizePreview();
+  }
+
+  function setOrganizeKind(kind) {
+    if (!['anime', 'manga'].includes(kind) || kind === state.organizeKind || state.organizeBusy) return;
+    state.organizeKind = kind;
+    state.organizePreview = null;
+    state.organizeRequest += 1;
+    updateOrganizeTabs();
+    els.organizeSummary.textContent = '点击“预览”查看将要新增或跳过的项目。';
+    els.organizeList.replaceChildren();
+    els.organizeStatus.textContent = '';
+    els.organizeStatus.classList.remove('is-error');
+    els.organizeRun.disabled = true;
+    void loadOrganizePreview();
+  }
+
+  function closeOrganizeDialog({ restoreFocus = true } = {}) {
+    if (!els.organizeDialog || !els.organizeDialog.open) return;
+    state.organizeRequest += 1;
+    state.organizePreview = null;
+    els.organizeDialog.close();
+    syncBodyLock();
+    if (restoreFocus) {
+      const trigger = els.organizeButton;
+      if (trigger && trigger.isConnected) {
+        window.requestAnimationFrame(() => trigger.focus({ preventScroll: true }));
+      }
+    }
+  }
+
   function render() {
+    updateMediaSwitch();
+    if (isMangaMode()) {
+      renderManga();
+      renderSummary();
+      updateScanUI();
+      return;
+    }
     const filtered = getFilteredItems();
     state.filtered = filtered;
+    const sourceCount = categoryItems().length;
     const showSkeleton = state.loading && state.items.length === 0;
-    const showEmpty = !state.loading && state.items.length === 0;
-    const showNoResults = !state.loading && state.items.length > 0 && filtered.length === 0;
+    const showEmpty = !state.loading && sourceCount === 0;
+    const showNoResults = !state.loading && sourceCount > 0 && filtered.length === 0;
 
     els.skeletonGrid.hidden = !showSkeleton;
     els.emptyState.hidden = !showEmpty;
@@ -3417,8 +3891,12 @@
   function syncBodyLock() {
     const deleteOpen = Boolean(els.deleteDialog && els.deleteDialog.open);
     const settingsOpen = Boolean(els.settingsDialog && els.settingsDialog.open);
+    const mangaOpen = Boolean(els.mangaReaderDialog && els.mangaReaderDialog.open);
+    const organizeOpen = Boolean(els.organizeDialog && els.organizeDialog.open);
     const locked = deleteOpen
       || settingsOpen
+      || mangaOpen
+      || organizeOpen
       || !els.categoryLayer.hidden
       || !els.detailLayer.hidden
       || !els.statusLayer.hidden
@@ -3509,6 +3987,20 @@
         reject(error);
       }
     });
+  }
+
+  async function refreshManga() {
+    if (state.mangaFetchInFlight) return;
+    els.refreshBtn.disabled = true;
+    els.refreshBtn.classList.add('is-spinning');
+    try {
+      await loadManga({ force: true });
+      if (state.mangaError) showToast(state.mangaError);
+      else showToast(`读取完成，共 ${state.mangaItems.length} 本漫画`);
+    } finally {
+      els.refreshBtn.disabled = false;
+      els.refreshBtn.classList.remove('is-spinning');
+    }
   }
 
   async function manualRefresh() {
@@ -3655,6 +4147,45 @@
     els.settingsDialog.addEventListener('click', (event) => {
       if (event.target === els.settingsDialog) closeSettings();
     });
+    els.mediaSwitch.addEventListener('click', (event) => {
+      const button = event.target.closest('.media-switch-btn');
+      if (button) switchMediaType(button.dataset.mediaType);
+    });
+    els.mangaClearSearchBtn.addEventListener('click', () => {
+      clearSearch();
+      els.searchInput.focus();
+    });
+    els.mangaGrid.addEventListener('click', (event) => {
+      const card = event.target.closest('.manga-card');
+      if (card) void openMangaReader(card.dataset.mangaId, card);
+    });
+    els.mangaReaderClose.addEventListener('click', closeMangaReader);
+    els.mangaReaderDialog.addEventListener('click', (event) => {
+      if (event.target === els.mangaReaderDialog) closeMangaReader();
+    });
+    els.mangaReaderDialog.addEventListener('close', () => {
+      state.mangaReaderRequest += 1;
+      state.mangaReader = null;
+      els.mangaPages.replaceChildren();
+      syncBodyLock();
+    });
+    els.organizeButton.addEventListener('click', openOrganizeDialog);
+    els.organizeClose.addEventListener('click', () => closeOrganizeDialog());
+    els.organizePreview.addEventListener('click', () => void loadOrganizePreview());
+    els.organizeRun.addEventListener('click', () => void runOrganize());
+    els.organizeDialog.addEventListener('click', (event) => {
+      if (event.target === els.organizeDialog) {
+        closeOrganizeDialog();
+        return;
+      }
+      const tab = event.target.closest('.organize-tab');
+      if (tab) setOrganizeKind(tab.dataset.organizeKind);
+    });
+    els.organizeDialog.addEventListener('close', () => {
+      state.organizeRequest += 1;
+      state.organizePreview = null;
+      syncBodyLock();
+    });
     els.emptyStatusBtn.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.statusClose.addEventListener('click', closeStatus);
     els.detailClose.addEventListener('click', () => closeDetail());
@@ -3718,7 +4249,10 @@
       storageSet('fnplayer.sort', state.sort);
       render();
     });
-    els.refreshBtn.addEventListener('click', () => void manualRefresh());
+    els.refreshBtn.addEventListener('click', () => {
+      if (isMangaMode()) void refreshManga();
+      else void manualRefresh();
+    });
 
     els.playPrimary.addEventListener('click', () => startPlaybackFromDetail());
     els.cardMenuPlay.addEventListener('click', () => activateCardMenu('play'));
@@ -3973,6 +4507,10 @@
     });
 
     document.addEventListener('keydown', (event) => {
+      if ((els.mangaReaderDialog && els.mangaReaderDialog.open)
+        || (els.organizeDialog && els.organizeDialog.open)) {
+        return;
+      }
       if (els.deleteDialog && els.deleteDialog.open) {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -4043,7 +4581,9 @@
         || !els.detailLayer.hidden
         || !els.statusLayer.hidden
         || (els.deleteDialog && els.deleteDialog.open)
-        || (els.settingsDialog && els.settingsDialog.open);
+        || (els.settingsDialog && els.settingsDialog.open)
+        || (els.mangaReaderDialog && els.mangaReaderDialog.open)
+        || (els.organizeDialog && els.organizeDialog.open);
       if (
         event.key === '/'
         && !event.ctrlKey && !event.metaKey && !event.altKey

@@ -46,6 +46,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.16.0"
+APP_VERSION = "0.17.0"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -65,6 +66,21 @@ VIDEO_EXTS = {
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif"}
 IMAGE_PRIORITY = {".jpg": 0, ".jpeg": 1, ".png": 2, ".webp": 3, ".avif": 4, ".bmp": 5, ".gif": 6}
+
+# 媒体一级分类。视频库里位于第一级目录「动漫」下的条目归为动漫，其余归为影视；
+# 「漫画」目录由独立的 MangaLibrary 处理，不参与视频扫描。
+ANIME_DIR_NAME = "动漫"
+MANGA_DIR_NAME = "漫画"
+VIDEO_CATEGORY_ANIME = "动漫"
+VIDEO_CATEGORY_VIDEO = "影视"
+
+# 入库整理使用的来源 / 目标目录名。
+SOURCE_DOWNLOAD_DIR_NAME = "download"
+ANIME_SOURCE_NAME = "成人动漫"
+MANGA_SOURCE_NAME = "成人漫画"
+MANGA_ARCHIVE_DIR_NAME = "_archives"
+MANGA_ARCHIVE_EXTS = {".zip", ".cbz"}
+PDF_EXT = ".pdf"
 
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
 SUBTITLE_DIR_NAMES = {"subs", "subtitles", "sub", "字幕"}
@@ -109,6 +125,8 @@ NEW_FILE_GRACE_SECONDS = 2.0
 PENDING_RETRY_SECONDS = 2.0
 # inotify 不可用时的备用轮询间隔。
 FALLBACK_POLL_SECONDS = 30.0
+# 漫画库列表/详情按需扫描的最小间隔；页请求直接使用已扫描缓存。
+MANGA_SCAN_INTERVAL = 15.0
 
 WATCH_FILE_EXTS = VIDEO_EXTS | IMAGE_EXTS | SUBTITLE_EXTS | {".nfo"}
 
@@ -343,6 +361,91 @@ def _is_within(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _natural_key(value: str) -> tuple:
+    """文件名 / 目录名的自然排序键：page_2 排在 page_10 前面。"""
+    parts = re.split(r"(\d+)", str(value or "").casefold())
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in parts
+        if part != ""
+    )
+
+
+def _natural_path_key(value: str) -> tuple:
+    text = str(value or "").replace("\\", "/")
+    return tuple(_natural_key(part) for part in PurePosixPath(text).parts)
+
+
+def video_category(relative_path: str) -> str:
+    """按媒体库内相对路径判断视频分类：第一级目录为「动漫」时归为动漫。"""
+    text = str(relative_path or "").replace("\\", "/").strip("/")
+    first = text.split("/", 1)[0] if text else ""
+    return VIDEO_CATEGORY_ANIME if first == ANIME_DIR_NAME else VIDEO_CATEGORY_VIDEO
+
+
+def _safe_filename_part(value: str, fallback: str = "page", limit: int = 80) -> str:
+    text = re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|]+', "_", str(value or ""))
+    text = text.strip(" .")
+    if not text:
+        text = fallback
+    return text[:limit]
+
+
+def _safe_target_path(root: Path, relative: str) -> Path:
+    """把相对路径安全地拼到 root 下，阻止 ../ 与经符号链接逃逸出 root。"""
+    parts = PurePosixPath(str(relative).replace("\\", "/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise OSError(errno.EINVAL, "无效的目标相对路径")
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    candidate = root.joinpath(*parts)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise OSError(errno.EPERM, "无法解析目标路径") from exc
+    if not _is_within(resolved, root_resolved):
+        raise OSError(errno.EPERM, "目标路径越出媒体库目录")
+    current = root
+    for part in parts:
+        current = current / part
+        try:
+            exists = current.exists() or current.is_symlink()
+        except OSError:
+            exists = False
+        if not exists:
+            break
+        try:
+            resolved_current = current.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise OSError(errno.EPERM, "无法解析目标路径") from exc
+        if not _is_within(resolved_current, root_resolved):
+            raise OSError(errno.EPERM, "目标路径越出媒体库目录")
+    return candidate
+
+
+def _ensure_target_parent(root: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        parent_resolved = target.parent.resolve(strict=True)
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise OSError(errno.EIO, "无法校验目标目录") from exc
+    if not _is_within(parent_resolved, root_resolved):
+        raise OSError(errno.EPERM, "目标路径越出媒体库目录")
+
+
+def _pdf_page_count(pdfinfo: Optional[str], path: Path) -> int:
+    if not pdfinfo:
+        return 0
+    code, stdout, _stderr = _run_command([pdfinfo, str(path)], timeout=15.0)
+    if code != 0:
+        return 0
+    match = re.search(r"^Pages:\s*(\d+)\s*$", stdout, re.MULTILINE)
+    return int(match.group(1)) if match else 0
 
 
 def _process_tail(stderr: str, fallback: str = "进程启动失败") -> str:
@@ -2018,6 +2121,7 @@ class PlaybackManager:
         mode: str,
         quality: str,
         start: float,
+        requested_window: Optional[float] = None,
     ) -> dict[str, Any]:
         video_info = (item.get("media") or {}).get("video") or {}
         rotation = _safe_int(video_info.get("rotation")) or 0
@@ -2037,7 +2141,10 @@ class PlaybackManager:
         # 在 NAS 磁盘上可能非常慢且无法中途取消；窗口化转码让首屏和每次续段都有明确上限。
         # 原生端在窗口末尾自动请求下一段，AVPlayer 始终看到带 ENDLIST 的可拖动节目单。
         for method in candidates:
-            window = 300.0 if method.id != "cpu" else 120.0
+            if requested_window and requested_window > 0:
+                window = min(600.0, max(20.0, float(requested_window)))
+            else:
+                window = 300.0 if method.id != "cpu" else 120.0
             try:
                 session = self._start_hls(
                     item, method, quality, quality, start, vod=True, window=window
@@ -2062,6 +2169,7 @@ class PlaybackManager:
         quality: str = "auto",
         start: float = 0.0,
         vod: bool = False,
+        window: Optional[float] = None,
     ) -> dict[str, Any]:
         if mode not in ("auto", "direct", "transcode", "gpu", "software"):
             raise ApiError(400, f"不支持的播放模式：{mode}")
@@ -2083,7 +2191,7 @@ class PlaybackManager:
             return self._direct_response(item, start)
 
         if vod:
-            return self._play_vod(item, mode, quality, start)
+            return self._play_vod(item, mode, quality, start, requested_window=window)
 
         video_info = (item.get("media") or {}).get("video") or {}
         rotation = _safe_int(video_info.get("rotation")) or 0
@@ -2801,6 +2909,12 @@ class Library:
             raise TimeoutError("等待媒体库刷新超时")
         return self.snapshot()
 
+    def request_refresh(self) -> None:
+        """非阻塞地请求一次扫描（入库整理新增硬链接后使用）。"""
+        with self._cond:
+            self._force_scan = True
+            self._wakeup.set()
+
     def roots_public(self) -> list[dict[str, Any]]:
         payload = []
         for root in self.roots:
@@ -2981,6 +3095,8 @@ class Library:
             dir_cache[dirpath] = info
             return info
 
+        # 第一级「漫画」目录由 MangaLibrary 单独扫描，视频扫描器直接跳过。
+        manga_dirs = { (Path(root) / MANGA_DIR_NAME).resolve() for root in self.roots }
         try:
             for root in self.roots:
                 if not root.is_dir():
@@ -2995,6 +3111,7 @@ class Library:
                         and name not in EXCLUDED_DIRS
                         and not os.path.islink(os.path.join(current, name))
                         and Path(current, name).resolve() != self.cache_dir.resolve()
+                        and Path(current, name).resolve() not in manga_dirs
                     )
                     listing = dir_info(current)
                     videos = listing["videos"]
@@ -3095,6 +3212,7 @@ class Library:
             "filename": filename,
             "path": video_path,
             "relative_path": os.path.relpath(video_path, str(root)),
+            "category": video_category(os.path.relpath(video_path, str(root))),
             "root": str(root),
             "title": parsed.get("title") or Path(filename).stem,
             "original_title": None,
@@ -3349,6 +3467,7 @@ class Library:
             "filename": filename,
             "path": video_path,
             "relative_path": os.path.relpath(video_path, str(root)),
+            "category": video_category(os.path.relpath(video_path, str(root))),
             "root": str(root),
             "title": title,
             "original_title": original_title,
@@ -3377,6 +3496,922 @@ class Library:
             "media": media,
         }
         return item, poster_asset, backdrop_asset
+
+
+# ---------------------------------------------------------------------------
+# 漫画库与入库整理
+# ---------------------------------------------------------------------------
+
+def _hardlink_status(source: Path, target: Path) -> str:
+    """new / exists（已经是同一 inode）/ conflict（存在不同内容或其他类型）。"""
+    if not os.path.lexists(str(target)):
+        return "new"
+    try:
+        target_lstat = target.lstat()
+        source_stat = source.stat()
+        target_stat = target.stat()
+    except OSError:
+        return "conflict"
+    if stat_module.S_ISLNK(target_lstat.st_mode) or not stat_module.S_ISREG(target_lstat.st_mode):
+        return "conflict"
+    if not stat_module.S_ISREG(source_stat.st_mode):
+        return "conflict"
+    if source_stat.st_dev == target_stat.st_dev and source_stat.st_ino == target_stat.st_ino:
+        return "exists"
+    return "conflict"
+
+
+def _ensure_target_directory(root: Path, directory: Path) -> None:
+    try:
+        if directory.exists() or directory.is_symlink():
+            directory_stat = directory.lstat()
+            if stat_module.S_ISLNK(directory_stat.st_mode) or not stat_module.S_ISDIR(directory_stat.st_mode):
+                raise OSError(errno.ENOTDIR, "目标路径不是目录")
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+        resolved = directory.resolve(strict=True)
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOTDIR:
+            raise
+        raise OSError(errno.EIO, "无法创建目标目录") from exc
+    if not _is_within(resolved, root_resolved):
+        raise OSError(errno.EPERM, "目标路径越出媒体库目录")
+
+
+class MangaLibrary:
+    """扫描 /library/漫画：直接包含图片的目录（图片章节）与 PDF 文件。"""
+
+    def __init__(
+        self,
+        root: Path,
+        cache_dir: Path,
+        pdfinfo: Optional[str] = None,
+        pdftoppm: Optional[str] = None,
+    ) -> None:
+        self.root = Path(root)
+        self.cache_dir = Path(cache_dir)
+        self.pdfinfo = pdfinfo if pdfinfo is not None else shutil.which("pdfinfo")
+        self.pdftoppm = pdftoppm if pdftoppm is not None else shutil.which("pdftoppm")
+        self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._items: list[dict[str, Any]] = []
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._page_paths: dict[str, list[str]] = {}
+        self._signature = ""
+        self._revision = 0
+        self._last_scan = 0.0
+        self._scanned = False
+        self._root_stamp: Optional[int] = None
+        self._pdf_counts: dict[str, tuple[tuple[int, int], int]] = {}
+        self._render_locks: dict[str, threading.Lock] = {}
+        self._render_locks_guard = threading.Lock()
+
+    # ---- 生命周期 ----
+    def invalidate(self) -> None:
+        with self._lock:
+            self._scanned = False
+
+    def _root_mtime(self) -> Optional[int]:
+        try:
+            return self.root.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _is_stale(self) -> bool:
+        with self._lock:
+            if not self._scanned:
+                return True
+            if _now() - self._last_scan >= MANGA_SCAN_INTERVAL:
+                return True
+            stamp = self._root_stamp
+        return self._root_mtime() != stamp
+
+    def refresh(self) -> None:
+        if self._is_stale():
+            self.scan()
+
+    # ---- 扫描 ----
+    def _pdf_count_for(
+        self,
+        path: Path,
+        new_cache: dict[str, tuple[tuple[int, int], int]],
+    ) -> int:
+        if not self.pdfinfo:
+            return 0
+        try:
+            path_stat = path.stat()
+        except OSError:
+            return 0
+        stamp = (path_stat.st_mtime_ns, path_stat.st_size)
+        key = str(path)
+        for cache in (new_cache, self._pdf_counts):
+            hit = cache.get(key)
+            if hit and hit[0] == stamp:
+                new_cache[key] = hit
+                return hit[1]
+        count = _pdf_page_count(self.pdfinfo, path)
+        new_cache[key] = (stamp, count)
+        return count
+
+    def _collect(self) -> tuple[list[dict[str, Any]], dict[str, list[str]], str, dict[str, tuple[tuple[int, int], int]]]:
+        items: list[dict[str, Any]] = []
+        page_paths: dict[str, list[str]] = {}
+        new_pdf_counts: dict[str, tuple[tuple[int, int], int]] = {}
+        if not self.root.is_dir():
+            return [], {}, "", {}
+        try:
+            cache_resolved = self.cache_dir.resolve()
+        except OSError:
+            cache_resolved = self.cache_dir
+        try:
+            walk_root = str(self.root.resolve())
+        except OSError:
+            walk_root = str(self.root)
+        root_path = Path(walk_root)
+        for current, dirnames, filenames in os.walk(walk_root, topdown=True, followlinks=False):
+            filtered: list[str] = []
+            for name in dirnames:
+                if name.startswith(".") or name.startswith("_"):
+                    continue
+                candidate = os.path.join(current, name)
+                if os.path.islink(candidate):
+                    continue
+                try:
+                    if Path(candidate).resolve() == cache_resolved:
+                        continue
+                except OSError:
+                    pass
+                filtered.append(name)
+            dirnames[:] = sorted(filtered, key=_natural_key)
+            current_path = Path(current)
+            image_entries: list[tuple[str, os.stat_result]] = []
+            pdf_entries: list[str] = []
+            for name in sorted(filenames, key=_natural_key):
+                if name.startswith("."):
+                    continue
+                file_path = os.path.join(current, name)
+                try:
+                    file_stat = os.lstat(file_path)
+                except OSError:
+                    continue
+                if not stat_module.S_ISREG(file_stat.st_mode):
+                    continue
+                extension = Path(name).suffix.lower()
+                if extension in IMAGE_EXTS:
+                    image_entries.append((file_path, file_stat))
+                elif extension == PDF_EXT:
+                    pdf_entries.append(file_path)
+            if image_entries:
+                try:
+                    relative = current_path.relative_to(root_path)
+                    parts = relative.parts
+                except ValueError:
+                    parts = ()
+                item_id = hashlib.sha1(
+                    str(current_path).encode("utf-8", "surrogateescape")
+                ).hexdigest()[:16]
+                added_at = max(entry_stat.st_ctime for _, entry_stat in image_entries)
+                page_count = len(image_entries)
+                title = current_path.name or self.root.name
+                series = parts[0] if parts else ""
+                items.append({
+                    "id": item_id,
+                    "title": title,
+                    "series": series,
+                    "path": str(current_path),
+                    "page_count": page_count,
+                    "type": "images",
+                    "cover_url": f"/api/manga/{item_id}/page/0",
+                    "added_at": added_at,
+                })
+                page_paths[item_id] = [image_path for image_path, _ in image_entries]
+            for pdf_path_text in sorted(pdf_entries, key=_natural_path_key):
+                pdf_path = Path(pdf_path_text)
+                try:
+                    relative = pdf_path.relative_to(root_path)
+                    parts = relative.parts
+                except ValueError:
+                    parts = ()
+                try:
+                    pdf_stat = pdf_path.lstat()
+                except OSError:
+                    continue
+                item_id = hashlib.sha1(
+                    str(pdf_path).encode("utf-8", "surrogateescape")
+                ).hexdigest()[:16]
+                page_count = self._pdf_count_for(pdf_path, new_pdf_counts)
+                items.append({
+                    "id": item_id,
+                    "title": pdf_path.stem,
+                    "series": parts[0] if len(parts) > 1 else "",
+                    "path": str(pdf_path),
+                    "page_count": page_count,
+                    "type": "pdf",
+                    "cover_url": f"/api/manga/{item_id}/page/0",
+                    "added_at": pdf_stat.st_ctime,
+                })
+        items.sort(key=lambda item: (
+            -(item.get("added_at") or 0.0),
+            _natural_key(item.get("title") or ""),
+            item["id"],
+        ))
+        signature = hashlib.sha256(
+            json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8", "replace")
+        ).hexdigest()
+        return items, page_paths, signature, new_pdf_counts
+
+    def scan(self) -> None:
+        with self._scan_lock:
+            items, page_paths, signature, pdf_counts = self._collect()
+            with self._lock:
+                if signature != self._signature:
+                    self._revision += 1
+                    self._signature = signature
+                self._items = items
+                self._by_id = {item["id"]: item for item in items}
+                self._page_paths = page_paths
+                self._pdf_counts = pdf_counts
+                self._last_scan = _now()
+                self._scanned = True
+                self._root_stamp = self._root_mtime()
+
+    # ---- 查询 ----
+    def snapshot(self) -> dict[str, Any]:
+        # 列表接口允许重新扫描（扫描很轻，PDF 页数按 mtime 缓存）；
+        # 详情页与页面请求则只读取缓存，不会反复遍历漫画目录。
+        self.scan()
+        with self._lock:
+            items = [dict(item) for item in self._items]
+            return {"items": items, "count": len(items), "revision": self._revision}
+
+    def get_item(self, item_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            item = self._by_id.get(item_id)
+        if item is not None:
+            return item
+        self.refresh()
+        with self._lock:
+            return self._by_id.get(item_id)
+
+    def detail(self, item_id: str) -> dict[str, Any]:
+        item = self.get_item(item_id)
+        if not item:
+            raise ApiError(404, "漫画不存在")
+        page_count = int(item.get("page_count") or 0)
+        pages = [
+            {"index": index, "url": f"/api/manga/{item['id']}/page/{index}"}
+            for index in range(page_count)
+        ]
+        return {
+            "id": item["id"],
+            "title": item["title"],
+            "series": item["series"],
+            "type": item["type"],
+            "page_count": page_count,
+            "pages": pages,
+            "added_at": item["added_at"],
+        }
+
+    def _resolve_page_path(self, path: Path) -> Path:
+        try:
+            root_resolved = self.root.resolve()
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ApiError(404, "漫画页面不存在") from exc
+        if not _is_within(resolved, root_resolved) or not resolved.is_file():
+            raise ApiError(404, "漫画页面不存在")
+        return resolved
+
+    def _render_lock(self, key: str) -> threading.Lock:
+        with self._render_locks_guard:
+            lock = self._render_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._render_locks[key] = lock
+            return lock
+
+    def _pdf_cache_path(self, item: dict[str, Any], index: int) -> Path:
+        return self.cache_dir / "manga-pages" / item["id"] / f"page-{index + 1}.jpg"
+
+    def _render_pdf_page(self, item: dict[str, Any], index: int, pdf_path: Path) -> Path:
+        cache_path = self._pdf_cache_path(item, index)
+        try:
+            pdf_stat = pdf_path.stat()
+            cache_stat = cache_path.stat()
+            if cache_stat.st_size > 0 and cache_stat.st_mtime_ns >= pdf_stat.st_mtime_ns:
+                return cache_path
+        except OSError:
+            pass
+        if not self.pdftoppm:
+            raise ApiError(503, "未安装 poppler-utils（pdftoppm），无法渲染 PDF 页面")
+        lock = self._render_lock(f"{item['id']}:{index}")
+        with lock:
+            try:
+                pdf_stat = pdf_path.stat()
+                cache_stat = cache_path.stat()
+                if cache_stat.st_size > 0 and cache_stat.st_mtime_ns >= pdf_stat.st_mtime_ns:
+                    return cache_path
+            except OSError:
+                pass
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ApiError(500, f"无法创建漫画缓存目录：{exc.strerror or exc}") from exc
+            prefix = cache_path.parent / f".render-{os.getpid()}-{threading.get_ident()}-{index}"
+            output = Path(str(prefix) + ".jpg")
+            try:
+                code, _stdout, stderr = _run_command(
+                    [
+                        self.pdftoppm,
+                        "-f", str(index + 1),
+                        "-l", str(index + 1),
+                        "-jpeg",
+                        "-r", "200",
+                        "-singlefile",
+                        str(pdf_path),
+                        str(prefix),
+                    ],
+                    timeout=120.0,
+                )
+                if code != 0 or not output.is_file():
+                    raise ApiError(500, "PDF 页面渲染失败：" + _process_tail(stderr, "pdftoppm 执行失败"))
+                os.replace(output, cache_path)
+            except OSError as exc:
+                raise ApiError(500, f"PDF 页面渲染失败：{exc.strerror or exc}") from exc
+            finally:
+                try:
+                    output.unlink()
+                except OSError:
+                    pass
+            return cache_path
+
+    def page_file(self, item_id: str, index: int) -> tuple[Path, str]:
+        if index < 0:
+            raise ApiError(404, "漫画页面不存在")
+        item = self.get_item(item_id)
+        if not item:
+            raise ApiError(404, "漫画不存在")
+        page_count = int(item.get("page_count") or 0)
+        if index >= page_count:
+            raise ApiError(404, "漫画页面不存在")
+        if item.get("type") == "images":
+            with self._lock:
+                paths = list(self._page_paths.get(item_id) or [])
+            if index >= len(paths):
+                raise ApiError(404, "漫画页面不存在")
+            path = self._resolve_page_path(Path(paths[index]))
+            content_type = IMAGE_MIME.get(path.suffix.lower()) or mimetypes.guess_type(str(path))[0] or "image/jpeg"
+            return path, content_type
+        if item.get("type") == "pdf":
+            pdf_path = self._resolve_page_path(Path(item["path"]))
+            return self._render_pdf_page(item, index, pdf_path), "image/jpeg"
+        raise ApiError(404, "漫画页面不存在")
+
+
+class AnimeOrganizer:
+    """把 /source/download/成人动漫 硬链接到 /library/动漫，保留相对目录树。"""
+
+    def __init__(self, source: Path, target: Path) -> None:
+        self.source = Path(source)
+        self.target = Path(target)
+        self._lock = threading.RLock()
+
+    def _scan_files(self) -> list[tuple[str, Path, int]]:
+        files: list[tuple[str, Path, int]] = []
+        if not self.source.is_dir():
+            return files
+        for current, dirnames, filenames in os.walk(self.source, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                (name for name in dirnames if not os.path.islink(os.path.join(current, name))),
+                key=_natural_key,
+            )
+            for name in sorted(filenames, key=_natural_key):
+                path = Path(current) / name
+                try:
+                    file_stat = path.lstat()
+                except OSError:
+                    continue
+                if not stat_module.S_ISREG(file_stat.st_mode):
+                    continue
+                try:
+                    relative = path.relative_to(self.source).as_posix()
+                except ValueError:
+                    continue
+                files.append((relative, path, int(file_stat.st_size)))
+        files.sort(key=lambda entry: _natural_path_key(entry[0]))
+        return files
+
+    def _target_available(self) -> bool:
+        if self.target.exists() or self.target.is_symlink():
+            try:
+                return self.target.is_dir() and not self.target.is_symlink() and os.access(self.target, os.W_OK)
+            except OSError:
+                return False
+        return self.target.parent.is_dir() and os.access(self.target.parent, os.W_OK)
+
+    def available(self) -> bool:
+        return self.source.is_dir() and self._target_available()
+
+    def plan(self) -> dict[str, Any]:
+        with self._lock:
+            files = self._scan_files()
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            summary = {"files": 0, "new": 0, "exists": 0, "conflicts": 0, "bytes": 0, "video_count": 0}
+            for relative, source_path, size in files:
+                try:
+                    target_path = _safe_target_path(self.target, relative)
+                    status = _hardlink_status(source_path, target_path)
+                except OSError:
+                    target_path = self.target.joinpath(*PurePosixPath(relative).parts)
+                    status = "conflict"
+                parts = PurePosixPath(relative).parts
+                series = parts[0] if len(parts) > 1 else ""
+                extension = Path(relative).suffix.lower()
+                entry = {
+                    "source": str(source_path),
+                    "target": str(target_path),
+                    "size": size,
+                    "status": status,
+                }
+                grouped.setdefault(series, []).append(entry)
+                summary["files"] += 1
+                summary["conflicts" if status == "conflict" else status] += 1
+                summary["bytes"] += size
+                if extension in VIDEO_EXTS:
+                    summary["video_count"] += 1
+            groups: list[dict[str, Any]] = []
+            for series in sorted(grouped, key=_natural_key):
+                entries = grouped[series]
+                entries.sort(key=lambda entry: _natural_path_key(entry["target"]))
+                groups.append({
+                    "series": series,
+                    "files": entries,
+                    "video_count": sum(
+                        1 for entry in entries
+                        if Path(entry["source"]).suffix.lower() in VIDEO_EXTS
+                    ),
+                    "total_bytes": sum(int(entry.get("size") or 0) for entry in entries),
+                })
+            return {
+                "kind": "anime",
+                "source": str(self.source),
+                "target": str(self.target),
+                "available": self.available(),
+                "groups": groups,
+                "summary": summary,
+            }
+
+    def execute(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.source.is_dir():
+                raise ApiError(409, f"动漫下载目录不可用：{self.source}")
+            if not self._target_available():
+                raise ApiError(409, f"动漫媒体库目录不可用：{self.target}")
+            files = self._scan_files()
+            linked = 0
+            skipped = 0
+            conflicts: list[str] = []
+            errors: list[str] = []
+            for relative, source_path, _size in files:
+                try:
+                    target_path = _safe_target_path(self.target, relative)
+                except OSError as exc:
+                    errors.append(f"{self.target / relative}：{exc.strerror or exc}")
+                    continue
+                status = _hardlink_status(source_path, target_path)
+                if status == "exists":
+                    skipped += 1
+                    continue
+                if status == "conflict":
+                    conflicts.append(str(target_path))
+                    continue
+                try:
+                    _ensure_target_parent(self.target, target_path)
+                    os.link(source_path, target_path)
+                except FileExistsError:
+                    if _hardlink_status(source_path, target_path) == "exists":
+                        skipped += 1
+                    else:
+                        conflicts.append(str(target_path))
+                except OSError as exc:
+                    errors.append(f"{target_path}：{exc.strerror or exc}")
+                else:
+                    linked += 1
+            return {
+                "ok": True,
+                "kind": "anime",
+                "linked": linked,
+                "skipped": skipped,
+                "conflicts": conflicts,
+                "errors": errors,
+            }
+
+
+class MangaOrganizer:
+    """把 /source/download/成人漫画 整理到 /library/漫画。"""
+
+    def __init__(self, source: Path, target: Path) -> None:
+        self.source = Path(source)
+        self.target = Path(target)
+        self._lock = threading.RLock()
+        self.pdfinfo = shutil.which("pdfinfo")
+        self._crc_cache: dict[tuple[str, int, int], int] = {}
+
+    def _target_available(self) -> bool:
+        if self.target.exists() or self.target.is_symlink():
+            try:
+                return self.target.is_dir() and not self.target.is_symlink() and os.access(self.target, os.W_OK)
+            except OSError:
+                return False
+        return self.target.parent.is_dir() and os.access(self.target.parent, os.W_OK)
+
+    def available(self) -> bool:
+        return self.source.is_dir() and self._target_available()
+
+    def _scan_source(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        if not self.source.is_dir():
+            return entries
+        for current, dirnames, filenames in os.walk(self.source, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                (name for name in dirnames if not os.path.islink(os.path.join(current, name))),
+                key=_natural_key,
+            )
+            for name in sorted(filenames, key=_natural_key):
+                path = Path(current) / name
+                try:
+                    file_stat = path.lstat()
+                except OSError:
+                    continue
+                if not stat_module.S_ISREG(file_stat.st_mode):
+                    continue
+                extension = path.suffix.lower()
+                if extension in MANGA_ARCHIVE_EXTS:
+                    kind = "zip"
+                elif extension == PDF_EXT:
+                    kind = "pdf"
+                elif extension in IMAGE_EXTS:
+                    kind = "images"
+                else:
+                    continue
+                try:
+                    relative = path.relative_to(self.source).as_posix()
+                except ValueError:
+                    continue
+                entries.append({
+                    "relative": relative,
+                    "path": path,
+                    "size": int(file_stat.st_size),
+                    "kind": kind,
+                })
+        entries.sort(key=lambda entry: _natural_path_key(entry["relative"]))
+        return entries
+
+    @staticmethod
+    def _zip_entries(
+        path: Path,
+    ) -> tuple[list[zipfile.ZipInfo], list[zipfile.ZipInfo], Optional[str]]:
+        images: list[zipfile.ZipInfo] = []
+        pdfs: list[zipfile.ZipInfo] = []
+        error: Optional[str] = None
+        try:
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    name = info.filename.replace("\\", "/")
+                    if not name or name.endswith("/") or info.is_dir():
+                        continue
+                    parts = PurePosixPath(name).parts
+                    if any(part.startswith(".") or part == "__MACOSX" for part in parts):
+                        continue
+                    extension = PurePosixPath(name).suffix.lower()
+                    if extension in IMAGE_EXTS:
+                        images.append(info)
+                    elif extension == PDF_EXT:
+                        pdfs.append(info)
+        except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+            error = str(exc) or "无法读取压缩包"
+        images.sort(key=lambda info: _natural_path_key(info.filename))
+        pdfs.sort(key=lambda info: _natural_path_key(info.filename))
+        return images, pdfs, error
+
+    @staticmethod
+    def _zip_page_specs(
+        images: list[zipfile.ZipInfo],
+        pdfs: list[zipfile.ZipInfo],
+    ) -> list[dict[str, Any]]:
+        entries = images if images else pdfs
+        specs: list[dict[str, Any]] = []
+        for index, info in enumerate(entries, start=1):
+            name = info.filename.replace("\\", "/")
+            entry_path = PurePosixPath(name)
+            extension = entry_path.suffix.lower()
+            safe_stem = _safe_filename_part(entry_path.stem, "page")
+            prefix = "page" if images else "document"
+            specs.append({
+                "name": f"{prefix}_{index:04d}_{safe_stem}{extension}",
+                "entry": info,
+                "size": int(info.file_size or 0),
+                "crc": int(info.CRC or 0),
+            })
+        return specs
+
+    def _file_crc32(self, path: Path, path_stat: os.stat_result) -> int:
+        key = (str(path), int(path_stat.st_mtime_ns), int(path_stat.st_size))
+        cached = self._crc_cache.get(key)
+        if cached is not None:
+            return cached
+        value = -1
+        try:
+            crc = 0
+            with open(path, "rb") as handle:
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    crc = zlib.crc32(chunk, crc)
+            value = int(crc)
+        except OSError:
+            value = -1
+        self._crc_cache[key] = value
+        return value
+
+    def _page_matches_spec(
+        self,
+        path: Path,
+        path_stat: os.stat_result,
+        spec: dict[str, Any],
+    ) -> bool:
+        if path_stat.st_size != int(spec.get("size") or 0):
+            return False
+        return self._file_crc32(path, path_stat) == int(spec.get("crc") or 0)
+
+    def _plan_items(self) -> list[dict[str, Any]]:
+        planned: list[dict[str, Any]] = []
+        for source_item in self._scan_source():
+            relative = source_item["relative"]
+            source_path = source_item["path"]
+            kind = source_item["kind"]
+            if kind in ("images", "pdf"):
+                try:
+                    target_path = _safe_target_path(self.target, relative)
+                    status = _hardlink_status(source_path, target_path)
+                except OSError:
+                    target_path = self.target.joinpath(*PurePosixPath(relative).parts)
+                    status = "conflict"
+                pages = 1 if kind == "images" else _pdf_page_count(self.pdfinfo, source_path)
+                planned.append({
+                    "source": str(source_path),
+                    "target": str(target_path),
+                    "kind": kind,
+                    "status": status,
+                    "pages": pages,
+                    "_src_path": source_path,
+                    "_target_path": target_path,
+                    "_conflict_targets": [str(target_path)] if status == "conflict" else [],
+                })
+                continue
+            archive_relative = f"{MANGA_ARCHIVE_DIR_NAME}/{relative}"
+            relative_path = PurePosixPath(relative)
+            parent_text = relative_path.parent.as_posix()
+            stem = relative_path.stem or relative_path.name
+            chapter_relative = f"{parent_text}/{stem}" if parent_text not in ("", ".") else stem
+            try:
+                archive_target = _safe_target_path(self.target, archive_relative)
+                chapter_target = _safe_target_path(self.target, chapter_relative)
+            except OSError:
+                planned.append({
+                    "source": str(source_path),
+                    "target": str(self.target / chapter_relative),
+                    "kind": "zip",
+                    "status": "conflict",
+                    "pages": 0,
+                    "_src_path": source_path,
+                    "_archive_target": None,
+                    "_chapter_target": None,
+                    "_page_specs": [],
+                    "_zip_error": "目标路径不可用",
+                    "_conflict_targets": [str(self.target / chapter_relative)],
+                })
+                continue
+            images, pdfs, zip_error = self._zip_entries(source_path)
+            page_specs = self._zip_page_specs(images, pdfs)
+            conflicts: list[str] = []
+            archive_status = _hardlink_status(source_path, archive_target)
+            if archive_status == "conflict":
+                conflicts.append(str(archive_target))
+            page_targets_all_exist = True
+            if page_specs:
+                if chapter_target.exists() or chapter_target.is_symlink():
+                    try:
+                        chapter_stat = chapter_target.lstat()
+                    except OSError:
+                        chapter_stat = None
+                    if (
+                        chapter_stat is None
+                        or stat_module.S_ISLNK(chapter_stat.st_mode)
+                        or not stat_module.S_ISDIR(chapter_stat.st_mode)
+                    ):
+                        conflicts.append(str(chapter_target))
+                for spec in page_specs:
+                    page_target = chapter_target / spec["name"]
+                    if not os.path.lexists(str(page_target)):
+                        page_targets_all_exist = False
+                        continue
+                    try:
+                        page_stat = page_target.lstat()
+                    except OSError:
+                        conflicts.append(str(page_target))
+                        page_targets_all_exist = False
+                        continue
+                    if (
+                        stat_module.S_ISLNK(page_stat.st_mode)
+                        or not stat_module.S_ISREG(page_stat.st_mode)
+                        or not self._page_matches_spec(page_target, page_stat, spec)
+                    ):
+                        conflicts.append(str(page_target))
+                        page_targets_all_exist = False
+            if conflicts:
+                status = "conflict"
+            elif archive_status == "exists" and page_targets_all_exist:
+                status = "exists"
+            else:
+                status = "new"
+            planned.append({
+                "source": str(source_path),
+                "target": str(chapter_target),
+                "kind": "zip",
+                "status": status,
+                "pages": len(page_specs),
+                "_src_path": source_path,
+                "_archive_target": archive_target,
+                "_chapter_target": chapter_target,
+                "_page_specs": page_specs,
+                "_zip_error": zip_error,
+                "_conflict_targets": conflicts,
+            })
+        return planned
+
+    @staticmethod
+    def _public_item(item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source": item["source"],
+            "target": item["target"],
+            "kind": item["kind"],
+            "status": item["status"],
+            "pages": int(item.get("pages") or 0),
+        }
+
+    def plan(self) -> dict[str, Any]:
+        with self._lock:
+            items = self._plan_items()
+            summary = {
+                "items": len(items),
+                "new": sum(1 for item in items if item["status"] == "new"),
+                "exists": sum(1 for item in items if item["status"] == "exists"),
+                "conflicts": sum(1 for item in items if item["status"] == "conflict"),
+                "pages": sum(int(item.get("pages") or 0) for item in items),
+            }
+            return {
+                "kind": "manga",
+                "source": str(self.source),
+                "target": str(self.target),
+                "available": self.available(),
+                "items": [self._public_item(item) for item in items],
+                "summary": summary,
+            }
+
+    @staticmethod
+    def _write_new_file(target: Path, source_handle: Any) -> None:
+        temp_path = target.parent / (
+            f".lvideo-extract-{os.getpid()}-{threading.get_ident()}-{secrets.token_hex(6)}"
+        )
+        try:
+            with open(temp_path, "xb") as output:
+                shutil.copyfileobj(source_handle, output, length=1024 * 1024)
+                output.flush()
+                try:
+                    os.fsync(output.fileno())
+                except OSError:
+                    pass
+            os.link(temp_path, target)
+        finally:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+    def execute(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.source.is_dir():
+                raise ApiError(409, f"漫画下载目录不可用：{self.source}")
+            if not self._target_available():
+                raise ApiError(409, f"漫画媒体库目录不可用：{self.target}")
+            items = self._plan_items()
+            linked = 0
+            extracted = 0
+            skipped = 0
+            conflicts: list[str] = []
+            errors: list[str] = []
+            for item in items:
+                status = item.get("status")
+                if status == "exists":
+                    if item.get("_zip_error"):
+                        errors.append(f"{item['source']}：{item['_zip_error']}")
+                    skipped += 1
+                    continue
+                if status == "conflict":
+                    conflicts.extend(item.get("_conflict_targets") or [item["target"]])
+                    continue
+                source_path = item["_src_path"]
+                kind = item["kind"]
+                if kind in ("images", "pdf"):
+                    target_path = item["_target_path"]
+                    current = _hardlink_status(source_path, target_path)
+                    if current == "exists":
+                        continue
+                    if current == "conflict":
+                        conflicts.append(str(target_path))
+                        continue
+                    try:
+                        _ensure_target_parent(self.target, target_path)
+                        os.link(source_path, target_path)
+                    except FileExistsError:
+                        if _hardlink_status(source_path, target_path) == "exists":
+                            continue
+                        conflicts.append(str(target_path))
+                    except OSError as exc:
+                        errors.append(f"{target_path}：{exc.strerror or exc}")
+                    else:
+                        linked += 1
+                    continue
+                archive_target = item.get("_archive_target")
+                chapter_target = item.get("_chapter_target")
+                if archive_target is not None:
+                    archive_status = _hardlink_status(source_path, archive_target)
+                    if archive_status == "conflict":
+                        conflicts.append(str(archive_target))
+                    elif archive_status == "new":
+                        try:
+                            _ensure_target_parent(self.target, archive_target)
+                            os.link(source_path, archive_target)
+                        except FileExistsError:
+                            if _hardlink_status(source_path, archive_target) != "exists":
+                                conflicts.append(str(archive_target))
+                        except OSError as exc:
+                            errors.append(f"{archive_target}：{exc.strerror or exc}")
+                        else:
+                            linked += 1
+                if item.get("_zip_error"):
+                    errors.append(f"{source_path}：{item['_zip_error']}")
+                    continue
+                page_specs = item.get("_page_specs") or []
+                if not page_specs or chapter_target is None:
+                    continue
+                try:
+                    _ensure_target_directory(self.target, chapter_target)
+                except OSError as exc:
+                    errors.append(f"{chapter_target}：{exc.strerror or exc}")
+                    continue
+                try:
+                    with zipfile.ZipFile(source_path) as archive:
+                        for spec in page_specs:
+                            page_target = chapter_target / spec["name"]
+                            if os.path.lexists(str(page_target)):
+                                try:
+                                    page_stat = page_target.lstat()
+                                except OSError:
+                                    conflicts.append(str(page_target))
+                                    continue
+                                if (
+                                    stat_module.S_ISLNK(page_stat.st_mode)
+                                    or not stat_module.S_ISREG(page_stat.st_mode)
+                                    or not self._page_matches_spec(page_target, page_stat, spec)
+                                ):
+                                    conflicts.append(str(page_target))
+                                continue
+                            try:
+                                with archive.open(spec["entry"], "r") as source_handle:
+                                    self._write_new_file(page_target, source_handle)
+                            except FileExistsError:
+                                conflicts.append(str(page_target))
+                            except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                                errors.append(
+                                    f"{page_target}：{getattr(exc, 'strerror', None) or exc}"
+                                )
+                            else:
+                                extracted += 1
+                except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                    errors.append(f"{source_path}：{getattr(exc, 'strerror', None) or exc}")
+            return {
+                "ok": True,
+                "kind": "manga",
+                "linked": linked,
+                "extracted": extracted,
+                "skipped": skipped,
+                "conflicts": conflicts,
+                "errors": errors,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -4293,6 +5328,17 @@ class App:
         self._poster_locks_guard = threading.Lock()
         self._subtitle_cache_dir = self.cache_dir / "subtitles"
         self.source_root = Path(config.source_mount or "/source")
+        self.library_root = Path(config.roots[0]) if config.roots else self.source_root
+        self.manga = MangaLibrary(self.library_root / MANGA_DIR_NAME, self.cache_dir)
+        self.anime_organizer = AnimeOrganizer(
+            self.source_root / SOURCE_DOWNLOAD_DIR_NAME / ANIME_SOURCE_NAME,
+            self.library_root / ANIME_DIR_NAME,
+        )
+        self.manga_organizer = MangaOrganizer(
+            self.source_root / SOURCE_DOWNLOAD_DIR_NAME / MANGA_SOURCE_NAME,
+            self.library_root / MANGA_DIR_NAME,
+        )
+        self._organize_lock = threading.RLock()
         self._settings_lock = threading.RLock()
         defaults = RuntimeSettings(
             delete_source=bool(config.delete_source),
@@ -4314,6 +5360,8 @@ class App:
         self._link_sync_stop = threading.Event()
         self._link_sync_thread: Optional[threading.Thread] = None
         self._link_sync_path = self.cache_dir / "link_sync.json"
+        self._link_sync_last_refresh = 0.0
+        self._link_sync_last_revision: Optional[int] = None
 
     def _apply_runtime_settings(self, settings: RuntimeSettings) -> None:
         with self._settings_lock:
@@ -4912,6 +5960,8 @@ class App:
             raise
 
     def _link_reset_map_locked(self) -> None:
+        self._link_sync_last_refresh = 0.0
+        self._link_sync_last_revision = None
         try:
             self._link_sync_path.unlink()
         except FileNotFoundError:
@@ -4927,7 +5977,7 @@ class App:
                 self._link_sync_cycle()
             except Exception:
                 _log("三方监控出现未预期错误：\n" + traceback.format_exc())
-            if self._link_sync_stop.wait(30.0):
+            if self._link_sync_stop.wait(300.0):
                 break
 
     def _link_manager_snapshot(self) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
@@ -5093,13 +6143,14 @@ class App:
                 library_missing = False
             else:
                 missing = True
+        path_missing = source_missing or library_missing
         for identity, task in group["torrents"].items():
             manager = str(task.get("manager") or "")
             if manager not in snapshot:
                 continue
             if identity not in snapshot[manager]:
                 missing = True
-        return {"missing": missing, "changed": changed}
+        return {"missing": missing, "changed": changed, "path_missing": path_missing}
 
     def _link_merge_group(self, previous: dict[str, Any], current: dict[str, Any]) -> None:
         for path in list(previous["source_paths"]):
@@ -5245,13 +6296,36 @@ class App:
         _log(f"三方监控：已同步删除 {len(source_paths)} 个源路径、{len(libraries)} 个库内硬链接和 {len(present)} 个种子任务")
         return True
 
+    def _link_library_revision(self) -> Optional[int]:
+        try:
+            snapshot = self.library.snapshot()
+        except Exception:
+            return None
+        value = snapshot.get("revision") if isinstance(snapshot, dict) else None
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def _link_absorb_groups(self, previous: dict[str, dict[str, Any]], current_groups: dict[str, dict[str, Any]]) -> None:
+        for key, current in current_groups.items():
+            group = previous.get(key)
+            if group is None:
+                current["first_seen"] = _now()
+                current["last_seen"] = _now()
+                current["pending_since"] = None
+                previous[key] = current
+            else:
+                self._link_merge_group(group, current)
+
+    def _link_prepare_baseline(self, current_groups: dict[str, dict[str, Any]]) -> None:
+        for group in current_groups.values():
+            now = _now()
+            if not group.get("first_seen"):
+                group["first_seen"] = now
+            group["last_seen"] = now
+            group["pending_since"] = None
+
     def _link_sync_cycle(self) -> None:
         with self._link_sync_lock:
             if not self.delete_source_enabled or not self.source_root.is_dir():
-                return
-            current_groups, mapping_errors = self._link_current_groups()
-            if mapping_errors:
-                _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
                 return
             snapshot, task_errors = self._link_manager_snapshot()
             if task_errors:
@@ -5259,25 +6333,37 @@ class App:
                 return
             previous_list = self._link_load_map()
             if previous_list is None:
-                for group in current_groups.values():
-                    if not group.get("first_seen"):
-                        group["first_seen"] = _now()
-                    group["last_seen"] = _now()
-                    group["pending_since"] = None
+                current_groups, mapping_errors = self._link_current_groups()
+                if mapping_errors:
+                    _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
+                    return
+                self._link_prepare_baseline(current_groups)
                 self._link_save_map(list(current_groups.values()))
+                self._link_sync_last_refresh = _now()
+                self._link_sync_last_revision = self._link_library_revision()
                 _log(f"三方监控已建立基线：{len(current_groups)} 组硬链接")
                 return
             saved_roots = self._link_load_root_signature()
             if saved_roots != self._link_root_signature():
-                for group in current_groups.values():
-                    if not group.get("first_seen"):
-                        group["first_seen"] = _now()
-                    group["last_seen"] = _now()
-                    group["pending_since"] = None
-                self._link_save_map(list(current_groups.values()))
-                _log("三方监控：源目录或软件库挂载点发生变化，已重建基线")
+                self._link_reset_map_locked()
+                _log("三方监控：源目录或软件库挂载点发生变化，下一轮重建基线")
                 return
             previous = {group["key"]: group for group in previous_list}
+            current_groups: dict[str, dict[str, Any]] = {}
+            refreshed = False
+            revision = self._link_library_revision()
+            now = _now()
+            if (
+                self._link_sync_last_refresh <= 0.0
+                or now - float(self._link_sync_last_refresh) >= 1800.0
+                or self._link_sync_last_revision != revision
+            ):
+                current_groups, mapping_errors = self._link_current_groups()
+                if mapping_errors:
+                    _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
+                    return
+                self._link_absorb_groups(previous, current_groups)
+                refreshed = True
             removed_keys: set[str] = set()
             for key, group in list(previous.items()):
                 current = current_groups.get(key)
@@ -5285,6 +6371,24 @@ class App:
                 if anomaly["changed"]:
                     _log(f"三方监控：记录路径 inode 已变化，跳过该组：{group.get('key')}")
                     continue
+                if (
+                    anomaly["missing"]
+                    and not refreshed
+                    and anomaly.get("path_missing")
+                    and group.get("pending_since") is None
+                ):
+                    # 路径缺失时先用一次完整映射排除 MDC 重命名/移动；种子任务缺失不需要这样确认。
+                    current_groups, mapping_errors = self._link_current_groups()
+                    if mapping_errors:
+                        _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
+                        return
+                    self._link_absorb_groups(previous, current_groups)
+                    refreshed = True
+                    current = current_groups.get(key)
+                    anomaly = self._link_group_anomaly(group, current, snapshot)
+                    if anomaly["changed"]:
+                        _log(f"三方监控：记录路径 inode 已变化，跳过该组：{group.get('key')}")
+                        continue
                 if anomaly["missing"]:
                     if group.get("pending_since") is None:
                         group["pending_since"] = _now()
@@ -5295,15 +6399,14 @@ class App:
                             removed_keys.add(key)
                     continue
                 group["pending_since"] = None
-                if current:
-                    self._link_merge_group(group, current)
             for key, current in current_groups.items():
                 if key in previous or key in removed_keys:
                     continue
-                current["first_seen"] = _now()
-                current["last_seen"] = _now()
-                current["pending_since"] = None
+                self._link_prepare_baseline({key: current})
                 previous[key] = current
+            if refreshed:
+                self._link_sync_last_refresh = now
+                self._link_sync_last_revision = revision
             self._link_save_map(list(previous.values()))
 
     def forget_link_library(self, item_id: str) -> None:
@@ -5681,6 +6784,40 @@ class App:
             copied_items.append(copied)
         payload["items"] = copied_items
         return payload
+
+    # ---- 漫画库与入库整理 ----
+    def manga_payload(self) -> dict[str, Any]:
+        return self.manga.snapshot()
+
+    def manga_detail(self, item_id: str) -> dict[str, Any]:
+        return self.manga.detail(item_id)
+
+    def manga_page(self, item_id: str, index: int) -> tuple[Path, str]:
+        return self.manga.page_file(item_id, index)
+
+    def organize_anime_preview(self) -> dict[str, Any]:
+        return self.anime_organizer.plan()
+
+    def organize_anime_execute(self) -> dict[str, Any]:
+        with self._organize_lock:
+            result = self.anime_organizer.execute()
+        # 新硬链接写入后让视频扫描器尽快读取；不等待扫描完成，避免阻塞请求。
+        try:
+            self.library.request_refresh()
+        except Exception:
+            pass
+        return result
+
+    def organize_manga_preview(self) -> dict[str, Any]:
+        return self.manga_organizer.plan()
+
+    def organize_manga_execute(self) -> dict[str, Any]:
+        with self._organize_lock:
+            try:
+                result = self.manga_organizer.execute()
+            finally:
+                self.manga.invalidate()
+        return result
 
     def subtitle_vtt(self, item: dict[str, Any], track_id: str) -> str:
         tracks = item.get("subtitles") or []
@@ -6116,6 +7253,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/library":
             self._send_json(200, app.library_payload())
             return
+        if path == "/api/manga":
+            self._send_json(200, app.manga_payload())
+            return
+        match = re.fullmatch(r"/api/manga/([0-9a-f]{8,32})/page/(\d+)", path)
+        if match:
+            page_path, content_type = app.manga_page(match.group(1), int(match.group(2)))
+            self._serve_file(page_path, content_type, "no-cache", support_ranges=False, etag=True)
+            return
+        match = re.fullmatch(r"/api/manga/([0-9a-f]{8,32})", path)
+        if match:
+            self._send_json(200, app.manga_detail(match.group(1)))
+            return
+        if path == "/api/organize/anime":
+            self._send_json(200, app.organize_anime_preview())
+            return
+        if path == "/api/organize/manga":
+            self._send_json(200, app.organize_manga_preview())
+            return
         if path == "/api/progress":
             self._send_json(200, {"items": app.playback_progress.all()})
             return
@@ -6252,6 +7407,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(503, str(exc))
             self._send_json(200, snapshot)
             return
+        if path == "/api/organize/anime":
+            self._send_json(200, app.organize_anime_execute())
+            return
+        if path == "/api/organize/manga":
+            self._send_json(200, app.organize_manga_execute())
+            return
         match = re.fullmatch(r"/api/progress/([0-9a-f]{8,32})", path)
         if match:
             item_id = match.group(1)
@@ -6290,13 +7451,14 @@ class Handler(BaseHTTPRequestHandler):
             quality = str(payload.get("quality") or "auto")
             start = _safe_float(payload.get("start")) or 0.0
             vod = bool(payload.get("vod"))
+            window = _safe_float(payload.get("window")) or None
             item = app.library.get_item(item_id)
             if not item:
                 raise ApiError(404, "媒体项不存在")
             if not item.get("playable"):
                 raise ApiError(400, "该文件无法读取视频流：" + str(((item.get("media") or {}).get("error")) or "未知错误"))
             try:
-                result = app.playback.play(item, mode, quality, start, vod=vod)
+                result = app.playback.play(item, mode, quality, start, vod=vod, window=window)
             except PlaybackError as exc:
                 _log(f"播放创建失败：{item.get('title')} — {exc}")
                 raise ApiError(500, str(exc))

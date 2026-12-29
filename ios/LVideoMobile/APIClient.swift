@@ -51,6 +51,23 @@ final class APIClient {
         request(url: url, method: "GET", body: nil, completion: completion)
     }
 
+    func mangaLibrary(completion: @escaping (Result<MangaListResponse, Error>) -> Void) {
+        guard let url = resolveURL("/api/manga") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, timeout: 30, completion: completion)
+    }
+
+    func mangaDetail(id: String, completion: @escaping (Result<MangaDetail, Error>) -> Void) {
+        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        guard let url = resolveURL("/api/manga/\(escaped)") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, timeout: 30, completion: completion)
+    }
+
     func progress(itemID: String, completion: @escaping (Result<ProgressResponse, Error>) -> Void) {
         guard let url = resolveURL("/api/progress/\(itemID)") else {
             completion(.failure(APIClientError(message: "服务器地址无效")))
@@ -89,13 +106,14 @@ final class APIClient {
         mode: String,
         quality: String,
         start: Double,
+        window: Double? = nil,
         completion: @escaping (Result<PlaybackResponse, Error>) -> Void
     ) {
         guard let url = resolveURL("/api/play/\(itemID)") else {
             completion(.failure(APIClientError(message: "服务器地址无效")))
             return
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "mode": mode,
             "quality": quality,
             "start": start,
@@ -103,6 +121,10 @@ final class APIClient {
             // 旧服务端会忽略该字段，仍按原方式播放。
             "vod": true
         ]
+        if let window, window > 0 {
+            // 原生端首段使用短窗口以尽快开播，后续窗口在后台预取。
+            body["window"] = window
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: body) else {
             completion(.failure(APIClientError(message: "无法构造播放请求")))
             return
@@ -113,7 +135,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.3.7", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.4.0", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {

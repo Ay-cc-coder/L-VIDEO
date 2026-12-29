@@ -20,6 +20,7 @@ RUN apt-get update \
         intel-media-va-driver \
         mesa-va-drivers \
         passwd \
+        poppler-utils \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
 

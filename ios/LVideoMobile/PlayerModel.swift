@@ -46,6 +46,11 @@ final class PlayerModel: ObservableObject {
     private var lastProgressSaveAt = Date.distantPast
     private var backgroundObserver: NSObjectProtocol?
     private var subtitleRequestSerial = 0
+    private var prefetchSerial = 0
+    private var prefetchInFlight = false
+    private var prefetchStart: Double?
+    private var prefetchedResponse: PlaybackResponse?
+    private var prefetchedSessionToken: String?
 
     init(item: MediaItem, client: APIClient, initialQuality: String, allowDirectPlay: Bool) {
         self.item = item
@@ -68,6 +73,7 @@ final class PlayerModel: ObservableObject {
     }
 
     deinit {
+        cancelPrefetch()
         stopCurrentSession()
         if let observer = timeObserver {
             player.removeTimeObserver(observer)
@@ -132,6 +138,7 @@ final class PlayerModel: ObservableObject {
         endFastForward()
         stopped = true
         requestSerial += 1
+        cancelPrefetch()
         player.pause()
         stopCurrentSession()
         isLoading = false
@@ -194,6 +201,7 @@ final class PlayerModel: ObservableObject {
             selectedSubtitleID = nil
             subtitleCues = []
             subtitleLoading = false
+            saveSubtitlePreference(nil)
             return
         }
         guard let url = client.resolveURL(track.url) else {
@@ -204,6 +212,7 @@ final class PlayerModel: ObservableObject {
             return
         }
         selectedSubtitleID = track.id
+        saveSubtitlePreference(track)
         subtitleCues = []
         subtitleLoading = true
         client.fetchSubtitle(url: url) { [weak self] result in
@@ -252,10 +261,40 @@ final class PlayerModel: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    private var subtitleEnabledDefaultsKey: String {
+        "LVideo.subtitle.enabled.\(item.id)"
+    }
+
+    private var subtitleTrackDefaultsKey: String {
+        "LVideo.subtitle.track.\(item.id)"
+    }
+
     private func autoSelectSubtitleIfNeeded() {
-        guard selectedSubtitleID == nil, !subtitleTracks.isEmpty else { return }
-        guard let track = preferredSubtitleTrack() else { return }
+        guard !subtitleTracks.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        let hasPreference = defaults.object(forKey: subtitleEnabledDefaultsKey) != nil
+        if hasPreference && !defaults.bool(forKey: subtitleEnabledDefaultsKey) {
+            selectedSubtitleID = nil
+            return
+        }
+        if hasPreference,
+           let savedID = defaults.string(forKey: subtitleTrackDefaultsKey),
+           let saved = subtitleTracks.first(where: { $0.id == savedID }) {
+            selectSubtitle(saved)
+            return
+        }
+        guard selectedSubtitleID == nil, let track = preferredSubtitleTrack() else { return }
         selectSubtitle(track)
+    }
+
+    private func saveSubtitlePreference(_ track: SubtitleTrack?) {
+        let defaults = UserDefaults.standard
+        defaults.set(track != nil, forKey: subtitleEnabledDefaultsKey)
+        if let track = track {
+            defaults.set(track.id, forKey: subtitleTrackDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: subtitleTrackDefaultsKey)
+        }
     }
 
     private func preferredSubtitleTrack() -> SubtitleTrack? {
@@ -357,6 +396,7 @@ final class PlayerModel: ObservableObject {
         let target = max(0, start)
         displayTime = duration > 0 ? min(target, duration) : target
 
+        cancelPrefetch()
         stopCurrentSession()
         player.pause()
         itemStatusObservation?.invalidate()
@@ -368,7 +408,7 @@ final class PlayerModel: ObservableObject {
 
         let direct = quality == "original" && item.canDirectPlay && allowDirectPlay
         let requestedMode = direct ? "direct" : "transcode"
-        client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target) { [weak self] result in
+        client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target, window: 60.0) { [weak self] result in
             guard let self = self else { return }
             guard serial == self.requestSerial, !self.stopped else {
                 if case .success(let data) = result, let token = data.session {
@@ -437,6 +477,9 @@ final class PlayerModel: ObservableObject {
                 // 原生端使用有限 VOD 窗口：窗口末尾自动接下一段，不能当成整个视频结束。
                 self.displayTime = windowEnd
                 self.saveProgress(finished: false, force: true)
+                if self.consumePrefetchedResponse(expectedStart: windowEnd) {
+                    return
+                }
                 self.load(quality: self.quality, start: windowEnd, autoPlay: true)
                 return
             }
@@ -447,6 +490,74 @@ final class PlayerModel: ObservableObject {
         }
         player.replaceCurrentItem(with: playerItem)
         player.isMuted = isMuted
+        scheduleNextWindowPrefetch()
+    }
+
+    private func cancelPrefetch() {
+        prefetchSerial += 1
+        prefetchInFlight = false
+        prefetchStart = nil
+        prefetchedResponse = nil
+        if let token = prefetchedSessionToken {
+            client.stopSession(token)
+        }
+        prefetchedSessionToken = nil
+    }
+
+    private func scheduleNextWindowPrefetch() {
+        guard mode == "hls",
+              let windowEnd = hlsWindowEnd,
+              windowEnd < duration - 0.5,
+              !stopped else { return }
+        cancelPrefetch()
+        let serial = prefetchSerial
+        prefetchInFlight = true
+        prefetchStart = windowEnd
+        client.play(
+            itemID: item.id,
+            mode: "transcode",
+            quality: quality,
+            start: windowEnd,
+            window: 60.0
+        ) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if serial != self.prefetchSerial || self.stopped {
+                    if case .success(let data) = result, let token = data.session {
+                        self.client.stopSession(token)
+                    }
+                    return
+                }
+                switch result {
+                case .success(let data):
+                    self.prefetchInFlight = false
+                    self.prefetchedResponse = data
+                    self.prefetchStart = windowEnd
+                    self.prefetchedSessionToken = data.session
+                case .failure:
+                    self.prefetchInFlight = false
+                    self.prefetchedResponse = nil
+                    self.prefetchStart = nil
+                    self.prefetchedSessionToken = nil
+                }
+            }
+        }
+    }
+
+    private func consumePrefetchedResponse(expectedStart: Double) -> Bool {
+        guard let data = prefetchedResponse,
+              let start = prefetchStart,
+              abs(start - expectedStart) < 0.05 else {
+            return false
+        }
+        prefetchSerial += 1
+        prefetchInFlight = false
+        prefetchedResponse = nil
+        prefetchStart = nil
+        prefetchedSessionToken = nil
+        stopCurrentSession()
+        apply(data, requestedStart: expectedStart, autoPlay: true)
+        return true
     }
 
     private func handleStatus(_ status: AVPlayerItem.Status, item: AVPlayerItem) {

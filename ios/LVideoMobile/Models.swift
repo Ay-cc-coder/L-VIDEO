@@ -39,6 +39,7 @@ struct MediaItem: Decodable, Identifiable {
     let media: MediaInfo?
     let progress: PlaybackProgress?
     let subtitles: [SubtitleTrack]?
+    let category: String?
 
     var displayTitle: String {
         let value = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -49,11 +50,20 @@ struct MediaItem: Decodable, Identifiable {
     var canDirectPlay: Bool { directPlayable == true }
     var isIso: Bool { iso == true }
 
-    /// 媒体目录的第一层文件夹作为分类，根目录文件归入“未分类”。
+    /// 服务端提供的视频大类（“影视”或“动漫”）。旧服务端缺少该字段时默认归入“影视”。
+    var mediaCategory: String {
+        let value = (category ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return value == "动漫" ? "动漫" : "影视"
+    }
+
+    /// 媒体目录的文件夹分类。动漫库使用第二层（系列名），避免所有动漫都归到“动漫”。
     var categoryName: String {
         let normalized = (relativePath ?? "").replacingOccurrences(of: "\\", with: "/")
         let parts = normalized.split(separator: "/", omittingEmptySubsequences: true)
         guard let first = parts.first, parts.count > 1 else { return "未分类" }
+        if (mediaCategory == "动漫" || first == "动漫"), parts.count > 2 {
+            return String(parts[1])
+        }
         return String(first)
     }
 

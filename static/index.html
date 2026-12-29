@@ -77,6 +77,11 @@
   </header>
 
   <main class="main" id="main">
+    <nav class="media-switch" id="mediaSwitch" role="tablist" aria-label="媒体分类切换">
+      <button class="media-switch-btn is-active" type="button" data-media-type="影视" role="tab" aria-selected="true">影视</button>
+      <button class="media-switch-btn" type="button" data-media-type="动漫" role="tab" aria-selected="false">动漫</button>
+      <button class="media-switch-btn" type="button" data-media-type="漫画" role="tab" aria-selected="false">漫画</button>
+    </nav>
     <section class="page-head" aria-labelledby="pageTitle">
       <div class="page-title">
         <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>YOUR LIBRARY</p>
@@ -84,6 +89,7 @@
         <p class="summary" id="librarySummary">正在读取媒体目录…</p>
       </div>
       <div class="toolbar">
+        <button class="btn btn-secondary organize-button" id="organizeButton" type="button">入库整理</button>
         <div class="scan-state" id="scanState" title="实时监听状态">
           <span class="scan-dot" aria-hidden="true"></span>
           <span id="scanText">准备中</span>
@@ -207,8 +213,76 @@
       </div>
 
       <div class="media-grid" id="mediaGrid"></div>
+
+      <div class="manga-library" id="mangaLibrary" hidden>
+        <div class="skeleton-grid" id="mangaSkeleton" hidden aria-hidden="true">
+          <div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>
+          <div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>
+          <div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>
+          <div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-line wide"></div><div class="skeleton-line short"></div></div>
+        </div>
+        <div class="empty-state manga-empty" id="mangaEmpty" hidden>
+          <div class="empty-art" aria-hidden="true">
+            <span class="empty-glow"></span>
+            <span class="ghost-card ghost-left"></span>
+            <span class="ghost-card ghost-right"></span>
+          </div>
+          <p class="eyebrow centered"><span class="eyebrow-line" aria-hidden="true"></span>MANGA LIBRARY<span class="eyebrow-line" aria-hidden="true"></span></p>
+          <h2>还没有漫画</h2>
+          <p class="empty-lead">把 ZIP/CBZ 压缩包或 PDF 放到 <code>/source/download/成人漫画</code>，点击右上角“入库整理”解压并建立漫画库。漫画会按目录和压缩包标题整理，页面上下滑动阅读。</p>
+        </div>
+        <div class="no-results" id="mangaNoResults" hidden>
+          <span class="no-results-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="26" height="26"><circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15.4 15.4 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </span>
+          <h2>没有找到匹配的漫画</h2>
+          <p>换一个标题或系列名试试。</p>
+          <button class="btn btn-secondary" id="mangaClearSearchBtn" type="button">清空搜索</button>
+        </div>
+        <div class="manga-grid" id="mangaGrid"></div>
+      </div>
     </section>
   </main>
+
+  <!-- 漫画阅读器 -->
+  <dialog class="manga-reader-dialog" id="mangaReaderDialog" aria-labelledby="mangaReaderTitle">
+    <div class="manga-reader-shell">
+      <header class="manga-reader-head">
+        <div class="manga-reader-heading">
+          <p class="eyebrow"><span class="eyebrow-line" aria-hidden="true"></span>MANGA READER</p>
+          <h2 id="mangaReaderTitle">漫画</h2>
+          <p id="mangaReaderMeta" class="manga-reader-meta"></p>
+        </div>
+        <button class="settings-close" id="mangaReaderClose" type="button" aria-label="关闭漫画阅读器">×</button>
+      </header>
+      <div class="manga-pages" id="mangaPages" tabindex="0" aria-label="漫画页面"></div>
+    </div>
+  </dialog>
+
+  <!-- 入库整理 -->
+  <dialog class="settings-dialog organize-dialog" id="organizeDialog" aria-labelledby="organizeTitle">
+    <div class="settings-dialog-content">
+      <div class="settings-head">
+        <div>
+          <h2 id="organizeTitle">入库整理</h2>
+          <p class="settings-lead">把下载目录里的动漫硬链接到媒体库；漫画压缩包会先硬链接保存原包，再解压成可上下阅读的页面。</p>
+        </div>
+        <button class="settings-close" id="organizeClose" type="button" aria-label="关闭入库整理">×</button>
+      </div>
+      <div class="organize-tabs" role="tablist" aria-label="整理类型">
+        <button class="organize-tab is-active" type="button" data-organize-kind="anime" role="tab" aria-selected="true">动漫硬链接</button>
+        <button class="organize-tab" type="button" data-organize-kind="manga" role="tab" aria-selected="false">漫画解压</button>
+      </div>
+      <p class="organize-source" id="organizeSource"></p>
+      <div class="organize-summary" id="organizeSummary">点击“预览”查看将要新增或跳过的项目。</div>
+      <div class="organize-list" id="organizeList"></div>
+      <div class="organize-actions">
+        <button class="btn btn-secondary" id="organizePreview" type="button">预览</button>
+        <button class="btn btn-primary" id="organizeRun" type="button">开始整理</button>
+      </div>
+      <p class="organize-status" id="organizeStatus" role="status"></p>
+    </div>
+  </dialog>
 
   <!-- 同分类列表 -->
   <div class="sheet-layer category-layer" id="categoryLayer" hidden>
@@ -492,7 +566,7 @@
         </section>
       </div>
       <p class="settings-note" id="settingsSourceInfo"></p>
-      <p class="settings-note">三方监控每 30 秒检查一次，持续约 1 分钟确认缺失后同步。网页删除弹窗取消勾选“同时删除源文件”或 App 删除属于明确只删库内硬链接，会退出该条链路的自动监控；在 Transmission/qBittorrent 或文件系统中删除任意一处才会触发同步。</p>
+      <p class="settings-note">三方监控每 5 分钟做一次轻量检查，完整映射每 30 分钟或库内容变化时刷新；发现缺失后在下一轮确认并同步。网页删除弹窗取消勾选“同时删除源文件”或 App 删除属于明确只删库内硬链接，会退出该条链路的自动监控；在 Transmission/qBittorrent 或文件系统中删除任意一处才会触发同步。</p>
       <p class="settings-error" id="settingsError" role="alert" hidden></p>
       <p class="settings-status" id="settingsStatus" hidden></p>
       <div class="settings-actions">
