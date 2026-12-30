@@ -93,6 +93,10 @@
     manga: null,
     mangaLoaded: false,
     mangaLoading: false,
+    mediaPage: 1,
+    mangaPage: 1,
+    mediaPageCount: 1,
+    mangaPageCount: 1,
     mangaFetchInFlight: false,
     mangaError: null,
     mangaItems: [],
@@ -123,7 +127,8 @@
       'mangaNoResults', 'mangaSkeleton', 'mangaClearSearchBtn', 'mangaReaderDialog',
       'mangaReaderClose', 'mangaReaderTitle', 'mangaReaderMeta', 'mangaPages', 'organizeDialog',
       'seriesDialog', 'seriesClose', 'seriesTitle', 'seriesMeta', 'seriesPlayAll', 'seriesProgress',
-      'seriesEpisodes',
+      'seriesEpisodes', 'mediaPagination', 'mediaPrev', 'mediaPageInfo', 'mediaNext',
+      'mangaPagination', 'mangaPrev', 'mangaPageInfo', 'mangaNext',
       'organizeClose', 'organizeSource', 'organizeSummary', 'organizeList', 'organizePreview',
       'organizeRun', 'organizeStatus',
       'scanState', 'scanText', 'sortSelect', 'refreshBtn', 'skeletonGrid',
@@ -234,6 +239,8 @@
     if (!['影视', '动漫', '漫画'].includes(value) || value === state.mediaType) return;
     state.mediaType = value;
     storageSet('fnplayer.mediaType', value);
+    state.mediaPage = 1;
+    state.mangaPage = 1;
     closeCardMenu({ restoreFocus: false });
     updateMediaSwitch();
     updateSearchUI();
@@ -261,6 +268,8 @@
       /* 隐私模式下忽略 */
     }
   }
+
+  const PAGE_SIZE = 20;
 
   function makeEl(tag, className, text) {
     const node = document.createElement(tag);
@@ -832,6 +841,56 @@
     els.librarySummary.textContent = summary;
   }
 
+  function renderPagination(bar, prev, info, next, page, pageCount) {
+    if (!bar) return;
+    if (pageCount <= 1) {
+      bar.hidden = true;
+      prev.disabled = true;
+      next.disabled = true;
+      info.textContent = '';
+      return;
+    }
+    bar.hidden = false;
+    prev.disabled = page <= 1;
+    next.disabled = page >= pageCount;
+    info.textContent = `第 ${page} / ${pageCount} 页`;
+  }
+
+  function clampPage(page, pageCount) {
+    return Math.min(Math.max(1, Number(page) || 1), Math.max(1, pageCount));
+  }
+
+  function mediaGridEntries(filtered) {
+    if (state.mediaType !== '动漫') {
+      return filtered.map((item) => ({ kind: 'item', item }));
+    }
+    const seriesMap = animeSeriesMap();
+    const emittedSeries = new Set();
+    const entries = [];
+    for (const item of filtered) {
+      const group = seriesMap && item.anime_series_key
+        ? seriesMap.get(String(item.anime_series_key))
+        : null;
+      if (group && group.episodes.length >= 2) {
+        if (!emittedSeries.has(group.key)) {
+          emittedSeries.add(group.key);
+          entries.push({ kind: 'series', group });
+        }
+      } else {
+        entries.push({ kind: 'item', item });
+      }
+    }
+    return entries;
+  }
+
+  function scrollToGrid(element) {
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    if (rect.top < 0) {
+      window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - 90), behavior: 'smooth' });
+    }
+  }
+
   // ---- 卡片 ----
 
   function getFilteredItems() {
@@ -955,10 +1014,24 @@
     els.mangaGrid.hidden = showSkeleton || showEmpty || showNoResults;
     if (showSkeleton || showEmpty || showNoResults) {
       clearNode(els.mangaGrid);
+      state.mangaPage = 1;
+      state.mangaPageCount = 1;
+      renderPagination(
+        els.mangaPagination, els.mangaPrev, els.mangaPageInfo, els.mangaNext, 1, 1
+      );
     } else {
+      const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+      state.mangaPageCount = pageCount;
+      state.mangaPage = clampPage(state.mangaPage, pageCount);
+      const start = (state.mangaPage - 1) * PAGE_SIZE;
+      const pageItems = filtered.slice(start, start + PAGE_SIZE);
       const fragment = document.createDocumentFragment();
-      for (const item of filtered) fragment.appendChild(createMangaCard(item));
+      for (const item of pageItems) fragment.appendChild(createMangaCard(item));
       els.mangaGrid.replaceChildren(fragment);
+      renderPagination(
+        els.mangaPagination, els.mangaPrev, els.mangaPageInfo, els.mangaNext,
+        state.mangaPage, pageCount
+      );
     }
   }
 
@@ -1008,12 +1081,12 @@
         image.alt = `${detail.title || summary.title || '漫画'} 第 ${index + 1} 页`;
         image.loading = index < 2 ? 'eager' : 'lazy';
         image.decoding = 'async';
-        image.hidden = true;
+        // 不要把懒加载图片设为 display:none；隐藏的图片不会触发浏览器加载。
         image.addEventListener('load', () => {
-          image.hidden = false;
           loader.remove();
         }, { once: true });
         image.addEventListener('error', () => {
+          image.style.display = 'none';
           loader.textContent = `第 ${index + 1} 页加载失败`;
         }, { once: true });
         image.src = page.url;
@@ -1467,24 +1540,28 @@
 
     if (showSkeleton || showEmpty || showNoResults) {
       clearNode(els.mediaGrid);
+      state.mediaPage = 1;
+      state.mediaPageCount = 1;
+      renderPagination(
+        els.mediaPagination, els.mediaPrev, els.mediaPageInfo, els.mediaNext, 1, 1
+      );
     } else {
+      const entries = mediaGridEntries(filtered);
+      const pageCount = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
+      state.mediaPageCount = pageCount;
+      state.mediaPage = clampPage(state.mediaPage, pageCount);
+      const start = (state.mediaPage - 1) * PAGE_SIZE;
+      const pageEntries = entries.slice(start, start + PAGE_SIZE);
       const fragment = document.createDocumentFragment();
-      const seriesMap = state.mediaType === '动漫' ? animeSeriesMap() : null;
-      const emittedSeries = new Set();
-      for (const item of filtered) {
-        const group = seriesMap && item.anime_series_key
-          ? seriesMap.get(String(item.anime_series_key))
-          : null;
-        if (group && group.episodes.length >= 2) {
-          if (!emittedSeries.has(group.key)) {
-            emittedSeries.add(group.key);
-            fragment.appendChild(createSeriesCard(group));
-          }
-        } else {
-          fragment.appendChild(createCard(item));
-        }
+      for (const entry of pageEntries) {
+        if (entry.kind === 'series') fragment.appendChild(createSeriesCard(entry.group));
+        else fragment.appendChild(createCard(entry.item));
       }
       els.mediaGrid.replaceChildren(fragment);
+      renderPagination(
+        els.mediaPagination, els.mediaPrev, els.mediaPageInfo, els.mediaNext,
+        state.mediaPage, pageCount
+      );
     }
     if (showEmpty) {
       els.emptyStatusBtn.textContent = state.status && state.status.gpu && !state.status.gpu.available
@@ -4378,6 +4455,8 @@
   function clearSearch() {
     els.searchInput.value = '';
     state.query = '';
+    state.mediaPage = 1;
+    state.mangaPage = 1;
     updateSearchUI();
     render();
   }
@@ -4700,9 +4779,35 @@
 
     els.mediaGrid.addEventListener('click', handleCardClick);
     els.categoryGrid.addEventListener('click', handleCardClick);
+    els.mediaPrev.addEventListener('click', () => {
+      if (state.mediaPage <= 1) return;
+      state.mediaPage -= 1;
+      render();
+      scrollToGrid(els.mediaGrid);
+    });
+    els.mediaNext.addEventListener('click', () => {
+      if (state.mediaPage >= state.mediaPageCount) return;
+      state.mediaPage += 1;
+      render();
+      scrollToGrid(els.mediaGrid);
+    });
+    els.mangaPrev.addEventListener('click', () => {
+      if (state.mangaPage <= 1) return;
+      state.mangaPage -= 1;
+      render();
+      scrollToGrid(els.mangaGrid);
+    });
+    els.mangaNext.addEventListener('click', () => {
+      if (state.mangaPage >= state.mangaPageCount) return;
+      state.mangaPage += 1;
+      render();
+      scrollToGrid(els.mangaGrid);
+    });
 
     els.searchInput.addEventListener('input', () => {
       state.query = els.searchInput.value.trim().toLowerCase();
+      state.mediaPage = 1;
+      state.mangaPage = 1;
       updateSearchUI();
       render();
     });
@@ -4725,6 +4830,7 @@
     els.sortSelect.addEventListener('change', () => {
       state.sort = els.sortSelect.value;
       storageSet('fnplayer.sort', state.sort);
+      state.mediaPage = 1;
       render();
     });
     els.refreshBtn.addEventListener('click', () => {

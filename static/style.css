@@ -4750,3 +4750,46 @@ kbd {
 .series-quick-play:focus-visible {
   background: #fff;
 }
+
+/* ---- 客户端分页 ---- */
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin: 22px 0 4px;
+}
+
+.pagination-bar[hidden] {
+  display: none;
+}
+
+.pagination-btn {
+  min-width: 72px;
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease, opacity 0.2s ease;
+}
+
+.pagination-btn:hover:not(:disabled) {
+  border-color: rgba(242, 179, 95, 0.4);
+  background: rgba(242, 179, 95, 0.08);
+}
+
+.pagination-btn:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.pagination-info {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
