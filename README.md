@@ -94,5 +94,5 @@ GPU 硬解需要当前用户能访问 `/dev/dri`（NVIDIA 还需要驱动与 `/d
 
 - Docker Compose：`docker compose up -d --build`
 - Linux 直接运行：`git pull` 后执行 `./service.sh restart ...`
-- 当前服务版本：`0.19.6`
+- 当前服务版本：`0.19.7`
 - iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.3` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。
