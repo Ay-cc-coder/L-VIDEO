@@ -620,7 +620,7 @@ class CommandBuilderTests(unittest.TestCase):
             ],
         )
 
-    def test_hardware_detection_only_uses_integrated_graphics(self) -> None:
+    def test_hardware_detection_prefers_nvidia_then_vaapi(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache = pathlib.Path(td)
             detector = server.HardwareDetector(FFMPEG or "ffmpeg", cache)
@@ -632,7 +632,7 @@ class CommandBuilderTests(unittest.TestCase):
             detector._detect_vaapi = lambda value: calls.append("vaapi")  # type: ignore[method-assign]
             detector._detect_qsv = lambda value: calls.append("qsv")  # type: ignore[method-assign]
             detector.detect()
-            self.assertEqual(calls, ["vaapi"])
+            self.assertEqual(calls, ["nvidia", "vaapi"])
 
     def test_normal_video_does_not_auto_fallback_to_cpu(self) -> None:
         class FakeHardware:

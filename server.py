@@ -7,7 +7,7 @@
   * 只有详情页手动确认删除会删除本地视频文件和因此变空的上级文件夹；
   * 自动识别同目录 / 上级目录 / NFO / 内嵌海报；
   * 浏览器直连 H.264/AAC 等原生格式，其余格式使用 FFmpeg 转成 HLS；
-  * 转码时优先调用 NVIDIA NVDEC+NVENC、VAAPI 或 Intel QSV。
+  * 转码时优先调用 NVIDIA NVDEC+NVENC，失败时回退 VAAPI。
 
 运行环境要求：Python 3.10+、ffmpeg、ffprobe（用于识别和转码）。
 """
@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.7"
+APP_VERSION = "0.19.8"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -1669,8 +1669,10 @@ class HardwareDetector:
         if not probe:
             return self
 
-        # 当前播放策略固定只使用 CPU 核显（VAAPI）。NVIDIA 与 QSV 不参与检测和
-        # 转码，避免同一视频被路由到其他解码器后出现卡顿或速度异常。
+        # 优先 NVIDIA（参考声册的 CUDA 镜像 + gpus: all 接入方式），
+        # 没有 NVIDIA 或 NVENC 不可用时仍保留 VAAPI 核显作为回退。
+        # 检测顺序决定默认硬件路径；QSV 不参与。
+        self._detect_nvidia(probe)
         self._detect_vaapi(probe)
         return self
 

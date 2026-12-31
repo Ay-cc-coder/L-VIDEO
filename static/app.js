@@ -97,6 +97,8 @@
     mangaPage: 1,
     mediaPageCount: 1,
     mangaPageCount: 1,
+    mediaPageSize: 20,
+    mangaPageSize: 20,
     mangaFetchInFlight: false,
     mangaError: null,
     mangaItems: [],
@@ -269,7 +271,48 @@
     }
   }
 
-  const PAGE_SIZE = 20;
+  // 每页目标约 20 张，但页大小会按网格的实际列数向上取整到整行，
+  // 例如宽屏 11 列时每页 22 张，避免每页末尾固定空出两个位置。
+  const PAGE_TARGET = 20;
+
+  function gridColumnCount(grid) {
+    if (!grid || !grid.isConnected) return 1;
+    const style = window.getComputedStyle(grid);
+    if (style.display === 'none') return 1;
+    const probe = document.createElement('div');
+    probe.style.cssText = 'width: 1px; height: 1px; visibility: hidden; pointer-events: none;';
+    grid.appendChild(probe);
+    const tracks = (window.getComputedStyle(grid).gridTemplateColumns || '').trim();
+    probe.remove();
+    if (!tracks || tracks === 'none') return 1;
+    return Math.max(1, tracks.split(/\s+/).length);
+  }
+
+  function pageSizeForGrid(grid) {
+    const columns = gridColumnCount(grid);
+    return columns * Math.max(1, Math.ceil(PAGE_TARGET / columns));
+  }
+
+  let gridReflowTimer = null;
+
+  function scheduleGridReflow() {
+    if (gridReflowTimer) window.clearTimeout(gridReflowTimer);
+    gridReflowTimer = window.setTimeout(() => {
+      gridReflowTimer = null;
+      const manga = isMangaMode();
+      const grid = manga ? els.mangaGrid : els.mediaGrid;
+      if (!grid || grid.hidden || grid.offsetParent === null) return;
+      const oldSize = manga ? state.mangaPageSize : state.mediaPageSize;
+      const nextSize = pageSizeForGrid(grid);
+      if (nextSize === oldSize) return;
+      // 列数变化时保持当前页第一张卡片仍然可见。
+      const oldPage = manga ? state.mangaPage : state.mediaPage;
+      const nextPage = Math.floor(((oldPage - 1) * oldSize) / nextSize) + 1;
+      if (manga) state.mangaPage = nextPage;
+      else state.mediaPage = nextPage;
+      render();
+    }, 160);
+  }
 
   function makeEl(tag, className, text) {
     const node = document.createElement(tag);
@@ -1020,11 +1063,13 @@
         els.mangaPagination, els.mangaPrev, els.mangaPageInfo, els.mangaNext, 1, 1
       );
     } else {
-      const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+      const pageSize = pageSizeForGrid(els.mangaGrid);
+      state.mangaPageSize = pageSize;
+      const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
       state.mangaPageCount = pageCount;
       state.mangaPage = clampPage(state.mangaPage, pageCount);
-      const start = (state.mangaPage - 1) * PAGE_SIZE;
-      const pageItems = filtered.slice(start, start + PAGE_SIZE);
+      const start = (state.mangaPage - 1) * pageSize;
+      const pageItems = filtered.slice(start, start + pageSize);
       const fragment = document.createDocumentFragment();
       for (const item of pageItems) fragment.appendChild(createMangaCard(item));
       els.mangaGrid.replaceChildren(fragment);
@@ -1547,11 +1592,13 @@
       );
     } else {
       const entries = mediaGridEntries(filtered);
-      const pageCount = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
+      const pageSize = pageSizeForGrid(els.mediaGrid);
+      state.mediaPageSize = pageSize;
+      const pageCount = Math.max(1, Math.ceil(entries.length / pageSize));
       state.mediaPageCount = pageCount;
       state.mediaPage = clampPage(state.mediaPage, pageCount);
-      const start = (state.mediaPage - 1) * PAGE_SIZE;
-      const pageEntries = entries.slice(start, start + PAGE_SIZE);
+      const start = (state.mediaPage - 1) * pageSize;
+      const pageEntries = entries.slice(start, start + pageSize);
       const fragment = document.createDocumentFragment();
       for (const entry of pageEntries) {
         if (entry.kind === 'series') fragment.appendChild(createSeriesCard(entry.group));
@@ -4853,6 +4900,7 @@
     window.addEventListener('resize', () => {
       if (state.cardMenu) closeCardMenu({ restoreFocus: false });
       if (!els.playerInfo.hidden) positionPlayerInfo();
+      scheduleGridReflow();
     });
     if (!('IntersectionObserver' in window)) {
       // 老浏览器没有 IntersectionObserver 时，用滚动窗口检查代替。
