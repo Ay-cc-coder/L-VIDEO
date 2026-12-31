@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.8"
+APP_VERSION = "0.19.9"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -322,6 +322,9 @@ class TranscodeMethod:
     short: str
     decoder: str
     device: Optional[str] = None
+    # 额外的 ffmpeg 进程环境变量。VAAPI 在 Intel 上显式指定 iHD/i965
+    # 时使用；检测成功后，实际转码必须沿用同一个驱动。
+    env: tuple[tuple[str, str], ...] = ()
 
     def public(self) -> dict[str, Any]:
         return {
@@ -347,6 +350,13 @@ CUDA_SW_METHOD = TranscodeMethod(
     label="NVIDIA NVDEC（系统内存解码）",
     short="NVDEC 软输出",
     decoder="NVIDIA NVDEC → CPU 缩放 → H.264",
+    device="0",
+)
+CUDA_METHOD = TranscodeMethod(
+    id="cuda",
+    label="NVIDIA NVDEC + NVENC",
+    short="NVIDIA NVDEC",
+    decoder="NVIDIA NVDEC → H.264",
     device="0",
 )
 NVENC_METHOD = TranscodeMethod(
@@ -611,7 +621,48 @@ def _process_tail(stderr: str, fallback: str = "进程启动失败") -> str:
     return fallback
 
 
-def _run_command(cmd: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
+def _probe_error(stderr: str, fallback: str = "硬件检测失败") -> str:
+    """返回检测日志中最有信息量的一行，优先根因而不是末尾的通用报错。"""
+    lines = []
+    for raw in (stderr or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = re.sub(r"^\[[^\]]+\]\s*", "", line)
+        lines.append(line)
+    generic = (
+        "error parsing global options",
+        "error while processing the decoded data for stream",
+        "conversion failed",
+    )
+    tokens = (
+        "error", "failed", "not found", "no such", "invalid", "cannot",
+        "permission denied", "device", "unsupported", "unable",
+    )
+    for line in lines:
+        lowered = line.lower()
+        if any(item in lowered for item in generic):
+            continue
+        if any(token in lowered for token in tokens):
+            return line[:300]
+    if lines:
+        return lines[-1][:300]
+    return fallback
+
+
+def _command_env(extra: Optional[dict[str, str]] = None) -> Optional[dict[str, str]]:
+    if not extra:
+        return None
+    env = os.environ.copy()
+    env.update(extra)
+    return env
+
+
+def _run_command(
+    cmd: list[str],
+    timeout: float = 20.0,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd,
@@ -620,6 +671,7 @@ def _run_command(cmd: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
             stderr=subprocess.PIPE,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except FileNotFoundError as exc:
         return 127, "", str(exc)
@@ -1635,6 +1687,7 @@ class HardwareDetector:
         self.cache_dir = cache_dir
         self.methods: list[TranscodeMethod] = []
         self.candidates: list[dict[str, Any]] = []
+        self.diagnostics: list[dict[str, Any]] = []
         self.ffmpeg_version: Optional[str] = None
 
     @property
@@ -1650,6 +1703,7 @@ class HardwareDetector:
             "primary": primary.public() if primary else None,
             "methods": [method.public() for method in self.methods],
             "candidates": self.candidates,
+            "diagnostics": self.diagnostics,
         }
 
     def detect(self) -> "HardwareDetector":
@@ -1714,6 +1768,25 @@ class HardwareDetector:
         else:
             _log(f"硬件解码不可用：{label} — {error}")
 
+    def _run_probe(
+        self,
+        probe_id: str,
+        label: str,
+        cmd: list[str],
+        env: Optional[dict[str, str]] = None,
+    ) -> tuple[int, str]:
+        code, _stdout, stderr = _run_command(cmd, timeout=20, env=_command_env(env))
+        self.diagnostics.append({
+            "id": probe_id,
+            "label": label,
+            "ok": code == 0,
+            "returncode": code,
+            "error": _probe_error(stderr, "检测失败") if code != 0 else "",
+            "env": env or {},
+            "stderr": (stderr or "").strip()[-1500:],
+        })
+        return code, stderr
+
     def _detect_nvidia(self, probe: Path) -> None:
         label = "NVIDIA NVDEC / NVENC (CUDA)"
         if not Path("/dev/nvidia0").exists():
@@ -1727,25 +1800,51 @@ class HardwareDetector:
         if Path(cap1).exists() and not os.access(cap1, os.R_OK):
             self._record("nvidia", label, False, "无法访问 /dev/nvidia-caps（NVIDIA 容器/驱动权限不足）")
             return
-        cmd = [
+        cuda_cmd = [
             self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-hwaccel", "cuda", "-hwaccel_device", "0", "-hwaccel_output_format", "cuda",
             "-i", str(probe),
             "-vf", "scale_cuda=w=320:h=240:format=nv12",
             "-c:v", "h264_nvenc", "-frames:v", "3", "-an", "-f", "null", "-",
         ]
-        code, _, stderr = _run_command(cmd, timeout=20)
-        if code == 0:
-            self._record(
-                "nvidia", label, True, None,
-                TranscodeMethod(
-                    id="cuda", label="NVIDIA NVDEC + NVENC",
-                    short="NVIDIA NVDEC", decoder="NVIDIA NVDEC → H.264",
-                    device="0",
-                ),
-            )
+        cuda_sw_cmd = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-hwaccel", "cuda", "-hwaccel_device", "0",
+            "-i", str(probe),
+            "-vf", "scale=320:240:flags=bicubic,format=yuv420p",
+            "-c:v", "h264_nvenc", "-frames:v", "3", "-an", "-f", "null", "-",
+        ]
+        nvenc_cmd = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", str(probe),
+            "-vf", "scale=320:240:flags=bicubic,format=yuv420p",
+            "-c:v", "h264_nvenc", "-frames:v", "3", "-an", "-f", "null", "-",
+        ]
+        # 单条 “NVDEC + scale_cuda + NVENC” 探测失败并不代表整块 NVIDIA 卡不可用：
+        # 先单独验证 NVDEC 软输出，再验证只用 NVENC 编码，任一可用都注册为 GPU 路径。
+        probes = (
+            ("nvidia:cuda", CUDA_METHOD, cuda_cmd),
+            ("nvidia:cuda_sw", CUDA_SW_METHOD, cuda_sw_cmd),
+            ("nvidia:nvenc", NVENC_METHOD, nvenc_cmd),
+        )
+        found: list[TranscodeMethod] = []
+        failures: list[str] = []
+        for probe_id, method, cmd in probes:
+            code, stderr = self._run_probe(probe_id, method.label, cmd)
+            if code == 0:
+                found.append(method)
+            else:
+                failures.append(f"{method.label}: {_probe_error(stderr, '检测失败')}")
+        if found:
+            # CUDA 探测成功时只登记主路径，运行时由 _retry_methods 自动尝试
+            # cuda_sw / nvenc；CUDA 探测失败时，登记单独验证通过的替代路径。
+            if found[0].id == "cuda":
+                self.methods.append(found[0])
+            else:
+                self.methods.extend(found)
+            self._record("nvidia", found[0].label, True, None)
         else:
-            self._record("nvidia", label, False, _process_tail(stderr, "CUDA / NVENC 检测失败"))
+            self._record("nvidia", label, False, "；".join(failures))
 
     @staticmethod
     def _render_nodes() -> list[str]:
@@ -1753,6 +1852,15 @@ class HardwareDetector:
             return sorted(str(path) for path in Path("/dev/dri").glob("renderD*"))
         except OSError:
             return []
+
+    @staticmethod
+    def _dri_vendor(node: str) -> str:
+        name = Path(node).name
+        base = Path("/sys/class/drm") / name / "device"
+        try:
+            return (base / "vendor").read_text().strip().lower()
+        except OSError:
+            return ""
 
     @staticmethod
     def _dri_label(node: str) -> str:
@@ -1766,47 +1874,71 @@ class HardwareDetector:
                     break
         except OSError:
             pass
-        try:
-            vendor_id = (base / "vendor").read_text().strip().lower()
-        except OSError:
-            vendor_id = ""
+        vendor_id = HardwareDetector._dri_vendor(node)
         vendor = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}.get(vendor_id, "")
         pieces = [piece for piece in (vendor, driver.upper() if driver else "", name) if piece]
         return " / ".join(pieces) if pieces else name
 
     def _detect_vaapi(self, probe: Path) -> None:
         label = "VAAPI 硬解（Intel / AMD）"
-        nodes = self._render_nodes()
-        if not nodes:
+        render_nodes = self._render_nodes()
+        if not render_nodes:
             self._record("vaapi", label, False, "未发现 /dev/dri/renderD* 设备")
+            return
+        # NVIDIA 新驱动也会在 /dev/dri 暴露 DRM render 节点，但 NVIDIA 不支持
+        # VAAPI；必须跳过，否则会把 NVIDIA 节点误当成最后一个可用候选。
+        nodes = [
+            node for node in render_nodes
+            if self._dri_vendor(node) != "0x10de"
+        ]
+        if not nodes:
+            self._record(
+                "vaapi", label, False,
+                "只发现 NVIDIA 的 DRM 节点；VAAPI 仅支持 Intel / AMD，NVIDIA 请使用 CUDA 路径",
+            )
             return
         errors = []
         for node in nodes:
             if not os.access(node, os.R_OK | os.W_OK):
                 errors.append(f"{node} 权限不足（需要 video/render 组权限）")
                 continue
-            cmd = [
-                self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-vaapi_device", node,
-                "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
-                "-i", str(probe),
-                "-vf", "scale_vaapi=w=320:h=240:format=nv12",
-                "-c:v", "h264_vaapi", "-frames:v", "3", "-an", "-f", "null", "-",
-            ]
-            code, _, stderr = _run_command(cmd, timeout=20)
-            if code == 0:
-                label_detail = self._dri_label(node)
-                self._record(
-                    "vaapi", f"VAAPI（{label_detail}）", True, None,
-                    TranscodeMethod(
-                        id="vaapi", label=f"VAAPI 硬解（{label_detail}）",
-                        short="VAAPI 硬解", decoder="VAAPI 硬解 → H.264",
-                        device=node,
-                    ),
+            vendor = self._dri_vendor(node)
+            drivers: list[Optional[str]] = ["iHD", "i965", None] if vendor == "0x8086" else [None]
+            label_detail = self._dri_label(node)
+            for driver in drivers:
+                cmd = [
+                    self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-vaapi_device", node,
+                    "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
+                    "-i", str(probe),
+                    "-vf", "scale_vaapi=w=320:h=240:format=nv12",
+                    "-c:v", "h264_vaapi", "-frames:v", "3", "-an", "-f", "null", "-",
+                ]
+                env = {"LIBVA_DRIVER_NAME": driver} if driver else None
+                probe_label = f"VAAPI（{label_detail}）" + (f" / {driver}" if driver else "")
+                code, stderr = self._run_probe(
+                    f"vaapi:{Path(node).name}:{driver or 'auto'}",
+                    probe_label,
+                    cmd,
+                    env,
                 )
-                return
-            errors.append(f"{node}: {_process_tail(stderr, 'VAAPI 检测失败')}")
-        self._record("vaapi", label, False, errors[-1] if errors else "VAAPI 不可用")
+                if code == 0:
+                    if driver:
+                        label_detail = f"{label_detail} / {driver}"
+                    self._record(
+                        "vaapi", f"VAAPI（{label_detail}）", True, None,
+                        TranscodeMethod(
+                            id="vaapi", label=f"VAAPI 硬解（{label_detail}）",
+                            short="VAAPI 硬解", decoder="VAAPI 硬解 → H.264",
+                            device=node,
+                            env=(("LIBVA_DRIVER_NAME", driver),) if driver else (),
+                        ),
+                    )
+                    return
+                errors.append(
+                    f"{node} [{driver or 'auto'}]: {_probe_error(stderr, 'VAAPI 检测失败')}"
+                )
+        self._record("vaapi", label, False, "；".join(errors) if errors else "VAAPI 不可用")
 
     def _detect_qsv(self, probe: Path) -> None:
         label = "Intel Quick Sync（QSV）"
@@ -2182,6 +2314,7 @@ class PlaybackManager:
             shutil.rmtree(session_dir, ignore_errors=True)
             raise PlaybackError(f"无法创建转码日志：{exc}") from exc
         try:
+            proc_env = _command_env(dict(method.env)) if method.env else None
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -2189,6 +2322,7 @@ class PlaybackManager:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
                 close_fds=True,
+                env=proc_env,
             )
         except OSError as exc:
             log_handle.close()
@@ -2295,12 +2429,22 @@ class PlaybackManager:
     def _retry_methods(methods: list[TranscodeMethod]) -> list[TranscodeMethod]:
         """NVDEC 异常时优先寻找其他 NVIDIA 路径，再进行其他显卡 / 软件回退。"""
         expanded: list[TranscodeMethod] = []
-        for method in methods:
+        seen: set[str] = set()
+
+        def add(method: TranscodeMethod, allow_repeat: bool = False) -> None:
+            if not allow_repeat and method.id in seen:
+                return
             expanded.append(method)
+            seen.add(method.id)
+
+        for method in methods:
             if method.id == "cuda":
-                expanded.append(CUDA_SW_METHOD)
-                expanded.append(NVENC_METHOD)
-                expanded.append(method)
+                add(method)
+                add(CUDA_SW_METHOD)
+                add(NVENC_METHOD)
+                add(method, allow_repeat=True)
+            else:
+                add(method)
         return expanded
 
     def _vod_response(
@@ -2352,9 +2496,9 @@ class PlaybackManager:
             candidates = [CPU_METHOD]
         else:
             candidates = self._retry_methods(hardware_methods)
-            # 旋转视频必须用软件校正方向，保留这个窄例外；普通视频不再自动
-            # 回退 CPU，避免出现用户可见的慢速/卡顿播放。
-            if rotation and not hardware_methods:
+            # 硬解不可用或全部硬解路径启动失败时，最终回退 CPU，
+            # 保证强制转码仍然可以播放；显式 mode=gpu 仍不会回退。
+            if CPU_METHOD not in candidates:
                 candidates.append(CPU_METHOD)
 
         failures: list[str] = []
@@ -2439,17 +2583,13 @@ class PlaybackManager:
             attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
         elif mode == "transcode":
             attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
-            if rotation and not hardware_methods:
-                attempts.append(("hls", CPU_METHOD))
+            attempts.append(("hls", CPU_METHOD))
         else:
             if hardware_methods:
                 attempts.extend(("hls", method) for method in self._retry_methods(hardware_methods))
-                if direct_ok:
-                    attempts.append(("direct", None))
-            elif direct_ok:
+            if direct_ok:
                 attempts.append(("direct", None))
-            elif rotation:
-                attempts.append(("hls", CPU_METHOD))
+            attempts.append(("hls", CPU_METHOD))
 
         failures: list[str] = []
         for kind, method in attempts:

@@ -61,12 +61,29 @@ for node in /dev/nvidia-caps/*; do
     chmod 666 "$node" 2>/dev/null || true
 done
 
+# Docker 的 --device 映射会在容器 /dev tmpfs 内创建设备节点；如果 Intel/AMD
+# 的 renderD* 在容器内仍归 root 所有，以 PUID 运行的进程会无法打开 VAAPI。
+# 在容器内放宽权限，不影响宿主机设备节点。
+for node in /dev/dri/renderD* /dev/dri/card*; do
+    [ -c "$node" ] || continue
+    chmod 666 "$node" 2>/dev/null || true
+done
+
 # FNOS 应用商店的 NVIDIA 驱动把用户态库安装在宿主机 /usr/lib/x86_64-linux-gnu，
 # 而应用目录 /vol2/@appcenter/Nvidia-Driver-580 里只是 .run 安装器。使用手动 N 卡模式
 # （docker-compose.fnos-nvidia.yml）时，把宿主机 libcuda / libnvcuvid / libnvidia-encode
 # 等驱动库复制到容器内并加入 ldconfig，不依赖 nvidia-container-toolkit 的 libnvidia-ml 检查。
 install_host_nvidia_libs() {
     [ -d /host-nvidia-libs ] || return 0
+    # 如果同时启用了 NVIDIA Container Toolkit（gpus: all），容器运行时已经把
+    # 匹配宿主驱动的 libcuda / libnvcuvid / libnvidia-encode 注入到默认库目录。
+    # 此时再复制 /host-nvidia-libs 只会产生重复驱动库，跳过手动复制。
+    if ls /usr/lib/x86_64-linux-gnu/libcuda.so.* >/dev/null 2>&1 \
+        || ls /usr/local/nvidia/lib64/libcuda.so.* >/dev/null 2>&1 \
+        || ls /usr/local/nvidia/lib/libcuda.so.* >/dev/null 2>&1; then
+        echo "L-VIDEO: 已检测到容器运行时注入的 NVIDIA 驱动库，跳过 /host-nvidia-libs"
+        return 0
+    fi
     dest=/opt/nvidia-host-libs
     rm -rf "$dest"
     mkdir -p "$dest"

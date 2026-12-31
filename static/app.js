@@ -2909,7 +2909,7 @@
     if (gpu.available && gpu.primary) {
       statusRow(gpuSection, '当前引擎', `${gpu.primary.decoder || gpu.primary.label}（自动模式优先）`);
     } else {
-      statusRow(gpuSection, '当前引擎', '不可用，将回退浏览器直连 / CPU 转码');
+      statusRow(gpuSection, '当前引擎', 'GPU 硬解不可用，需要转码时回退 CPU 软件转码');
     }
     const candidates = gpu.candidates || [];
     if (candidates.length === 0) {
@@ -2936,9 +2936,10 @@
     }
     const hint = makeEl('div', 'status-hint');
     if (gpu.available) {
-      hint.textContent = '默认先由浏览器直连播放；需要转码时使用核显 VAAPI。直连由浏览器本机解码，不经过服务端 GPU。';
+      const primary = gpu.primary || {};
+      hint.textContent = `默认先由浏览器直连播放；需要转码时优先使用 ${primary.label || primary.decoder || '服务端 GPU'}，硬解启动失败时会自动回退 CPU 软件转码。直连由浏览器本机解码，不经过服务端 GPU。`;
     } else {
-      hint.textContent = '没有检测到可用的核显 VAAPI。浏览器直连仍可正常播放；需要服务端转码时会失败，不再自动回退 CPU。要在 FNOS 上启用核显硬解，请让运行本程序的用户或服务能够访问 /dev/dri（加入 video、render 组）。修改权限后重启本程序，再刷新页面。';
+      hint.textContent = '没有检测到可用的 GPU 硬解。浏览器直连仍可正常播放；需要服务端转码时会自动回退 CPU 软件转码，首个分片可能较慢。NVIDIA 请检查驱动、容器运行时（gpus: all 或 FNOS 手动挂载）以及 /dev/nvidia*；Intel/AMD 请检查 /dev/dri 与 video、render 组权限。修改后重启容器，再刷新页面。';
     }
     gpuSection.appendChild(hint);
 

@@ -10,6 +10,7 @@ name: lvideo-mdc
 #   2. MDC_PASSWORD 必须改成你原来的 MDC 密码。
 #   3. 该模式用 runc + 挂载宿主机 NVIDIA 用户态库 + 挂载 /dev/nvidia-*，
 #      入口脚本会把驱动库放进容器 ldconfig，并放宽 caps 权限。
+#   4. 不要同时叠加 docker-compose.gpu.yml：本文件已经手动注入 NVIDIA 驱动库。
 services:
   lvideo:
     build:

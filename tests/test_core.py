@@ -634,21 +634,30 @@ class CommandBuilderTests(unittest.TestCase):
             detector.detect()
             self.assertEqual(calls, ["nvidia", "vaapi"])
 
-    def test_normal_video_does_not_auto_fallback_to_cpu(self) -> None:
+    def test_normal_video_falls_back_to_cpu_when_gpu_fails(self) -> None:
         class FakeHardware:
             def __init__(self) -> None:
                 self.methods = [
                     server.TranscodeMethod("vaapi", "VAAPI", "VAAPI", "VAAPI", "/dev/dri/renderD128"),
                 ]
 
+        class FakeSession:
+            token = "cpu-session"
+            start = 0.0
+            dimensions = "1920x1080"
+
         with tempfile.TemporaryDirectory() as td:
             cache = pathlib.Path(td)
             manager = server.PlaybackManager(None, cache, FakeHardware())
+            calls: list[str] = []
 
-            def fail(item, method, quality, label, start=0.0, vod=False, window=None):
-                raise server.PlaybackError("VAAPI 失败")
+            def fake_start(item, method, quality, label, start=0.0, vod=False, window=None):
+                calls.append(method.id)
+                if method.id == "cpu":
+                    return FakeSession()
+                raise server.PlaybackError("GPU 失败")
 
-            manager._start_hls = fail  # type: ignore[method-assign]
+            manager._start_hls = fake_start  # type: ignore[method-assign]
             item = {
                 "id": "test-item",
                 "path": str(cache / "input.mp4"),
@@ -660,14 +669,28 @@ class CommandBuilderTests(unittest.TestCase):
                 },
             }
             try:
+                response = manager.play(item, mode="transcode", quality="1080")
+                self.assertEqual(calls, ["vaapi", "cpu"])
+                self.assertEqual(response["method"], "cpu")
+                self.assertTrue(response["fallback"])
+                self.assertIn("软件转码", response["note"])
+
+                calls.clear()
+                response = manager.play(item, mode="auto", quality="1080")
+                self.assertEqual(calls, ["vaapi", "cpu"])
+                self.assertEqual(response["method"], "cpu")
+
+                # 显式 gpu 请求仍然不会悄悄回退 CPU。
+                calls.clear()
                 with self.assertRaises(server.PlaybackError):
-                    manager.play(item, mode="transcode", quality="1080")
-                with self.assertRaises(server.PlaybackError):
-                    manager.play(item, mode="auto", quality="1080")
-                # 显式 software 请求仍然保留，供排障/特殊文件使用。
-                with self.assertRaises(server.PlaybackError) as ctx:
-                    manager.play(item, mode="software", quality="1080")
-                self.assertIn("VAAPI 失败", str(ctx.exception))
+                    manager.play(item, mode="gpu", quality="1080")
+                self.assertEqual(calls, ["vaapi"])
+
+                calls.clear()
+                response = manager.play(item, mode="software", quality="1080")
+                self.assertEqual(calls, ["cpu"])
+                self.assertEqual(response["method"], "cpu")
+                self.assertFalse(response["fallback"])
             finally:
                 manager.shutdown()
 
@@ -771,6 +794,102 @@ class NvidiaFallbackTests(unittest.TestCase):
                 self.assertIsNone(response["note"])
             finally:
                 manager.shutdown()
+
+
+class HardwareProbeTests(unittest.TestCase):
+    def test_probe_error_prefers_root_cause_over_generic_tail(self) -> None:
+        message = server._probe_error(
+            "[AVHWDeviceContext @ 0x1] Failed to initialise VAAPI connection: -1\n"
+            "Failed to set value '/dev/dri/renderD128' for option 'vaapi_device': Input/output error\n"
+            "Error parsing global options: Input/output error\n",
+            "失败",
+        )
+        self.assertIn("Failed to initialise VAAPI connection", message)
+
+    def test_nvidia_falls_back_to_nvenc_when_cuda_and_cuda_sw_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            detector = server.HardwareDetector("ffmpeg", pathlib.Path(td))
+            probe = pathlib.Path(td) / "probe.mp4"
+            probe.write_bytes(b"x")
+
+            def fake_run(cmd, timeout=20, env=None):
+                if "scale_cuda" in cmd:
+                    return 1, "", "[h264 @ 0x1] Error while processing the decoded data for stream #0:0\n"
+                if "-hwaccel" in cmd:
+                    return 1, "", "[AVHWDeviceContext @ 0x1] NVDEC init failed: unsupported device\n"
+                return 0, "", ""
+
+            with mock.patch.object(server.Path, "exists", lambda self: True), \
+                    mock.patch.object(server.os, "access", return_value=True), \
+                    mock.patch.object(server, "_run_command", side_effect=fake_run):
+                detector._detect_nvidia(probe)
+
+            self.assertEqual([method.id for method in detector.methods], ["nvenc"])
+            self.assertTrue(detector.candidates[-1]["ok"])
+            self.assertEqual(
+                [item["id"] for item in detector.diagnostics],
+                ["nvidia:cuda", "nvidia:cuda_sw", "nvidia:nvenc"],
+            )
+
+    def test_nvidia_registers_only_cuda_when_full_pipeline_works(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            detector = server.HardwareDetector("ffmpeg", pathlib.Path(td))
+            probe = pathlib.Path(td) / "probe.mp4"
+            probe.write_bytes(b"x")
+            with mock.patch.object(server.Path, "exists", lambda self: True), \
+                    mock.patch.object(server.os, "access", return_value=True), \
+                    mock.patch.object(server, "_run_command", return_value=(0, "", "")):
+                detector._detect_nvidia(probe)
+            self.assertEqual([method.id for method in detector.methods], ["cuda"])
+
+    def test_vaapi_skips_nvidia_drm_node_and_uses_i965_when_ihd_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            detector = server.HardwareDetector("ffmpeg", pathlib.Path(td))
+            probe = pathlib.Path(td) / "probe.mp4"
+            probe.write_bytes(b"x")
+            calls: list[tuple[str, str | None]] = []
+
+            def fake_run(cmd, timeout=20, env=None):
+                node = cmd[cmd.index("-vaapi_device") + 1]
+                driver = (env or {}).get("LIBVA_DRIVER_NAME")
+                calls.append((node, driver))
+                if driver == "iHD":
+                    return 1, "", (
+                        "Failed to initialise VAAPI connection: -1 (unknown libva error).\n"
+                        "Error parsing global options: Input/output error\n"
+                    )
+                if driver == "i965":
+                    return 0, "", ""
+                return 1, "", "VAAPI auto 检测失败\n"
+
+            with mock.patch.object(
+                detector,
+                "_render_nodes",
+                return_value=["/dev/dri/renderD128", "/dev/dri/renderD129"],
+            ), mock.patch.object(
+                detector,
+                "_dri_vendor",
+                side_effect=lambda node: "0x8086" if node.endswith("128") else "0x10de",
+            ), mock.patch.object(
+                detector,
+                "_dri_label",
+                return_value="Intel / I915 / renderD128",
+            ), mock.patch.object(
+                server.os, "access", return_value=True
+            ), mock.patch.object(
+                server, "_run_command", side_effect=fake_run
+            ):
+                detector._detect_vaapi(probe)
+
+            self.assertEqual(
+                calls,
+                [("/dev/dri/renderD128", "iHD"), ("/dev/dri/renderD128", "i965")],
+            )
+            self.assertEqual([method.id for method in detector.methods], ["vaapi"])
+            self.assertEqual(
+                detector.methods[0].env,
+                (("LIBVA_DRIVER_NAME", "i965"),),
+            )
 
 
 class HlsHealthTests(unittest.TestCase):
@@ -1153,6 +1272,37 @@ class VodHlsTests(unittest.TestCase):
                 )
                 self.assertEqual(calls, [("cuda", 0.0, True, 60.0)])
                 self.assertEqual(result["window_end"], 60.0)
+            finally:
+                manager.shutdown()
+
+    def test_vod_falls_back_to_cpu_when_gpu_unavailable(self) -> None:
+        class NoHardware:
+            methods: list = []
+
+        class FakeSession:
+            token = "cpu-vod"
+            start = 0.0
+            dimensions = "1920x1080"
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = pathlib.Path(td)
+            manager = server.PlaybackManager(None, cache, NoHardware())
+            calls: list[tuple] = []
+
+            def fake_start_hls(
+                item, method, quality, quality_label, start=0.0, vod=False, window=None
+            ):
+                calls.append((method.id, start, vod, window))
+                return FakeSession()
+
+            manager._start_hls = fake_start_hls  # type: ignore[method-assign]
+            try:
+                result = manager.play(
+                    self._item(cache), mode="transcode", quality="1080", vod=True
+                )
+                self.assertEqual(calls, [("cpu", 0.0, True, 120.0)])
+                self.assertEqual(result["method"], "cpu")
+                self.assertFalse(result["fallback"])
             finally:
                 manager.shutdown()
 

@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
 # NVIDIA 硬解/编码镜像，参考声册（shengce）的 CUDA 镜像方案。
-# 安装 Ubuntu 22.04 的 ffmpeg（包含 h264_nvenc / hevc_nvenc / h264_cuvid /
-# hevc_cuvid），配合 nvidia-container-toolkit 与 `gpus: all` 使用，
-# 对应 docker-compose.gpu.yml。
-FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+# 使用 Ubuntu 24.04 自带的 ffmpeg 6.1 与 Intel media-driver 24.1，兼容较新的
+# NVIDIA 580 驱动和 12 代 Intel 核显；配合 nvidia-container-toolkit 与
+# `gpus: all` 使用，对应 docker-compose.gpu.yml。
+FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \

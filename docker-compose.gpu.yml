@@ -1,6 +1,6 @@
 # 可选：NVIDIA 硬解/编码，参考声册（shengce）的 CUDA 镜像 + gpus: all 方案。
 # 需要宿主机已安装 NVIDIA 驱动和 NVIDIA Container Toolkit，并且：
-#   docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+#   docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu24.04 nvidia-smi
 # 能列出显卡。
 #
 # 与主 compose 叠加使用：
@@ -9,6 +9,9 @@
 # 该模式会把镜像换成基于 CUDA 运行时的 Dockerfile.cuda，并通过 gpus: all
 # 注入 NVIDIA 设备与驱动库；代码会优先检测 NVIDIA（CUDA / NVDEC / NVENC），
 # 检测或启动失败时先在 NVDEC/NVENC 路径间回退，再尝试 VAAPI。
+#
+# 只与主 docker-compose.yml 叠加。已经使用 docker-compose.fnos-nvidia*.yml
+# 手动挂载宿主机 NVIDIA 驱动库时不要再叠加本文件，避免两套驱动注入混用。
 services:
   lvideo:
     build:

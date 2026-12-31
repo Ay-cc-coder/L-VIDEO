@@ -6,6 +6,8 @@
 #   - FNOS 应用目录 /vol2/@appcenter/Nvidia-Driver-580 里是 .run 安装器，
 #     实际用户态库通常在 /usr/lib/x86_64-linux-gnu，本文件只挂载用户态库。
 #
+# 注意：不要和 docker-compose.gpu.yml 同时使用，本文件已经手动挂载驱动库。
+#
 # 使用：
 #   docker compose -f docker-compose.yml -f docker-compose.fnos-nvidia.yml \
 #     up -d --build --force-recreate lvideo
