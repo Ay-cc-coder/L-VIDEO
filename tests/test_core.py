@@ -1376,6 +1376,17 @@ class LinkSyncMonitorTests(unittest.TestCase):
             }
         }
 
+    @staticmethod
+    def _torrent(manager, hash_value, torrent_id, name="Torrent"):
+        identity = server.App._link_task_identity(manager, torrent_id, hash_value)
+        return identity, {
+            "manager": manager,
+            "id": torrent_id,
+            "hash": hash_value,
+            "name": name,
+            "identity": identity,
+        }
+
     def _files(self, base):
         source_root = base / "source"
         library_root = base / "library"
@@ -1469,6 +1480,101 @@ class LinkSyncMonitorTests(unittest.TestCase):
             self.assertFalse(source.exists())
             self.assertFalse(library.exists())
             self.assertEqual(app._link_load_map(), [])
+
+    def test_torrent_moved_from_qbittorrent_to_transmission_keeps_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            qb_identity, qb_torrent = self._torrent("qBittorrent", "taskhash", "taskhash")
+            # 模拟上一轮已经进入“等待确认”，下一轮把 qB 任务加入 TR 后必须取消删除。
+            group = self._group(source, library, pending=server._now() - 120)
+            group["torrents"] = {qb_identity: qb_torrent}
+            tr_identity, tr_torrent = self._torrent("Transmission", "taskhash", 7)
+            snapshot = {
+                "qBittorrent": {},
+                "Transmission": {
+                    tr_identity: {
+                        **tr_torrent,
+                        "files": [{"name": "movie.mp4", "length": source.stat().st_size}],
+                    },
+                },
+            }
+            app = self._app(base, {}, snapshot)
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            saved = app._link_load_map()
+            self.assertEqual(len(saved), 1)
+            self.assertIn(tr_identity, saved[0]["torrents"])
+            self.assertNotIn(qb_identity, saved[0]["torrents"])
+            self.assertIsNone(saved[0]["pending_since"])
+
+    def test_torrent_removed_from_one_manager_but_other_task_present_keeps_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            qb_identity, qb_torrent = self._torrent("qBittorrent", "oldhash", "oldhash")
+            tr_identity, tr_torrent = self._torrent("Transmission", "newhash", 8)
+            group = self._group(source, library)
+            group["torrents"] = {
+                qb_identity: qb_torrent,
+                tr_identity: tr_torrent,
+            }
+            snapshot = {
+                "qBittorrent": {},
+                "Transmission": {
+                    tr_identity: {
+                        **tr_torrent,
+                        "files": [{"name": "movie.mp4", "length": source.stat().st_size}],
+                    },
+                },
+            }
+            app = self._app(base, {}, snapshot)
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            self.assertIsNone(app._link_load_map()[0]["pending_since"])
+
+    def test_task_missing_triggers_full_mapping_refresh_before_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            qb_identity, qb_torrent = self._torrent("qBittorrent", "oldhash", "oldhash")
+            group = self._group(source, library)
+            group["torrents"] = {qb_identity: qb_torrent}
+            tr_identity, tr_torrent = self._torrent("Transmission", "newhash", 9)
+            snapshot = {
+                "qBittorrent": {},
+                "Transmission": {
+                    tr_identity: {
+                        **tr_torrent,
+                        "files": [{"name": "movie.mp4", "length": source.stat().st_size}],
+                    },
+                },
+            }
+            current = self._group(source, library)
+            current["torrents"] = {tr_identity: tr_torrent}
+            app = self._app(base, {current["key"]: current}, snapshot)
+            app._link_save_map([group])
+            # 跳过周期开头按时间触发的完整刷新，只验证“任务缺失”触发的确认刷新。
+            app._link_sync_last_refresh = server._now()
+            app._link_sync_last_revision = 0
+            calls: list[int] = []
+
+            def load_current():
+                calls.append(1)
+                return ({current["key"]: current}, [])
+
+            app._link_current_groups = load_current
+            app._link_sync_cycle()
+            self.assertEqual(calls, [1])
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            saved = app._link_load_map()[0]
+            self.assertIn(tr_identity, saved["torrents"])
+            self.assertIsNone(saved["pending_since"])
 
     def test_library_rename_is_updated_not_deleted(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.10"
+APP_VERSION = "0.19.11"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -7114,6 +7114,61 @@ class App:
             return "changed"
         return "ok"
 
+    @staticmethod
+    def _link_snapshot_hash_index(
+        snapshot: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, list[tuple[str, str, dict[str, Any]]]]:
+        index: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for manager, tasks in snapshot.items():
+            for identity, task in tasks.items():
+                hash_value = str(task.get("hash") or "").strip().lower()
+                if not hash_value:
+                    continue
+                index.setdefault(hash_value, []).append((manager, identity, task))
+        return index
+
+    def _link_reconcile_torrents(
+        self,
+        group: dict[str, Any],
+        snapshot: dict[str, dict[str, dict[str, Any]]],
+        hash_index: dict[str, list[tuple[str, str, dict[str, Any]]]],
+    ) -> None:
+        """同一 info hash 在另一个下载器出现时视为迁移，而不是种子被删除。"""
+        updated: dict[str, dict[str, Any]] = {}
+        for identity, task in (group.get("torrents") or {}).items():
+            manager = str(task.get("manager") or "")
+            if identity in (snapshot.get(manager) or {}):
+                updated[identity] = task
+                continue
+            hash_value = str(task.get("hash") or "").strip().lower()
+            replacements = [
+                (other_manager, other_identity, current)
+                for other_manager, other_identity, current in hash_index.get(hash_value, [])
+                if other_identity != identity
+            ]
+            if not replacements:
+                updated[identity] = task
+                continue
+            new_managers = sorted({
+                other_manager for other_manager, _identity, _current in replacements
+            })
+            _log(
+                "三方监控：种子任务迁移（{} → {}），保留文件：{}".format(
+                    manager or "未知下载器",
+                    "/".join(new_managers) or "其他下载器",
+                    group.get("key"),
+                )
+            )
+            for other_manager, other_identity, current in replacements:
+                updated[other_identity] = {
+                    "manager": other_manager,
+                    "id": current.get("id"),
+                    "hash": str(current.get("hash") or ""),
+                    "name": str(current.get("name") or ""),
+                    "identity": other_identity,
+                }
+        group["torrents"] = updated
+
     def _link_group_anomaly(
         self,
         group: dict[str, Any],
@@ -7149,12 +7204,19 @@ class App:
             else:
                 missing = True
         path_missing = source_missing or library_missing
+        torrent_known = False
+        torrent_present = False
         for identity, task in group["torrents"].items():
             manager = str(task.get("manager") or "")
             if manager not in snapshot:
                 continue
-            if identity not in snapshot[manager]:
-                missing = True
+            torrent_known = True
+            if identity in snapshot[manager]:
+                torrent_present = True
+        # 同一条目可能同时挂在 qB 和 TR 上；只要还有一个种子任务存在，
+        # 就不把其中一个任务的消失当成整份资源被删除。迁移常见于保种切换。
+        if torrent_known and not torrent_present:
+            missing = True
         return {"missing": missing, "changed": changed, "path_missing": path_missing}
 
     def _link_merge_group(self, previous: dict[str, Any], current: dict[str, Any]) -> None:
@@ -7336,6 +7398,7 @@ class App:
             if task_errors:
                 _log("三方监控：读取种子任务失败，跳过本轮：" + "；".join(task_errors))
                 return
+            hash_index = self._link_snapshot_hash_index(snapshot)
             previous_list = self._link_load_map()
             if previous_list is None:
                 current_groups, mapping_errors = self._link_current_groups()
@@ -7371,6 +7434,7 @@ class App:
                 refreshed = True
             removed_keys: set[str] = set()
             for key, group in list(previous.items()):
+                self._link_reconcile_torrents(group, snapshot, hash_index)
                 current = current_groups.get(key)
                 anomaly = self._link_group_anomaly(group, current, snapshot)
                 if anomaly["changed"]:
@@ -7379,16 +7443,16 @@ class App:
                 if (
                     anomaly["missing"]
                     and not refreshed
-                    and anomaly.get("path_missing")
-                    and group.get("pending_since") is None
                 ):
-                    # 路径缺失时先用一次完整映射排除 MDC 重命名/移动；种子任务缺失不需要这样确认。
+                    # 路径或种子任务缺失时先用一次完整映射，排除 MDC 重命名、
+                    # qB/TR 之间迁移种子、或种子重建后 hash 变化的情况。
                     current_groups, mapping_errors = self._link_current_groups()
                     if mapping_errors:
                         _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
                         return
                     self._link_absorb_groups(previous, current_groups)
                     refreshed = True
+                    self._link_reconcile_torrents(group, snapshot, hash_index)
                     current = current_groups.get(key)
                     anomaly = self._link_group_anomaly(group, current, snapshot)
                     if anomaly["changed"]:
