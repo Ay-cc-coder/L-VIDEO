@@ -3020,6 +3020,195 @@ class MangaOrganizerTests(unittest.TestCase):
             self.assertEqual(raised.exception.status, 409)
 
 
+class MangaAutoIngestTests(unittest.TestCase):
+    def _organizer(
+        self,
+        base: pathlib.Path,
+    ) -> tuple[pathlib.Path, pathlib.Path, server.MangaOrganizer]:
+        (base / "library").mkdir()
+        source = base / "source"
+        source.mkdir()
+        target = base / "library" / "漫画"
+        return source, target, server.MangaOrganizer(source, target)
+
+    @staticmethod
+    def _write_zip(path: pathlib.Path, images: dict[str, bytes] | None = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, content in (images or {"1.jpg": b"1", "2.jpg": b"2"}).items():
+                archive.writestr(name, content)
+
+    def test_stable_archive_is_imported_automatically(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            calls: list[list[str]] = []
+
+            def import_cb(entries):
+                calls.append([entry["relative"] for entry in entries])
+                return organizer.execute(auto=True, source_entries=entries)
+
+            watcher = server.MangaAutoIngest(
+                organizer,
+                import_cb,
+                interval=1.0,
+                stable_seconds=10.0,
+            )
+            archive = source / "Series" / "vol1.zip"
+            self._write_zip(archive)
+
+            self.assertIsNone(watcher.run_once(now=0.0))
+            self.assertIsNone(watcher.run_once(now=5.0))
+            self.assertEqual(calls, [])
+            result = watcher.run_once(now=11.0)
+            self.assertIsNotNone(result)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(result["linked"], 1)
+            self.assertEqual(result["extracted"], 2)
+            self.assertTrue((target / "Series" / "vol1" / "page_0001_1.jpg").is_file())
+            self.assertTrue(os.path.samefile(archive, target / "_archives" / "Series" / "vol1.zip"))
+
+            self.assertIsNone(watcher.run_once(now=12.0))
+            self.assertEqual(len(calls), 1)
+
+            pdf = source / "Series" / "Book.pdf"
+            pdf.write_bytes(b"%PDF-1.4")
+            self.assertIsNone(watcher.run_once(now=13.0))
+            self.assertIsNone(watcher.run_once(now=20.0))
+            result = watcher.run_once(now=24.0)
+            self.assertEqual(len(calls), 2)
+            self.assertIsNotNone(result)
+            self.assertEqual(result["linked"], 1)
+            self.assertTrue(os.path.samefile(pdf, target / "Series" / "Book.pdf"))
+
+            status = watcher.status()
+            self.assertIsNone(status["last_error"])
+            self.assertEqual(status["last_result"]["linked"], 1)
+            self.assertEqual(status["last_result"]["extracted"], 0)
+
+    def test_stability_resets_while_source_is_still_changing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            calls: list[int] = []
+
+            def import_cb(entries):
+                calls.append(1)
+                return organizer.execute(auto=True, source_entries=entries)
+
+            watcher = server.MangaAutoIngest(
+                organizer,
+                import_cb,
+                interval=1.0,
+                stable_seconds=10.0,
+            )
+            pdf = source / "book.pdf"
+            pdf.write_bytes(b"a")
+            self.assertIsNone(watcher.run_once(now=0.0))
+            self.assertIsNone(watcher.run_once(now=5.0))
+
+            with open(pdf, "ab") as handle:
+                handle.write(b"b")
+            self.assertIsNone(watcher.run_once(now=6.0))
+            self.assertIsNone(watcher.run_once(now=12.0))
+            self.assertEqual(calls, [])
+            self.assertIsNotNone(watcher.run_once(now=17.0))
+            self.assertEqual(calls, [1])
+            self.assertEqual((target / "book.pdf").read_bytes(), b"ab")
+
+    def test_busy_organize_lock_retries_without_marking_done(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            busy = {"value": True}
+
+            def import_cb(entries):
+                if busy["value"]:
+                    return None
+                return organizer.execute(auto=True, source_entries=entries)
+
+            watcher = server.MangaAutoIngest(
+                organizer,
+                import_cb,
+                interval=1.0,
+                stable_seconds=10.0,
+            )
+            pdf = source / "book.pdf"
+            pdf.write_bytes(b"pdf")
+            self.assertIsNone(watcher.run_once(now=0.0))
+            self.assertIsNone(watcher.run_once(now=11.0))
+            self.assertFalse((target / "book.pdf").exists())
+
+            busy["value"] = False
+            self.assertIsNotNone(watcher.run_once(now=12.5))
+            self.assertTrue((target / "book.pdf").exists())
+
+    def test_linked_archive_skips_page_crc_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, _target, organizer = self._organizer(base)
+            self._write_zip(source / "Series" / "vol1.zip")
+            organizer.execute()
+            with mock.patch.object(
+                organizer,
+                "_file_crc32",
+                side_effect=AssertionError("已建立硬链接的漫画不应重新读取全部页面做 CRC"),
+            ):
+                plan = organizer.plan()
+            self.assertEqual(plan["items"][0]["status"], "exists")
+
+    def test_auto_execute_only_processes_new_source(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, _target, organizer = self._organizer(base)
+            self._write_zip(source / "Series" / "vol1.zip")
+            organizer.execute()
+            self._write_zip(source / "Series" / "vol2.zip")
+            result = organizer.execute(auto=True, source_entries=organizer.source_entries())
+            self.assertEqual(result["linked"], 1)
+            self.assertEqual(result["extracted"], 2)
+            self.assertEqual(result["skipped"], 0)
+            self.assertEqual(result["conflicts"], [])
+            self.assertEqual(result["errors"], [])
+
+    def test_auto_execute_skips_entries_changed_after_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            pdf = source / "book.pdf"
+            pdf.write_bytes(b"original")
+            entries = organizer.source_entries()
+            pdf.write_bytes(b"download still running")
+            result = organizer.execute(auto=True, source_entries=entries)
+            self.assertEqual(result["linked"], 0)
+            self.assertFalse((target / "book.pdf").exists())
+
+    def test_auto_import_publishes_manga_event(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, target, organizer = self._organizer(base)
+            self._write_zip(source / "Series" / "vol1.zip")
+
+            class FakeBroker:
+                def __init__(self) -> None:
+                    self.events: list[tuple[str, dict]] = []
+
+                def publish(self, event: str, payload: dict) -> None:
+                    self.events.append((event, payload))
+
+            app = object.__new__(server.App)
+            app._organize_lock = threading.RLock()
+            app.manga_organizer = organizer
+            app.manga = server.MangaLibrary(target, base / "cache")
+            app.broker = FakeBroker()
+            result = app.organize_manga_auto_execute(organizer.source_entries())
+            self.assertTrue(result["ok"])
+            self.assertEqual([event for event, _payload in app.broker.events], ["manga"])
+            self.assertEqual(app.broker.events[0][1]["linked"], 1)
+            self.assertEqual(app.broker.events[0][1]["extracted"], 2)
+            self.assertEqual(app.manga.snapshot()["count"], 1)
+
+
 class MangaHttpApiTests(unittest.TestCase):
     def test_manga_list_detail_and_page_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:

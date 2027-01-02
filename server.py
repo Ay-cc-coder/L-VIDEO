@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.9"
+APP_VERSION = "0.19.10"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -4798,10 +4798,74 @@ class MangaOrganizer:
                     "relative": relative,
                     "path": path,
                     "size": int(file_stat.st_size),
+                    "mtime_ns": int(file_stat.st_mtime_ns),
                     "kind": kind,
                 })
         entries.sort(key=lambda entry: _natural_path_key(entry["relative"]))
         return entries
+
+    def source_entries(self) -> list[dict[str, Any]]:
+        return self._scan_source()
+
+    def _zip_target_paths(self, relative: str) -> tuple[Optional[Path], Optional[Path], Path]:
+        relative_path = PurePosixPath(relative)
+        parent_text = relative_path.parent.as_posix()
+        stem = relative_path.stem or relative_path.name
+        chapter_relative = f"{parent_text}/{stem}" if parent_text not in ("", ".") else stem
+        fallback = self.target / chapter_relative
+        try:
+            return (
+                _safe_target_path(self.target, f"{MANGA_ARCHIVE_DIR_NAME}/{relative}"),
+                _safe_target_path(self.target, chapter_relative),
+                fallback,
+            )
+        except OSError:
+            return None, None, fallback
+
+    def _pending_source_items(self, source_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """只挑出目标库中尚未完成的源文件，避免自动整理反复扫描已有漫画。"""
+        pending: list[dict[str, Any]] = []
+        for source_item in source_items:
+            relative = source_item["relative"]
+            source_path = source_item["path"]
+            kind = source_item["kind"]
+            try:
+                current_stat = source_path.stat()
+            except OSError:
+                # 稳定快照之后文件被移走，等下一轮重新扫描。
+                continue
+            if (
+                int(current_stat.st_size) != int(source_item.get("size") or 0)
+                or (
+                    source_item.get("mtime_ns") is not None
+                    and int(current_stat.st_mtime_ns) != int(source_item["mtime_ns"])
+                )
+            ):
+                # 文件仍在写入，先不处理；文件签名变化会让下一轮重新等待稳定。
+                continue
+            if kind in ("images", "pdf"):
+                try:
+                    target_path = _safe_target_path(self.target, relative)
+                    status = _hardlink_status(source_path, target_path)
+                except OSError:
+                    pending.append(source_item)
+                    continue
+                if status != "exists":
+                    pending.append(source_item)
+                continue
+            archive_target, chapter_target, _fallback = self._zip_target_paths(relative)
+            if archive_target is None or chapter_target is None:
+                pending.append(source_item)
+                continue
+            try:
+                archive_status = _hardlink_status(source_path, archive_target)
+                chapter_ready = chapter_target.is_dir() and not chapter_target.is_symlink()
+            except OSError:
+                pending.append(source_item)
+                continue
+            if archive_status != "exists" or not chapter_ready:
+                pending.append(source_item)
+        return pending
 
     @staticmethod
     def _zip_entries(
@@ -4876,14 +4940,21 @@ class MangaOrganizer:
         path: Path,
         path_stat: os.stat_result,
         spec: dict[str, Any],
+        *,
+        verify_crc: bool = True,
     ) -> bool:
         if path_stat.st_size != int(spec.get("size") or 0):
             return False
+        if not verify_crc:
+            return True
         return self._file_crc32(path, path_stat) == int(spec.get("crc") or 0)
 
-    def _plan_items(self) -> list[dict[str, Any]]:
+    def _plan_items(
+        self,
+        source_items: Optional[list[dict[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
         planned: list[dict[str, Any]] = []
-        for source_item in self._scan_source():
+        for source_item in (source_items if source_items is not None else self._scan_source()):
             relative = source_item["relative"]
             source_path = source_item["path"]
             kind = source_item["kind"]
@@ -4906,18 +4977,11 @@ class MangaOrganizer:
                     "_conflict_targets": [str(target_path)] if status == "conflict" else [],
                 })
                 continue
-            archive_relative = f"{MANGA_ARCHIVE_DIR_NAME}/{relative}"
-            relative_path = PurePosixPath(relative)
-            parent_text = relative_path.parent.as_posix()
-            stem = relative_path.stem or relative_path.name
-            chapter_relative = f"{parent_text}/{stem}" if parent_text not in ("", ".") else stem
-            try:
-                archive_target = _safe_target_path(self.target, archive_relative)
-                chapter_target = _safe_target_path(self.target, chapter_relative)
-            except OSError:
+            archive_target, chapter_target, chapter_fallback = self._zip_target_paths(relative)
+            if archive_target is None or chapter_target is None:
                 planned.append({
                     "source": str(source_path),
-                    "target": str(self.target / chapter_relative),
+                    "target": str(chapter_fallback),
                     "kind": "zip",
                     "status": "conflict",
                     "pages": 0,
@@ -4926,7 +4990,7 @@ class MangaOrganizer:
                     "_chapter_target": None,
                     "_page_specs": [],
                     "_zip_error": "目标路径不可用",
-                    "_conflict_targets": [str(self.target / chapter_relative)],
+                    "_conflict_targets": [str(chapter_fallback)],
                 })
                 continue
             images, pdfs, zip_error = self._zip_entries(source_path)
@@ -4935,6 +4999,10 @@ class MangaOrganizer:
             archive_status = _hardlink_status(source_path, archive_target)
             if archive_status == "conflict":
                 conflicts.append(str(archive_target))
+            # 目标包已经是源包的硬链接，说明页面此前由同一压缩包解出；
+            # 只比大小、不再逐页读完整文件算 CRC。完整 CRC 会把几千本漫画的
+            # 扫描拖到数分钟甚至超时，而硬链接本身已经能证明来源一致。
+            trusted_pages = archive_status == "exists"
             page_targets_all_exist = True
             if page_specs:
                 if chapter_target.exists() or chapter_target.is_symlink():
@@ -4962,7 +5030,12 @@ class MangaOrganizer:
                     if (
                         stat_module.S_ISLNK(page_stat.st_mode)
                         or not stat_module.S_ISREG(page_stat.st_mode)
-                        or not self._page_matches_spec(page_target, page_stat, spec)
+                        or not self._page_matches_spec(
+                            page_target,
+                            page_stat,
+                            spec,
+                            verify_crc=not trusted_pages,
+                        )
                     ):
                         conflicts.append(str(page_target))
                         page_targets_all_exist = False
@@ -4972,7 +5045,7 @@ class MangaOrganizer:
                 status = "exists"
             else:
                 status = "new"
-            planned.append({
+            item = {
                 "source": str(source_path),
                 "target": str(chapter_target),
                 "kind": "zip",
@@ -4981,10 +5054,14 @@ class MangaOrganizer:
                 "_src_path": source_path,
                 "_archive_target": archive_target,
                 "_chapter_target": chapter_target,
-                "_page_specs": page_specs,
                 "_zip_error": zip_error,
                 "_conflict_targets": conflicts,
-            })
+            }
+            # 已存在或冲突的条目不会解压页面，及时释放数千个 ZipInfo，
+            # 避免大库预览占用大量内存。
+            if status == "new":
+                item["_page_specs"] = page_specs
+            planned.append(item)
         return planned
 
     @staticmethod
@@ -5036,13 +5113,23 @@ class MangaOrganizer:
             except OSError:
                 pass
 
-    def execute(self) -> dict[str, Any]:
+    def execute(
+        self,
+        *,
+        auto: bool = False,
+        source_entries: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
         with self._lock:
             if not self.source.is_dir():
                 raise ApiError(409, f"漫画下载目录不可用：{self.source}")
             if not self._target_available():
                 raise ApiError(409, f"漫画媒体库目录不可用：{self.target}")
-            items = self._plan_items()
+            if auto:
+                entries = source_entries if source_entries is not None else self._scan_source()
+                pending = self._pending_source_items(entries)
+                items = self._plan_items(pending) if pending else []
+            else:
+                items = self._plan_items()
             linked = 0
             extracted = 0
             skipped = 0
@@ -5146,6 +5233,175 @@ class MangaOrganizer:
                 "skipped": skipped,
                 "conflicts": conflicts,
                 "errors": errors,
+            }
+
+
+class MangaAutoIngest:
+    """监听漫画下载目录，写入稳定后自动执行硬链接和解压。"""
+
+    def __init__(
+        self,
+        organizer: MangaOrganizer,
+        import_callback: Callable[[list[dict[str, Any]]], Optional[dict[str, Any]]],
+        *,
+        interval: float = 15.0,
+        stable_seconds: float = 20.0,
+        retry_seconds: float = 60.0,
+    ) -> None:
+        self.organizer = organizer
+        self.import_callback = import_callback
+        self.interval = max(0.5, float(interval))
+        self.stable_seconds = max(0.0, float(stable_seconds))
+        self.retry_seconds = max(0.5, float(retry_seconds))
+        self._state_lock = threading.Lock()
+        self._run_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._signature = ""
+        self._signature_since: Optional[float] = None
+        self._processed_signature = ""
+        self._next_attempt_at = 0.0
+        self._last_check: Optional[float] = None
+        self._last_run: Optional[float] = None
+        self._last_import: Optional[float] = None
+        self._last_result: Optional[dict[str, Any]] = None
+        self._last_error: Optional[str] = None
+
+    def _scan(self) -> tuple[list[dict[str, Any]], str]:
+        entries = self.organizer.source_entries()
+        digest = hashlib.sha256()
+        for entry in entries:
+            digest.update((
+                f"{entry['relative']}\0{entry['kind']}\0{entry['size']}\0"
+                f"{entry.get('mtime_ns', 0)}\n"
+            ).encode("utf-8", "surrogateescape"))
+        return entries, digest.hexdigest()
+
+    @staticmethod
+    def _summary(result: dict[str, Any]) -> dict[str, Any]:
+        errors = [str(item) for item in (result.get("errors") or [])]
+        conflicts = [str(item) for item in (result.get("conflicts") or [])]
+        return {
+            "ok": bool(result.get("ok")),
+            "linked": int(result.get("linked") or 0),
+            "extracted": int(result.get("extracted") or 0),
+            "skipped": int(result.get("skipped") or 0),
+            "conflicts": len(conflicts),
+            "errors": len(errors),
+            "conflict_samples": conflicts[:3],
+            "error_samples": errors[:3],
+        }
+
+    def run_once(self, now: Optional[float] = None) -> Optional[dict[str, Any]]:
+        if not self._run_lock.acquire(blocking=False):
+            return None
+        try:
+            current = time.monotonic() if now is None else float(now)
+            epoch = _now()
+            if not self.organizer.source.is_dir():
+                with self._state_lock:
+                    self._signature = ""
+                    self._signature_since = None
+                    self._last_check = epoch
+                return None
+            entries, signature = self._scan()
+            with self._state_lock:
+                self._last_check = epoch
+                if signature != self._signature:
+                    self._signature = signature
+                    self._signature_since = current
+                    return None
+                if signature == self._processed_signature:
+                    return None
+                if self._signature_since is None:
+                    self._signature_since = current
+                    return None
+                if current - self._signature_since < self.stable_seconds:
+                    return None
+                if current < self._next_attempt_at:
+                    return None
+                if not self.organizer.available():
+                    self._last_error = "漫画下载目录或漫画库目录不可用"
+                    self._next_attempt_at = current + self.retry_seconds
+                    return None
+            try:
+                result = self.import_callback(entries)
+            except Exception as exc:
+                with self._state_lock:
+                    self._last_error = str(exc) or exc.__class__.__name__
+                    self._next_attempt_at = current + self.retry_seconds
+                _log("漫画自动入库失败：\n" + traceback.format_exc())
+                return None
+            if result is None:
+                # 手动整理正在占用任务锁，稍后重试，不把这一批标记为已处理。
+                with self._state_lock:
+                    self._next_attempt_at = current + self.interval
+                return None
+            summary = self._summary(result)
+            with self._state_lock:
+                self._processed_signature = signature
+                self._last_run = epoch
+                if summary["linked"] or summary["extracted"]:
+                    self._last_import = epoch
+                self._last_result = summary
+                self._last_error = None
+                self._next_attempt_at = current + self.interval
+            if any((
+                summary["linked"],
+                summary["extracted"],
+                summary["conflicts"],
+                summary["errors"],
+            )):
+                _log(
+                    "漫画自动入库：新增硬链接 {linked}，解压 {extracted} 页，"
+                    "跳过 {skipped}，冲突 {conflicts}，错误 {errors}".format(**summary)
+                )
+            return result
+        finally:
+            self._run_lock.release()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception:
+                _log("漫画自动入库检查异常：\n" + traceback.format_exc())
+            if self._stop.wait(self.interval):
+                break
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="lvideo-manga-auto",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5.0)
+            self._thread = None
+
+    def status(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "enabled": True,
+                "running": bool(self._thread and self._thread.is_alive()),
+                "source": str(self.organizer.source),
+                "target": str(self.organizer.target),
+                "available": self.organizer.available(),
+                "interval": self.interval,
+                "stable_seconds": self.stable_seconds,
+                "last_check": self._last_check,
+                "last_run": self._last_run,
+                "last_import": self._last_import,
+                "last_result": dict(self._last_result) if self._last_result else None,
+                "last_error": self._last_error,
             }
 
 
@@ -6084,6 +6340,10 @@ class App:
         self._organize_lock = threading.RLock()
         self._organize_jobs: dict[str, dict[str, Any]] = {}
         self._organize_jobs_lock = threading.Lock()
+        self.manga_auto = MangaAutoIngest(
+            self.manga_organizer,
+            self.organize_manga_auto_execute,
+        )
         self._settings_lock = threading.RLock()
         defaults = RuntimeSettings(
             delete_source=bool(config.delete_source),
@@ -7452,6 +7712,9 @@ class App:
 
     def start(self) -> None:
         self.library.start()
+        auto = getattr(self, "manga_auto", None)
+        if auto is not None:
+            auto.start()
         if self._link_sync_thread is None:
             self._link_sync_thread = threading.Thread(
                 target=self._link_sync_loop,
@@ -7461,6 +7724,9 @@ class App:
             self._link_sync_thread.start()
 
     def shutdown(self) -> None:
+        auto = getattr(self, "manga_auto", None)
+        if auto is not None:
+            auto.stop()
         self._link_sync_stop.set()
         if self._link_sync_thread is not None:
             self._link_sync_thread.join(timeout=5)
@@ -7471,11 +7737,13 @@ class App:
 
     def status(self) -> dict[str, Any]:
         snap = self.library.snapshot()
+        auto = getattr(self, "manga_auto", None)
         return {
             "name": APP_NAME,
             "version": APP_VERSION,
             "roots": snap["roots"],
             "scan": self.library.scan_state(),
+            "manga_auto": auto.status() if auto is not None else {"enabled": False},
             "gpu": self.hardware.public(),
             "ffmpeg": {
                 "available": bool(self.ffmpeg),
@@ -7569,6 +7837,31 @@ class App:
                 result = self.manga_organizer.execute()
             finally:
                 self.manga.invalidate()
+        return result
+
+    def organize_manga_auto_execute(
+        self,
+        source_entries: list[dict[str, Any]],
+    ) -> Optional[dict[str, Any]]:
+        if not self._organize_lock.acquire(blocking=False):
+            return None
+        try:
+            result = self.manga_organizer.execute(auto=True, source_entries=source_entries)
+            changed = bool(result.get("linked") or result.get("extracted"))
+            if changed:
+                self.manga.invalidate()
+        finally:
+            self._organize_lock.release()
+        if changed:
+            broker = getattr(self, "broker", None)
+            if broker is not None:
+                broker.publish("manga", {
+                    "auto": True,
+                    "linked": int(result.get("linked") or 0),
+                    "extracted": int(result.get("extracted") or 0),
+                    "conflicts": len(result.get("conflicts") or []),
+                    "errors": len(result.get("errors") or []),
+                })
         return result
 
     def start_organize_job(self, kind: str) -> dict[str, Any]:

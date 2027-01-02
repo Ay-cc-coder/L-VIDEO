@@ -100,6 +100,7 @@
     mediaPageSize: 20,
     mangaPageSize: 20,
     mangaFetchInFlight: false,
+    mangaReloadQueued: false,
     mangaError: null,
     mangaItems: [],
     mangaFiltered: [],
@@ -565,6 +566,9 @@
       window.setInterval(() => {
         if (!document.hidden) void loadStatus({ silent: true });
       }, 60000);
+      window.setInterval(() => {
+        if (!document.hidden && isMangaMode()) void loadManga({ silent: true });
+      }, FALLBACK_POLL_MS);
       return;
     }
     const source = new EventSource('/api/events');
@@ -584,6 +588,23 @@
         applyScanEvent(JSON.parse(event.data));
       } catch (error) {
         console.warn('监听状态解析失败', error);
+      }
+    });
+    source.addEventListener('manga', (event) => {
+      let data = null;
+      try {
+        data = JSON.parse(event.data);
+      } catch (error) {
+        console.warn('漫画自动入库事件解析失败', error);
+      }
+      // 自动入库后重新拉取漫画目录；如果当前请求还没结束，loadManga 会排队再取一次。
+      void loadManga({ force: true, silent: true });
+      if (!els.statusLayer.hidden) void loadStatus({ silent: true });
+      if (isMangaMode() && data && (data.linked || data.extracted)) {
+        showToast(
+          `已自动入库漫画：新增 ${Number(data.linked) || 0} 个，解压 ${Number(data.extracted) || 0} 页`,
+          3500
+        );
       }
     });
     source.onopen = () => {
@@ -643,8 +664,11 @@
     }
   }
 
-  async function loadManga({ initial = false, force = false } = {}) {
-    if (state.mangaFetchInFlight) return;
+  async function loadManga({ initial = false, force = false, silent = false } = {}) {
+    if (state.mangaFetchInFlight) {
+      if (force) state.mangaReloadQueued = true;
+      return;
+    }
     state.mangaFetchInFlight = true;
     if (!state.mangaLoaded) state.mangaLoading = true;
     try {
@@ -655,9 +679,13 @@
       state.mangaError = (error && error.message) || '读取漫画目录失败';
       state.mangaLoaded = true;
       if (isMangaMode()) render();
-      if (!initial) showToast(state.mangaError);
+      if (!initial && !silent) showToast(state.mangaError);
     } finally {
       state.mangaFetchInFlight = false;
+      if (state.mangaReloadQueued) {
+        state.mangaReloadQueued = false;
+        void loadManga({ force: true, silent: true });
+      }
     }
   }
 
@@ -2844,6 +2872,7 @@
     renderStatus();
     els.statusLayer.hidden = false;
     syncBodyLock();
+    void loadStatus({ silent: true });
     window.requestAnimationFrame(() => els.statusSheet.focus({ preventScroll: true }));
   }
 
@@ -2903,6 +2932,40 @@
     statusRow(librarySection, '最近读取', scan.last_scan ? formatClock(scan.last_scan) : '—');
     if (scan.watch_error) statusRow(librarySection, '监听异常', scan.watch_error);
     if (scan.scan_error) statusRow(librarySection, '读取异常', scan.scan_error);
+
+    const mangaAuto = status.manga_auto || {};
+    if (mangaAuto.enabled) {
+      const mangaAutoSection = statusSection('漫画自动入库');
+      statusRow(mangaAutoSection, '状态', mangaAuto.running ? '后台监听中' : '已启用（未运行）');
+      if (mangaAuto.source) statusRow(mangaAutoSection, '下载目录', mangaAuto.source, true);
+      if (mangaAuto.target) statusRow(mangaAutoSection, '漫画库', mangaAuto.target, true);
+      if (mangaAuto.available === false) {
+        statusRow(mangaAutoSection, '目录状态', '下载目录或漫画库目录不可用');
+      }
+      statusRow(
+        mangaAutoSection,
+        '自动整理',
+        `文件停止写入 ${Math.round(Number(mangaAuto.stable_seconds) || 0)} 秒后执行（每 ${Math.round(Number(mangaAuto.interval) || 0)} 秒检查）`
+      );
+      if (mangaAuto.last_run) statusRow(mangaAutoSection, '上次检查处理', formatClock(mangaAuto.last_run));
+      if (mangaAuto.last_import) statusRow(mangaAutoSection, '上次入库', formatClock(mangaAuto.last_import));
+      const autoResult = mangaAuto.last_result;
+      if (autoResult) {
+        statusRow(
+          mangaAutoSection,
+          '最近结果',
+          `新增硬链接 ${autoResult.linked || 0}，解压 ${autoResult.extracted || 0} 页，跳过 ${autoResult.skipped || 0}，冲突 ${autoResult.conflicts || 0}，错误 ${autoResult.errors || 0}`
+        );
+        const samples = [
+          ...(autoResult.error_samples || []),
+          ...(autoResult.conflict_samples || []),
+        ].slice(0, 3);
+        if (samples.length) statusRow(mangaAutoSection, '最近异常', samples.join('；'), true);
+      } else {
+        statusRow(mangaAutoSection, '最近结果', '尚未自动整理，等待新漫画文件');
+      }
+      if (mangaAuto.last_error) statusRow(mangaAutoSection, '监听错误', mangaAuto.last_error);
+    }
 
     const gpu = status.gpu || {};
     const gpuSection = statusSection('显卡解码');
