@@ -6,7 +6,7 @@
 
 - 影视/动漫/漫画三大分类；WebUI 顶部切换，iOS App 底部 Dock 切换。
 - 视频支持服务端 GPU/CPU 转码、窗口播放、播放记录续播、字幕与字幕记忆、拖动手势微调。
-- iOS 播放窗口改成渐进 EVENT HLS：首个分片就绪即可开始播放，后续分片和下一窗口在后台生成；窗口接近末尾才预取下一段，避免并发转码拖慢首屏；拖动时已生成范围直接跳转，未生成时只重建目标位置窗口。
+- iOS 播放改为单个持续增长的渐进 EVENT HLS 会话：首个分片就绪即可开始播放，后续分片在后台持续生成，不再每 60 秒切换窗口并重建播放器条目；拖动时已生成范围直接跳转，未生成时只重建目标位置会话。
 - WebUI 与 App 列表分页：影视/动漫/漫画只渲染当前页，“继续播放”最多显示 10 个封面，只加载当前页图片。WebUI 按当前网格列数动态取整到整行（约 20 张；宽屏 11 列时每页 22 张），App 固定每页 20 项。WebUI 漫画封面改为 420px 缩略图，显著减少流量；WebUI 漫画阅读器修正了懒加载图片被隐藏后不触发加载的问题。
 - 标题翻译：对含日文假名的标题/剧名/系列名按需调用 Google 免费翻译接口翻译成中文并缓存；只翻译可见页面，不修改文件名/路径/硬链接，漫画图片内的文字暂不翻译。
 - 解码策略：WebUI 默认先尝试原始文件直连；iOS 客户端只对服务端确认可直接播放的文件请求原画直连，HEVC 10-bit、MKV、ISO 等不兼容格式直接由服务器转码（HLS）。直连加载后若检测不到可用视频轨，iOS 也会主动回退转码，避免“有声音没画面”；浏览器或 AVPlayer 不支持该封装/编码时同样自动切回转码。GPU 优先 NVIDIA（CUDA / NVDEC / NVENC，参考声册的 CUDA 镜像 + `gpus: all` 接入方式），启动失败时按 `cuda → cuda_sw → nvenc → cuda 重试 → VAAPI` 回退，也支持 Intel/AMD VAAPI；QSV 不参与检测。NVIDIA 检测会分别验证 NVDEC+NVENC、NVDEC 系统内存输出和 NVENC（CPU 解码）三条路径，VAAPI 会跳过 NVIDIA 的 DRM 节点并尝试 Intel iHD/i965。所有硬解都不可用或启动失败时最终回退 CPU 软件转码（显式 `gpu` 模式不会自动回退，显式 `software` 可直接强制 CPU）。带旋转元数据的视频用软件校正方向。服务端会校验首个 HLS 分片的音频和起始时间，避免生成浏览器和 iOS 无法播放的坏流。
@@ -112,4 +112,4 @@ GPU 硬解需要当前用户能访问 `/dev/dri`（NVIDIA 还需要驱动、`/de
 - Docker Compose：`docker compose up -d --build`
 - Linux 直接运行：`git pull` 后执行 `./service.sh restart ...`
 - 当前服务版本：`0.19.12`
-- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.5` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。
+- iOS 客户端：使用 GitHub Releases 中最新 `ios-v0.5.6` 的未签名 IPA，通过 TrollStore/AppSync/Filza 等安装；App 内左上角齿轮修改服务器地址。

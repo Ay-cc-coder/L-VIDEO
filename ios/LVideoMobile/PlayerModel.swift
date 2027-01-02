@@ -458,7 +458,9 @@ final class PlayerModel: ObservableObject {
         let direct = quality == "original" && item.canDirectPlay && allowDirectPlay && allowDirect
         lastLoadRequestedDirect = direct
         let requestedMode = direct ? "direct" : "transcode"
-        client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target, window: 60.0) { [weak self] result in
+        // 原生端使用单个持续增长的 EVENT HLS 会话。不再每 60 秒结束并替换
+        // AVPlayerItem，避免窗口边界处的卡顿；服务端首分片就绪即返回。
+        client.play(itemID: item.id, mode: requestedMode, quality: quality, start: target, continuous: true) { [weak self] result in
             guard let self = self else { return }
             guard serial == self.requestSerial, !self.stopped else {
                 if case .success(let data) = result, let token = data.session {
@@ -553,6 +555,8 @@ final class PlayerModel: ObservableObject {
         autoPlayOnReady = autoPlay
         displayTime = data.kind == "hls" ? startOffset : requestedStart
         if data.kind == "hls" {
+            // 当前默认使用持续 EVENT 会话，服务端不返回 window_end；
+            // 保留对旧服务端有限窗口响应的兼容处理。
             hlsWindowEnd = data.windowEnd
             if let seek = data.seek, seek > 0.05 {
                 pendingSeek = max(0, seek - startOffset)
@@ -613,7 +617,8 @@ final class PlayerModel: ObservableObject {
         if mode == "hls",
            let windowEnd = hlsWindowEnd,
            windowEnd < duration - 0.5 {
-            // 原生端使用有限窗口：窗口末尾自动接下一段，不能当成整个视频结束。
+            // 兼容仍返回有限窗口的旧服务端：窗口末尾自动接下一段，
+            // 不能当成整个视频结束。持续 EVENT 会话没有 window_end，不会走这里。
             displayTime = windowEnd
             saveProgress(finished: false, force: true)
             if consumePrefetchedResponse(expectedStart: windowEnd) {
