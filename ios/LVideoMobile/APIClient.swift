@@ -173,7 +173,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.5", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {
@@ -268,7 +268,7 @@ final class APIClient {
         guard let url = resolveURL("/api/session/\(escaped)/stop") else { return }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "POST"
-        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.5", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
     }
 
@@ -283,7 +283,7 @@ final class APIClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.5", forHTTPHeaderField: "X-LVideo-Client")
         if let body = body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

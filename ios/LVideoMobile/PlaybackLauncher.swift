@@ -52,9 +52,10 @@ enum PlaybackLauncher {
     }
 
     static func initialQuality(for item: MediaItem, alwaysTranscode: Bool) -> String {
-        // 默认先请求完整原始文件；服务端拒绝或 AVPlayer 不支持该封装/编码时，
-        // PlayerModel 会自动回退到服务器转码。
-        if !alwaysTranscode { return "original" }
+        // 只对服务端确认可直接播放的封装/编码请求原画直连。
+        // HEVC 10-bit MP4、MKV 等在 AVPlayer 中可能“有声音没画面”且不报错，
+        // 不能只依赖失败回退，必须从一开始就走服务器转码。
+        if !alwaysTranscode && item.canDirectPlay { return "original" }
         let height = item.video?.displayHeight ?? item.video?.height ?? 0
         if height >= 1080 { return "1080" }
         if height >= 720 { return "720" }
