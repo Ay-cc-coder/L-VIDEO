@@ -6,12 +6,14 @@ import Combine
 struct LibraryView: View {
     @StateObject private var store: LibraryStore
     @StateObject private var mangaStore: MangaStore
+    @StateObject private var pendingStore: PendingDeletionStore
     @State private var query = ""
     @State private var selectedCategory: String?
     @State private var detailItem: MediaItem?
     @State private var selectedSeries: AnimeSeries?
     @State private var deleteCandidate: MediaItem?
     @State private var showSettings = false
+    @State private var showPendingDeletions = false
     @State private var refreshTimer: Timer?
     @State private var selectedSection: LibrarySection = .film
     @ObservedObject private var translations = TitleTranslationStore.shared
@@ -29,6 +31,7 @@ struct LibraryView: View {
         _store = StateObject(wrappedValue: library)
         // 漫画与视频共用同一个 APIClient，切换服务器地址后两边同时生效。
         _mangaStore = StateObject(wrappedValue: MangaStore(client: library.client))
+        _pendingStore = StateObject(wrappedValue: PendingDeletionStore(client: library.client))
     }
 
     private var trimmedQuery: String {
@@ -223,6 +226,12 @@ struct LibraryView: View {
                 Color(UIColor.systemGroupedBackground).ignoresSafeArea()
                 VStack(spacing: 0) {
                     topHeader
+                    if pendingStore.pendingCount > 0 {
+                        PendingDeletionBanner(count: pendingStore.pendingCount) {
+                            pendingStore.loadPending()
+                            showPendingDeletions = true
+                        }
+                    }
                     if selectedSection == .manga {
                         MangaTabView(store: mangaStore, resetToken: mangaPageResetToken)
                     } else {
@@ -236,6 +245,7 @@ struct LibraryView: View {
                 if store.items.isEmpty {
                     store.load()
                 }
+                pendingStore.refreshSummary()
                 startAutoRefresh()
             }
             .onDisappear {
@@ -244,6 +254,7 @@ struct LibraryView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 store.silentRefresh()
+                pendingStore.refreshSummary()
             }
             .onChange(of: query) { _ in
                 // 搜索词变化后回到第 1 页。
@@ -272,6 +283,8 @@ struct LibraryView: View {
                 animePage = 1
                 mangaPageResetToken += 1
                 mangaStore.resetForServerChange()
+                pendingStore.resetForServerChange()
+                pendingStore.refreshSummary()
                 if selectedSection == .manga {
                     mangaStore.load()
                 }
@@ -284,6 +297,11 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showSettings) {
                 ServerSettingsView(store: store)
+            }
+            .sheet(isPresented: $showPendingDeletions, onDismiss: {
+                pendingStore.refreshSummary()
+            }) {
+                PendingDeletionView(store: pendingStore)
             }
             .alert(item: $deleteCandidate) { item in
                 Alert(
@@ -734,6 +752,7 @@ struct LibraryView: View {
         guard refreshTimer == nil else { return }
         let timer = Timer(timeInterval: 20, repeats: true) { _ in
             store.silentRefresh()
+            pendingStore.refreshSummary()
         }
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer

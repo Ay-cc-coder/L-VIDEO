@@ -1413,7 +1413,7 @@ class LinkSyncMonitorTests(unittest.TestCase):
             self.assertIsNotNone(saved)
             self.assertEqual(len(saved), 1)
 
-    def test_library_missing_deletes_source_and_task_after_grace(self) -> None:
+    def test_library_missing_waits_for_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             source, library, _, _ = self._files(base)
@@ -1435,22 +1435,27 @@ class LinkSyncMonitorTests(unittest.TestCase):
                 app._link_sync_cycle()
                 self.assertTrue(source.exists())
                 self.assertIsNotNone(app._link_load_map()[0]["pending_since"])
+                # 超过旧宽限期也不能自动删除，必须由用户确认。
                 group = app._link_load_map()[0]
                 group["pending_since"] = server._now() - 120
                 app._link_save_map([group])
                 app._link_sync_cycle()
+                self.assertTrue(source.exists())
+                self.assertEqual(FakeRpc.removed, [])
+                result = app.link_sync_delete(group["key"])
             finally:
                 server.TransmissionRpc = original
+            self.assertTrue(result["deleted"])
             self.assertFalse(source.exists())
             self.assertEqual(FakeRpc.removed, [([1], True)])
             self.assertEqual(app._link_load_map(), [])
 
-    def test_source_missing_deletes_library(self) -> None:
+    def test_source_missing_waits_for_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             source, library, _, _ = self._files(base)
             size = source.stat().st_size
-            group = self._group(source, library, pending=server._now() - 120)
+            group = self._group(source, library)
             source.unlink()
             app = self._app(base, {}, self._snapshot(size))
             app._link_save_map([group])
@@ -1465,21 +1470,111 @@ class LinkSyncMonitorTests(unittest.TestCase):
             server.TransmissionRpc = FakeRpc
             try:
                 app._link_sync_cycle()
+                self.assertTrue(library.exists())
+                saved = app._link_load_map()
+                self.assertIsNotNone(saved[0]["pending_since"])
+                result = app.link_sync_delete(saved[0]["key"])
             finally:
                 server.TransmissionRpc = original
+            self.assertTrue(result["deleted"])
             self.assertFalse(library.exists())
+            self.assertEqual(app._link_load_map(), [])
 
-    def test_task_missing_deletes_local_files(self) -> None:
+    def test_task_missing_waits_for_confirmation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             source, library, _, _ = self._files(base)
-            group = self._group(source, library, pending=server._now() - 120)
+            group = self._group(source, library)
             app = self._app(base, {}, self._snapshot(source.stat().st_size, present=False))
             app._link_save_map([group])
             app._link_sync_cycle()
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            saved = app._link_load_map()
+            self.assertIsNotNone(saved[0]["pending_since"])
+            result = app.link_sync_delete(saved[0]["key"])
+            self.assertTrue(result["deleted"])
             self.assertFalse(source.exists())
             self.assertFalse(library.exists())
             self.assertEqual(app._link_load_map(), [])
+
+    def test_pending_summary_and_detail_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            library.unlink()
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            pending = app.link_sync_pending()
+            self.assertEqual(pending["pending"], 1)
+            self.assertEqual(pending["task_errors"], [])
+            item = pending["items"][0]
+            self.assertEqual(item["title"], "movie.mp4")
+            self.assertEqual(
+                [entry["status"] for entry in item["source_paths"]],
+                ["ok"],
+            )
+            self.assertEqual(
+                [entry["status"] for entry in item["libraries"]],
+                ["missing"],
+            )
+            self.assertEqual(
+                [entry["status"] for entry in item["torrents"]],
+                ["present"],
+            )
+            self.assertIn(str(library), item["missing_libraries"])
+            self.assertEqual(item["missing_sources"], [])
+            self.assertEqual(app.link_sync_summary()["pending"], 1)
+
+    def test_keep_ignores_repeat_and_restore_clears_ignore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            library.unlink()
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            key = app._link_load_map()[0]["key"]
+            result = app.link_sync_ignore(key)
+            self.assertTrue(result["ignored"])
+            saved = app._link_load_map()[0]
+            self.assertIsNone(saved["pending_since"])
+            self.assertTrue(saved["ignored_signature"])
+
+            app._link_sync_cycle()
+            saved = app._link_load_map()[0]
+            self.assertIsNone(saved["pending_since"])
+            self.assertEqual(app.link_sync_summary()["pending"], 0)
+            with self.assertRaises(server.ApiError) as raised:
+                app.link_sync_delete(key)
+            self.assertEqual(raised.exception.status, 409)
+            self.assertTrue(source.exists())
+
+            os.link(source, library)
+            app._link_sync_cycle(force_refresh=True)
+            saved = app._link_load_map()[0]
+            self.assertIsNone(saved["pending_since"])
+            self.assertEqual(saved["ignored_signature"], "")
+
+    def test_confirm_delete_rechecks_and_keeps_restored_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            library.unlink()
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            self.assertIsNotNone(app._link_load_map()[0]["pending_since"])
+            os.link(source, library)
+            result = app.link_sync_delete(app._link_load_map()[0]["key"])
+            self.assertTrue(result["resolved"])
+            self.assertFalse(result["deleted"])
+            self.assertTrue(source.exists())
+            self.assertTrue(library.exists())
+            self.assertIsNone(app._link_load_map()[0]["pending_since"])
 
     def test_torrent_moved_from_qbittorrent_to_transmission_keeps_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1595,7 +1690,7 @@ class LinkSyncMonitorTests(unittest.TestCase):
             self.assertEqual(len(saved), 1)
             self.assertIn(str(new_library), saved[0]["libraries"].values())
 
-    def test_multi_large_video_torrent_is_not_auto_deleted(self) -> None:
+    def test_multi_large_video_torrent_blocks_confirmed_delete(self) -> None:
         class FakeRpc:
             removed = []
             def __init__(self, *args, **kwargs):
@@ -1635,8 +1730,13 @@ class LinkSyncMonitorTests(unittest.TestCase):
             server.TransmissionRpc = FakeRpc
             try:
                 app._link_sync_cycle()
+                self.assertTrue(source.exists())
+                self.assertIsNotNone(app._link_load_map()[0]["pending_since"])
+                with self.assertRaises(server.ApiError) as raised:
+                    app.link_sync_delete(group["key"])
             finally:
                 server.TransmissionRpc = original
+            self.assertEqual(raised.exception.status, 409)
             self.assertTrue(source.exists())
             self.assertEqual(FakeRpc.removed, [])
             self.assertIsNotNone(app._link_load_map())
@@ -1649,6 +1749,146 @@ class LinkSyncMonitorTests(unittest.TestCase):
             app = self._app(base, {}, self._snapshot(source.stat().st_size))
             app._link_save_map([group])
             app.forget_link_library("lib-a")
+            self.assertEqual(app._link_load_map(), [])
+
+    def test_cycle_publishes_pending_summary(self) -> None:
+        class FakeBroker:
+            def __init__(self) -> None:
+                self.events: list[tuple[str, dict]] = []
+
+            def publish(self, event: str, payload: dict) -> None:
+                self.events.append((event, payload))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self._files(base)
+            library.unlink()
+            group = self._group(source, library)
+            app = self._app(base, {}, self._snapshot(source.stat().st_size))
+            app.broker = FakeBroker()
+            app._link_save_map([group])
+            app._link_sync_cycle()
+            events = [payload for name, payload in app.broker.events if name == "link-sync"]
+            self.assertTrue(events)
+            self.assertEqual(events[-1]["pending"], 1)
+            self.assertEqual(events[-1]["ignored"], 0)
+
+
+class LinkSyncHttpApiTests(unittest.TestCase):
+    monitor = LinkSyncMonitorTests()
+
+    def _server(self, app) -> str:
+        class Handler(server.Handler):
+            pass
+
+        Handler.app = app  # type: ignore[assignment]
+        httpd = server.ThreadingServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    @staticmethod
+    def _post(url: str, payload: dict, content_type: str | None = "application/json"):
+        headers = {"Content-Type": content_type} if content_type else {}
+        return urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+
+    def test_summary_pending_detail_and_ignore_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self.monitor._files(base)
+            library.unlink()
+            group = self.monitor._group(source, library, pending=server._now())
+            app = self.monitor._app(base, {}, self.monitor._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            base_url = self._server(app)
+
+            with urllib.request.urlopen(base_url + "/api/link-sync/summary", timeout=10) as response:
+                summary = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(summary["pending"], 1)
+
+            with urllib.request.urlopen(base_url + "/api/link-sync/pending", timeout=10) as response:
+                pending = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(pending["pending"], 1)
+            item = pending["items"][0]
+            self.assertEqual(item["source_paths"][0]["status"], "ok")
+            self.assertEqual(item["libraries"][0]["status"], "missing")
+            self.assertEqual(item["torrents"][0]["status"], "present")
+
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(
+                    self._post(
+                        base_url + "/api/link-sync/delete",
+                        {"key": group["key"]},
+                    ),
+                    timeout=10,
+                )
+            self.assertEqual(raised.exception.code, 400)
+
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(
+                    self._post(
+                        base_url + "/api/link-sync/ignore",
+                        {"key": group["key"]},
+                        content_type=None,
+                    ),
+                    timeout=10,
+                )
+            self.assertEqual(raised.exception.code, 415)
+
+            with urllib.request.urlopen(
+                self._post(base_url + "/api/link-sync/ignore", {"key": group["key"]}),
+                timeout=10,
+            ) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            self.assertTrue(result["ignored"])
+            self.assertTrue(source.exists())
+            with urllib.request.urlopen(base_url + "/api/link-sync/summary", timeout=10) as response:
+                summary = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(summary["pending"], 0)
+            self.assertEqual(summary["ignored"], 1)
+
+    def test_confirmed_delete_endpoint_removes_source_and_task(self) -> None:
+        class FakeRpc:
+            removed = []
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def remove(self, ids, delete_data=True):
+                FakeRpc.removed.append((ids, delete_data))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            source, library, _, _ = self.monitor._files(base)
+            library.unlink()
+            group = self.monitor._group(source, library, pending=server._now())
+            app = self.monitor._app(base, {}, self.monitor._snapshot(source.stat().st_size))
+            app._link_save_map([group])
+            base_url = self._server(app)
+            original = server.TransmissionRpc
+            server.TransmissionRpc = FakeRpc
+            try:
+                with urllib.request.urlopen(
+                    self._post(
+                        base_url + "/api/link-sync/delete",
+                        {"key": group["key"], "confirm": True},
+                    ),
+                    timeout=10,
+                ) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+            finally:
+                server.TransmissionRpc = original
+            self.assertTrue(result["deleted"])
+            self.assertFalse(source.exists())
+            self.assertEqual(FakeRpc.removed, [([1], True)])
             self.assertEqual(app._link_load_map(), [])
 
 

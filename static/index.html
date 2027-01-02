@@ -77,6 +77,20 @@
   </header>
 
   <main class="main" id="main">
+    <button class="link-sync-banner" id="linkSyncBanner" type="button" hidden aria-live="polite">
+      <span class="link-sync-banner-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+          <path d="M12 3.6 21.4 19.8H2.6L12 3.6Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M12 9.2v5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+          <circle cx="12" cy="16.8" r="1.1" fill="currentColor"/>
+        </svg>
+      </span>
+      <span class="link-sync-banner-copy">
+        <strong id="linkSyncBannerTitle">发现待确认的文件缺失</strong>
+        <span id="linkSyncBannerText">点击查看种子、源文件和库内硬链接状态</span>
+      </span>
+      <span class="link-sync-banner-cta">查看详情</span>
+    </button>
     <nav class="media-switch" id="mediaSwitch" role="tablist" aria-label="媒体分类切换">
       <button class="media-switch-btn is-active" type="button" data-media-type="影视" role="tab" aria-selected="true">影视</button>
       <button class="media-switch-btn" type="button" data-media-type="动漫" role="tab" aria-selected="false">动漫</button>
@@ -313,6 +327,26 @@
     </div>
   </dialog>
 
+  <!-- 待确认删除 -->
+  <dialog class="settings-dialog link-sync-dialog" id="linkSyncDialog" aria-labelledby="linkSyncTitle">
+    <div class="settings-dialog-content">
+      <div class="settings-head">
+        <div>
+          <h2 id="linkSyncTitle">待确认删除</h2>
+          <p class="settings-lead">检测到文件或种子缺失。请先核对下载器中的种子任务、源文件和库内硬链接状态，再决定是否清理剩余内容。选择“保留文件”会忽略本次提醒，不删除任何内容；确认删除会移除下载器任务并删除剩余的硬链接文件。</p>
+        </div>
+        <button class="settings-close" id="linkSyncClose" type="button" aria-label="关闭待确认删除">×</button>
+      </div>
+      <div class="link-sync-toolbar">
+        <p class="link-sync-summary" id="linkSyncSummary"></p>
+        <button class="btn btn-secondary" id="linkSyncRefresh" type="button">刷新状态</button>
+      </div>
+      <div class="link-sync-warning" id="linkSyncWarning" hidden></div>
+      <div class="link-sync-list" id="linkSyncList"></div>
+      <p class="link-sync-status" id="linkSyncStatus" role="status"></p>
+    </div>
+  </dialog>
+
   <!-- 同分类列表 -->
   <div class="sheet-layer category-layer" id="categoryLayer" hidden>
     <section class="category-sheet" id="categorySheet" role="dialog" aria-modal="true" aria-labelledby="categoryTitle" tabindex="-1">
@@ -533,7 +567,7 @@
           <input type="checkbox" id="settingsDeleteSource">
           <span class="settings-switch-copy">
             <strong>启用联动删除与三方监控</strong>
-            <small>删除硬链接时联动清理；外部删除种子/源文件/硬链接后约 1 分钟同步其余两处。</small>
+            <small>删除硬链接时可联动清理；外部删除种子/源文件/硬链接后不再自动删除，而是先挂起并在 WebUI/App 顶部提示，由你确认是否删除。</small>
           </span>
         </label>
 
@@ -595,7 +629,7 @@
         </section>
       </div>
       <p class="settings-note" id="settingsSourceInfo"></p>
-      <p class="settings-note">三方监控每 5 分钟做一次轻量检查，完整映射每 30 分钟或库内容变化时刷新；发现缺失后在下一轮确认并同步。网页删除弹窗取消勾选“同时删除源文件”或 App 删除属于明确只删库内硬链接，会退出该条链路的自动监控；在 Transmission/qBittorrent 或文件系统中删除任意一处才会触发同步。</p>
+      <p class="settings-note">三方监控每 5 分钟做一次轻量检查，完整映射每 30 分钟或库内容变化时刷新；发现文件、硬链接或种子任务缺失时不会自动删除，而是先在 WebUI/App 顶部挂起提醒，确认删除前会再次核对完整映射和文件状态。网页删除弹窗取消勾选“同时删除源文件”或 App 删除属于明确只删库内硬链接，会退出该条链路的自动监控；在 Transmission/qBittorrent 或文件系统中删除任意一处才会触发提醒。</p>
       <p class="settings-error" id="settingsError" role="alert" hidden></p>
       <p class="settings-status" id="settingsStatus" hidden></p>
       <div class="settings-actions">

@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Optional
 
 APP_NAME = "L-VIDEO"
-APP_VERSION = "0.19.11"
+APP_VERSION = "0.19.12"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
@@ -6486,6 +6486,7 @@ class App:
             self.settings_store.save(updated)
             self._apply_runtime_settings(updated)
             self._link_reset_map_locked()
+            self._link_publish_summary()
             return self.settings_public()
 
     def _source_candidate_path(self, base_dir: str, name: str) -> Optional[Path]:
@@ -6865,6 +6866,7 @@ class App:
                 if isinstance(raw.get("pending_since"), (int, float))
                 else None
             ),
+            "ignored_signature": str(raw.get("ignored_signature") or ""),
         }
 
     def _link_group_to_json(self, group: dict[str, Any]) -> dict[str, Any]:
@@ -6885,6 +6887,7 @@ class App:
             "first_seen": group.get("first_seen"),
             "last_seen": group.get("last_seen"),
             "pending_since": group.get("pending_since"),
+            "ignored_signature": str(group.get("ignored_signature") or ""),
         }
 
     def _link_root_signature(self) -> list[dict[str, Any]]:
@@ -7078,6 +7081,7 @@ class App:
                         "first_seen": now,
                         "last_seen": now,
                         "pending_since": None,
+                        "ignored_signature": "",
                     }
                     groups[key] = group
                 source_path = str(row.get("source_path") or "")
@@ -7179,16 +7183,20 @@ class App:
         missing = False
         source_missing = False
         library_missing = False
+        missing_sources: list[str] = []
+        missing_libraries: list[str] = []
         for path in group["source_paths"]:
             state = self._link_path_state(path, group["source_dev"], group["source_inode"])
             if state == "missing":
                 source_missing = True
+                missing_sources.append(path)
             elif state != "ok":
                 changed.append(path)
         for path in group["libraries"].values():
             state = self._link_path_state(path, group["source_dev"], group["source_inode"])
             if state == "missing":
                 library_missing = True
+                missing_libraries.append(path)
             elif state != "ok":
                 changed.append(path)
         # A library/source path may be renamed by MDC while the same inode is still
@@ -7196,11 +7204,13 @@ class App:
         if source_missing:
             if current and current.get("source_paths"):
                 source_missing = False
+                missing_sources = []
             else:
                 missing = True
         if library_missing:
             if current and current.get("libraries"):
                 library_missing = False
+                missing_libraries = []
             else:
                 missing = True
         path_missing = source_missing or library_missing
@@ -7215,9 +7225,25 @@ class App:
                 torrent_present = True
         # 同一条目可能同时挂在 qB 和 TR 上；只要还有一个种子任务存在，
         # 就不把其中一个任务的消失当成整份资源被删除。迁移常见于保种切换。
-        if torrent_known and not torrent_present:
+        torrent_missing = torrent_known and not torrent_present
+        if torrent_missing:
             missing = True
-        return {"missing": missing, "changed": changed, "path_missing": path_missing}
+        signature = ""
+        if missing:
+            parts: list[str] = []
+            parts.extend(f"source:{path}" for path in sorted(missing_sources))
+            parts.extend(f"library:{path}" for path in sorted(missing_libraries))
+            if torrent_missing:
+                parts.append("torrents:none")
+            signature = hashlib.sha256(
+                "\n".join(parts).encode("utf-8", "surrogateescape")
+            ).hexdigest()
+        return {
+            "missing": missing,
+            "changed": changed,
+            "path_missing": path_missing,
+            "signature": signature,
+        }
 
     def _link_merge_group(self, previous: dict[str, Any], current: dict[str, Any]) -> None:
         for path in list(previous["source_paths"]):
@@ -7297,7 +7323,7 @@ class App:
         for _, task, current_task in present:
             files = self._link_task_file_entries(str(task.get("manager") or ""), current_task)
             if files is None:
-                _log("三方监控：读取 qBittorrent 文件列表失败，跳过本轮")
+                _log("三方监控：读取 qBittorrent 文件列表失败，跳过删除")
                 return False
             large = [
                 entry for entry in files
@@ -7307,7 +7333,7 @@ class App:
             if (target_size >= 50 * 1024 * 1024 and len(large) > 1) or (
                 target_size < 50 * 1024 * 1024 and large
             ):
-                _log("三方监控：对应种子包含其他较大视频，跳过自动清理")
+                _log("三方监控：对应种子包含其他较大视频，跳过删除")
                 return False
         transmission_ids: list[int] = []
         qbittorrent_hashes: list[str] = []
@@ -7360,7 +7386,7 @@ class App:
             self._link_cleanup_parents(Path(path), [self.source_root])
         for path in libraries.values():
             self._link_cleanup_parents(Path(path), list(getattr(self.library, "roots", [])))
-        _log(f"三方监控：已同步删除 {len(source_paths)} 个源路径、{len(libraries)} 个库内硬链接和 {len(present)} 个种子任务")
+        _log(f"三方监控：已删除 {len(source_paths)} 个源路径、{len(libraries)} 个库内硬链接和 {len(present)} 个种子任务")
         return True
 
     def _link_library_revision(self) -> Optional[int]:
@@ -7389,8 +7415,9 @@ class App:
                 group["first_seen"] = now
             group["last_seen"] = now
             group["pending_since"] = None
+            group["ignored_signature"] = ""
 
-    def _link_sync_cycle(self) -> None:
+    def _link_sync_cycle(self, *, force_refresh: bool = False) -> None:
         with self._link_sync_lock:
             if not self.delete_source_enabled or not self.source_root.is_dir():
                 return
@@ -7410,11 +7437,13 @@ class App:
                 self._link_sync_last_refresh = _now()
                 self._link_sync_last_revision = self._link_library_revision()
                 _log(f"三方监控已建立基线：{len(current_groups)} 组硬链接")
+                self._link_publish_summary()
                 return
             saved_roots = self._link_load_root_signature()
             if saved_roots != self._link_root_signature():
                 self._link_reset_map_locked()
                 _log("三方监控：源目录或软件库挂载点发生变化，下一轮重建基线")
+                self._link_publish_summary()
                 return
             previous = {group["key"]: group for group in previous_list}
             current_groups: dict[str, dict[str, Any]] = {}
@@ -7422,7 +7451,8 @@ class App:
             revision = self._link_library_revision()
             now = _now()
             if (
-                self._link_sync_last_refresh <= 0.0
+                force_refresh
+                or self._link_sync_last_refresh <= 0.0
                 or now - float(self._link_sync_last_refresh) >= 1800.0
                 or self._link_sync_last_revision != revision
             ):
@@ -7432,7 +7462,6 @@ class App:
                     return
                 self._link_absorb_groups(previous, current_groups)
                 refreshed = True
-            removed_keys: set[str] = set()
             for key, group in list(previous.items()):
                 self._link_reconcile_torrents(group, snapshot, hash_index)
                 current = current_groups.get(key)
@@ -7443,9 +7472,11 @@ class App:
                 if (
                     anomaly["missing"]
                     and not refreshed
+                    and group.get("pending_since") is None
+                    and not group.get("ignored_signature")
                 ):
-                    # 路径或种子任务缺失时先用一次完整映射，排除 MDC 重命名、
-                    # qB/TR 之间迁移种子、或种子重建后 hash 变化的情况。
+                    # 首次发现缺失时先用完整映射排除 MDC 重命名、qB/TR 迁移或
+                    # 种子重建；确认后只等待用户决定，不再自动删除。
                     current_groups, mapping_errors = self._link_current_groups()
                     if mapping_errors:
                         _log("三方监控：读取下载器映射失败，跳过本轮：" + "；".join(mapping_errors))
@@ -7459,17 +7490,19 @@ class App:
                         _log(f"三方监控：记录路径 inode 已变化，跳过该组：{group.get('key')}")
                         continue
                 if anomaly["missing"]:
+                    signature = str(anomaly.get("signature") or "")
+                    if group.get("ignored_signature") and group["ignored_signature"] == signature:
+                        group["pending_since"] = None
+                        continue
                     if group.get("pending_since") is None:
                         group["pending_since"] = _now()
-                        _log(f"三方监控：发现文件或种子缺失，等待确认：{group.get('key')}")
-                    elif _now() - float(group["pending_since"]) >= 60.0:
-                        if self._link_delete_group(group, current, snapshot):
-                            previous.pop(key, None)
-                            removed_keys.add(key)
+                        _log(f"三方监控：发现文件或种子缺失，等待用户在 WebUI/App 确认：{group.get('key')}")
+                    group["ignored_signature"] = ""
                     continue
                 group["pending_since"] = None
+                group["ignored_signature"] = ""
             for key, current in current_groups.items():
-                if key in previous or key in removed_keys:
+                if key in previous:
                     continue
                 self._link_prepare_baseline({key: current})
                 previous[key] = current
@@ -7477,6 +7510,241 @@ class App:
                 self._link_sync_last_refresh = now
                 self._link_sync_last_revision = revision
             self._link_save_map(list(previous.values()))
+            self._link_publish_summary()
+
+    def _link_publish_summary(self) -> None:
+        broker = getattr(self, "broker", None)
+        if broker is None:
+            return
+        try:
+            summary = self.link_sync_summary()
+        except Exception:
+            return
+        broker.publish("link-sync", summary)
+
+    def link_sync_summary(self) -> dict[str, Any]:
+        with self._link_sync_lock:
+            previous_list = self._link_load_map() or []
+            pending = sum(
+                1 for group in previous_list
+                if group.get("pending_since") is not None
+            )
+            ignored = sum(
+                1 for group in previous_list
+                if group.get("ignored_signature")
+            )
+            return {
+                "ok": True,
+                "pending": pending,
+                "ignored": ignored,
+                "updated_at": _now(),
+            }
+
+    def _link_pending_item(
+        self,
+        group: dict[str, Any],
+        snapshot: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        source_dev = _safe_int(group.get("source_dev")) or 0
+        source_inode = _safe_int(group.get("source_inode")) or 0
+        source_items = []
+        for path in sorted(group.get("source_paths") or []):
+            source_items.append({
+                "path": path,
+                "name": Path(path).name,
+                "status": self._link_path_state(path, source_dev, source_inode),
+            })
+        library_items = []
+        for library_id, path in sorted((group.get("libraries") or {}).items()):
+            library_items.append({
+                "id": library_id,
+                "path": path,
+                "name": Path(path).name,
+                "status": self._link_path_state(path, source_dev, source_inode),
+            })
+        torrent_items = []
+        for identity, task in sorted((group.get("torrents") or {}).items()):
+            manager = str(task.get("manager") or "")
+            manager_snapshot = snapshot.get(manager)
+            if manager_snapshot is None:
+                status = "unknown"
+            elif identity in manager_snapshot:
+                status = "present"
+            else:
+                status = "missing"
+            torrent_items.append({
+                "identity": identity,
+                "manager": manager,
+                "id": task.get("id"),
+                "hash": str(task.get("hash") or ""),
+                "name": str(task.get("name") or ""),
+                "status": status,
+            })
+        title = ""
+        if library_items:
+            title = library_items[0]["name"]
+        elif source_items:
+            title = source_items[0]["name"]
+        elif torrent_items:
+            title = torrent_items[0]["name"] or torrent_items[0]["identity"]
+        return {
+            "key": group.get("key"),
+            "title": title or str(group.get("key") or "未命名"),
+            "size": int(group.get("size") or 0),
+            "first_seen": group.get("first_seen"),
+            "last_seen": group.get("last_seen"),
+            "pending_since": group.get("pending_since"),
+            "source_paths": source_items,
+            "libraries": library_items,
+            "torrents": torrent_items,
+            "missing_sources": [
+                item["path"] for item in source_items if item["status"] == "missing"
+            ],
+            "missing_libraries": [
+                item["path"] for item in library_items if item["status"] == "missing"
+            ],
+            "missing_torrents": [
+                item["identity"] for item in torrent_items if item["status"] == "missing"
+            ],
+            "changed_paths": [
+                item["path"]
+                for item in [*source_items, *library_items]
+                if item["status"] == "changed"
+            ],
+        }
+
+    def link_sync_pending(self) -> dict[str, Any]:
+        if getattr(self, "delete_source_enabled", False):
+            # 打开待处理列表时强制做一次完整映射，避免展示已被迁移/重命名解决的旧提醒。
+            self._link_sync_cycle(force_refresh=True)
+        with self._link_sync_lock:
+            previous_list = self._link_load_map() or []
+            snapshot, task_errors = self._link_manager_snapshot()
+            pending_groups = [
+                group for group in previous_list
+                if group.get("pending_since") is not None
+            ]
+            items = [
+                self._link_pending_item(group, snapshot)
+                for group in pending_groups
+            ]
+            ignored = sum(
+                1 for group in previous_list
+                if group.get("ignored_signature")
+            )
+            return {
+                "ok": True,
+                "pending": len(items),
+                "ignored": ignored,
+                "items": items,
+                "task_errors": task_errors,
+                "updated_at": _now(),
+            }
+
+    def _link_recheck_pending_locked(
+        self,
+        group: dict[str, Any],
+    ) -> tuple[Optional[dict[str, Any]], dict[str, Any], dict[str, dict[str, dict[str, Any]]]]:
+        current_groups, mapping_errors = self._link_current_groups()
+        if mapping_errors:
+            raise ApiError(502, "读取下载器映射失败，请稍后重试：" + "；".join(mapping_errors))
+        snapshot, task_errors = self._link_manager_snapshot()
+        if task_errors:
+            raise ApiError(502, "读取种子任务失败，请稍后重试：" + "；".join(task_errors))
+        hash_index = self._link_snapshot_hash_index(snapshot)
+        current = current_groups.get(str(group.get("key") or ""))
+        if current is not None:
+            self._link_merge_group(group, current)
+        self._link_reconcile_torrents(group, snapshot, hash_index)
+        anomaly = self._link_group_anomaly(group, current, snapshot)
+        return current, anomaly, snapshot
+
+    def link_sync_ignore(self, key: str) -> dict[str, Any]:
+        key = str(key or "").strip()
+        if not key:
+            raise ApiError(400, "缺少待处理记录标识")
+        with self._link_sync_lock:
+            previous = self._link_load_map()
+            if previous is None:
+                raise ApiError(404, "待处理记录不存在")
+            group = next((item for item in previous if item.get("key") == key), None)
+            if group is None:
+                raise ApiError(404, "待处理记录不存在")
+            _current, anomaly, _snapshot = self._link_recheck_pending_locked(group)
+            if anomaly["missing"]:
+                group["pending_since"] = None
+                group["ignored_signature"] = str(anomaly.get("signature") or "")
+                ignored = True
+                resolved = False
+                message = "已保留文件，并忽略本次缺失提醒"
+            else:
+                group["pending_since"] = None
+                group["ignored_signature"] = ""
+                ignored = False
+                resolved = True
+                message = "文件已恢复，无需删除"
+            self._link_save_map(previous)
+        self._link_publish_summary()
+        _log(f"三方监控：用户选择保留文件（{key}）")
+        return {
+            "ok": True,
+            "key": key,
+            "ignored": ignored,
+            "resolved": resolved,
+            "message": message,
+        }
+
+    def link_sync_delete(self, key: str) -> dict[str, Any]:
+        key = str(key or "").strip()
+        if not key:
+            raise ApiError(400, "缺少待处理记录标识")
+        with self._link_sync_lock:
+            previous = self._link_load_map()
+            if previous is None:
+                raise ApiError(404, "待处理记录不存在")
+            group = next((item for item in previous if item.get("key") == key), None)
+            if group is None:
+                raise ApiError(404, "待处理记录不存在")
+            if group.get("pending_since") is None:
+                raise ApiError(409, "该记录已不在待确认状态，请刷新列表")
+            current, anomaly, snapshot = self._link_recheck_pending_locked(group)
+            if anomaly["changed"]:
+                raise ApiError(409, "文件状态已变化，请刷新待处理列表后再决定")
+            if not anomaly["missing"]:
+                group["pending_since"] = None
+                group["ignored_signature"] = ""
+                self._link_save_map(previous)
+                self._link_publish_summary()
+                return {
+                    "ok": True,
+                    "key": key,
+                    "deleted": False,
+                    "resolved": True,
+                    "message": "缺失已恢复，未执行删除",
+                }
+            if not self._link_delete_group(group, current, snapshot):
+                self._link_save_map(previous)
+                self._link_publish_summary()
+                raise ApiError(
+                    409,
+                    "删除未完成：该种子可能包含其他较大视频，或下载器操作失败；请到下载器手动处理",
+                )
+            self._link_save_map([item for item in previous if item.get("key") != key])
+        self._link_publish_summary()
+        _log(f"三方监控：用户确认删除（{key}）")
+        request_refresh = getattr(self.library, "request_refresh", None)
+        if callable(request_refresh):
+            try:
+                request_refresh()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "key": key,
+            "deleted": True,
+            "resolved": False,
+            "message": "已删除剩余的源文件和库内硬链接，并移除对应种子任务",
+        }
 
     def forget_link_library(self, item_id: str) -> None:
         with self._link_sync_lock:
@@ -7489,6 +7757,8 @@ class App:
                     self._link_save_map(kept)
                 except OSError:
                     pass
+                else:
+                    self._link_publish_summary()
 
     def test_transmission(self) -> dict[str, Any]:
         with self._settings_lock:
@@ -8421,6 +8691,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             self._send_json(200, app.status())
             return
+        if path == "/api/link-sync/summary":
+            self._send_json(200, app.link_sync_summary())
+            return
+        if path == "/api/link-sync/pending":
+            self._send_json(200, app.link_sync_pending())
+            return
         if path == "/api/settings":
             self._send_json(200, app.settings_public())
             return
@@ -8727,6 +9003,29 @@ class Handler(BaseHTTPRequestHandler):
             if result.get("cleanup_errors"):
                 _log(f"清理空文件夹失败：{result['cleanup_errors']}")
             self._send_json(200, {"ok": True, **result, "library": snapshot})
+            return
+        if path in ("/api/link-sync/delete", "/api/link-sync/ignore"):
+            if not body:
+                raise ApiError(400, "请求缺少内容")
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                raise ApiError(415, "请求需要 application/json")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "请求内容不是有效的 JSON")
+            if not isinstance(payload, dict):
+                raise ApiError(400, "请求内容格式错误")
+            key = str(payload.get("key") or "").strip()
+            if not key:
+                raise ApiError(400, "缺少待处理记录标识")
+            if path == "/api/link-sync/delete":
+                if payload.get("confirm") is not True:
+                    raise ApiError(400, "删除请求需要 confirm=true 明确确认")
+                result = app.link_sync_delete(key)
+            else:
+                result = app.link_sync_ignore(key)
+            self._send_json(200, result)
             return
         if path == "/api/update":
             self._require_update_token()

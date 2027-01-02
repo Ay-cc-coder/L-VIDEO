@@ -173,7 +173,7 @@ final class APIClient {
     func fetchSubtitle(url: URL, completion: @escaping (Result<String, Error>) -> Void) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
         request.setValue("text/vtt", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { data, response, error in
             let result: Result<String, Error>
             if let error = error {
@@ -212,13 +212,63 @@ final class APIClient {
         }
     }
 
+    /// 顶部延迟删除提示的轻量摘要。
+    func linkSyncSummary(completion: @escaping (Result<LinkSyncSummaryResponse, Error>) -> Void) {
+        guard let url = resolveURL("/api/link-sync/summary") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, timeout: 20, completion: completion)
+    }
+
+    /// 服务端打开面板时会强制刷新一次完整映射，给足超时。
+    func linkSyncPending(completion: @escaping (Result<LinkSyncPendingResponse, Error>) -> Void) {
+        guard let url = resolveURL("/api/link-sync/pending") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        request(url: url, method: "GET", body: nil, timeout: 300, completion: completion)
+    }
+
+    func linkSyncDelete(
+        key: String,
+        completion: @escaping (Result<LinkSyncActionResponse, Error>) -> Void
+    ) {
+        guard let url = resolveURL("/api/link-sync/delete") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        let body: [String: Any] = ["key": key, "confirm": true]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(APIClientError(message: "无法构造删除请求")))
+            return
+        }
+        request(url: url, method: "POST", body: data, timeout: 300, completion: completion)
+    }
+
+    func linkSyncIgnore(
+        key: String,
+        completion: @escaping (Result<LinkSyncActionResponse, Error>) -> Void
+    ) {
+        guard let url = resolveURL("/api/link-sync/ignore") else {
+            completion(.failure(APIClientError(message: "服务器地址无效")))
+            return
+        }
+        let body: [String: Any] = ["key": key]
+        guard let data = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(APIClientError(message: "无法构造保留请求")))
+            return
+        }
+        request(url: url, method: "POST", body: data, timeout: 300, completion: completion)
+    }
+
     func stopSession(_ token: String) {
         guard !token.isEmpty else { return }
         let escaped = token.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token
         guard let url = resolveURL("/api/session/\(escaped)/stop") else { return }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "POST"
-        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
         URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
     }
 
@@ -233,7 +283,7 @@ final class APIClient {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("LVideoMobile/0.5.3", forHTTPHeaderField: "X-LVideo-Client")
+        request.setValue("LVideoMobile/0.5.4", forHTTPHeaderField: "X-LVideo-Client")
         if let body = body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

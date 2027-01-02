@@ -90,6 +90,12 @@
     titleCollator: new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' }),
     emptyRootsRendered: '',
     mediaType: '影视',
+    linkSyncSummary: { pending: 0 },
+    linkSyncPending: [],
+    linkSyncTaskErrors: [],
+    linkSyncRequest: 0,
+    linkSyncBusyKey: null,
+    linkSyncReturnFocus: null,
     manga: null,
     mangaLoaded: false,
     mangaLoading: false,
@@ -132,6 +138,9 @@
       'seriesDialog', 'seriesClose', 'seriesTitle', 'seriesMeta', 'seriesPlayAll', 'seriesProgress',
       'seriesEpisodes', 'mediaPagination', 'mediaPrev', 'mediaPageInfo', 'mediaNext',
       'mangaPagination', 'mangaPrev', 'mangaPageInfo', 'mangaNext',
+      'linkSyncBanner', 'linkSyncBannerTitle', 'linkSyncBannerText',
+      'linkSyncDialog', 'linkSyncClose', 'linkSyncRefresh', 'linkSyncSummary',
+      'linkSyncWarning', 'linkSyncList', 'linkSyncStatus',
       'organizeClose', 'organizeSource', 'organizeSummary', 'organizeList', 'organizePreview',
       'organizeRun', 'organizeStatus',
       'scanState', 'scanText', 'sortSelect', 'refreshBtn', 'skeletonGrid',
@@ -191,6 +200,7 @@
     updateSearchUI();
     render();
     void loadStatus({ silent: true });
+    void loadLinkSyncSummary({ silent: true });
     void loadLibrary({ initial: true });
     if (isMangaMode()) {
       void loadManga();
@@ -569,6 +579,9 @@
       window.setInterval(() => {
         if (!document.hidden && isMangaMode()) void loadManga({ silent: true });
       }, FALLBACK_POLL_MS);
+      window.setInterval(() => {
+        if (!document.hidden) void loadLinkSyncSummary({ silent: true });
+      }, FALLBACK_POLL_MS);
       return;
     }
     const source = new EventSource('/api/events');
@@ -607,11 +620,19 @@
         );
       }
     });
+    source.addEventListener('link-sync', (event) => {
+      try {
+        updateLinkSyncBanner(JSON.parse(event.data));
+      } catch (error) {
+        console.warn('待确认删除事件解析失败', error);
+      }
+    });
     source.onopen = () => {
       const reconnect = state.eventsOpenedOnce;
       state.eventsConnected = true;
       state.eventsOpenedOnce = true;
       if (reconnect || !state.status) void loadStatus({ silent: true });
+      if (reconnect) void loadLinkSyncSummary({ silent: true });
       updateScanUI();
     };
     source.onerror = () => {
@@ -869,6 +890,20 @@
       });
     } catch (error) {
       return '刚刚';
+    }
+  }
+
+  function formatDateTime(epochSeconds) {
+    try {
+      return new Date(epochSeconds * 1000).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+    } catch (error) {
+      return '—';
     }
   }
 
@@ -3017,6 +3052,256 @@
     statusRow(appSection, '说明', '扫描只读；可在详情页或卡片菜单手动删除本地视频文件并清理空文件夹');
   }
 
+  // ---- 待确认删除 ----
+
+  function updateLinkSyncBanner(summary) {
+    const pending = Math.max(0, Number(summary && summary.pending) || 0);
+    state.linkSyncSummary = { ...(summary || {}), pending };
+    if (!els.linkSyncBanner) return;
+    els.linkSyncBanner.hidden = pending <= 0;
+    if (pending > 0) {
+      els.linkSyncBannerTitle.textContent = `发现 ${pending} 项待确认的文件/种子缺失`;
+      els.linkSyncBannerText.textContent = '点击查看种子、源文件和库内硬链接状态，再决定是否删除';
+    }
+  }
+
+  async function loadLinkSyncSummary({ silent = true } = {}) {
+    try {
+      const data = await api('/api/link-sync/summary', { timeoutMs: 15000 });
+      updateLinkSyncBanner(data);
+    } catch (error) {
+      if (!silent) showToast((error && error.message) || '读取待确认删除失败');
+    }
+  }
+
+  function setLinkSyncStatus(message, isError = false) {
+    if (!els.linkSyncStatus) return;
+    els.linkSyncStatus.textContent = message || '';
+    els.linkSyncStatus.classList.toggle('is-error', Boolean(isError));
+  }
+
+  function setLinkSyncActionsDisabled(disabled) {
+    if (els.linkSyncRefresh) els.linkSyncRefresh.disabled = Boolean(disabled);
+    if (els.linkSyncClose) els.linkSyncClose.disabled = Boolean(disabled);
+    if (!els.linkSyncList) return;
+    for (const button of els.linkSyncList.querySelectorAll('button')) {
+      button.disabled = Boolean(disabled);
+    }
+  }
+
+  function linkSyncPathStatusLabel(status) {
+    if (status === 'ok') return '正常';
+    if (status === 'missing') return '缺失';
+    if (status === 'changed') return '已变化';
+    return '未知';
+  }
+
+  function linkSyncTorrentStatusLabel(status) {
+    if (status === 'present') return '存在';
+    if (status === 'missing') return '缺失';
+    return '未知';
+  }
+
+  function appendLinkSyncStatusGroup(parent, title, entries, kind) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const group = makeEl('div', 'link-sync-status-group');
+    group.appendChild(makeEl('p', 'link-sync-status-title', title));
+    for (const entry of entries) {
+      const status = String((entry && entry.status) || 'unknown');
+      const row = makeEl('div', `link-sync-status-row is-${status}`);
+      const copy = makeEl('div', 'link-sync-status-copy');
+      if (kind === 'torrent') {
+        copy.appendChild(makeEl('span', 'link-sync-status-name', entry.name || entry.identity || '未命名种子'));
+        const meta = [
+          entry.manager,
+          entry.hash ? `hash ${String(entry.hash).slice(0, 12)}` : '',
+        ].filter(Boolean).join(' · ');
+        copy.appendChild(makeEl('span', 'link-sync-path', meta));
+      } else {
+        copy.appendChild(makeEl('span', 'link-sync-status-name', entry.name || entry.path || '未命名文件'));
+        copy.appendChild(makeEl('span', 'link-sync-path', entry.path || ''));
+      }
+      row.appendChild(copy);
+      const label = kind === 'torrent'
+        ? linkSyncTorrentStatusLabel(status)
+        : linkSyncPathStatusLabel(status);
+      row.appendChild(makeEl('span', `link-sync-state is-${status}`, label));
+      group.appendChild(row);
+    }
+    parent.appendChild(group);
+  }
+
+  function renderLinkSyncDialog(data) {
+    if (!els.linkSyncDialog) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    state.linkSyncPending = items;
+    state.linkSyncTaskErrors = Array.isArray(data.task_errors)
+      ? data.task_errors.filter(Boolean).map(String)
+      : [];
+    const pending = Math.max(0, Number(data.pending) || items.length);
+    els.linkSyncSummary.textContent = pending > 0
+      ? `共 ${pending} 项待确认`
+      : '当前没有待确认项';
+    if (els.linkSyncWarning) {
+      if (state.linkSyncTaskErrors.length) {
+        els.linkSyncWarning.hidden = false;
+        els.linkSyncWarning.textContent = `部分下载器状态读取失败，请稍后刷新：${state.linkSyncTaskErrors.join('；')}`;
+      } else {
+        els.linkSyncWarning.hidden = true;
+        els.linkSyncWarning.textContent = '';
+      }
+    }
+    const fragment = document.createDocumentFragment();
+    if (pending === 0) {
+      fragment.appendChild(makeEl('div', 'link-sync-empty', '当前没有待处理的文件或种子缺失。'));
+    }
+    for (const item of items) {
+      const card = makeEl('article', 'link-sync-item');
+      const titleBox = makeEl('div', 'link-sync-item-titlebox');
+      titleBox.appendChild(makeEl('h3', 'link-sync-item-title', item.title || item.key || '未命名文件'));
+      const metaParts = [];
+      if (item.pending_since) metaParts.push(`检测于 ${formatDateTime(item.pending_since)}`);
+      if (item.size) metaParts.push(formatBytes(item.size));
+      titleBox.appendChild(makeEl('p', 'link-sync-item-meta', metaParts.join(' · ') || '等待处理'));
+      const badges = makeEl('div', 'link-sync-badges');
+      if ((item.missing_sources || []).length) {
+        badges.appendChild(makeEl('span', 'link-sync-badge', '源文件缺失'));
+      }
+      if ((item.missing_libraries || []).length) {
+        badges.appendChild(makeEl('span', 'link-sync-badge', '库内硬链接缺失'));
+      }
+      if ((item.missing_torrents || []).length) {
+        badges.appendChild(makeEl('span', 'link-sync-badge is-warn', '种子任务缺失'));
+      }
+      if ((item.changed_paths || []).length) {
+        badges.appendChild(makeEl('span', 'link-sync-badge is-warn', '文件状态已变化'));
+      }
+      if (badges.childElementCount) titleBox.appendChild(badges);
+      card.appendChild(titleBox);
+      appendLinkSyncStatusGroup(card, '源文件', item.source_paths, 'path');
+      appendLinkSyncStatusGroup(card, '库内硬链接', item.libraries, 'path');
+      appendLinkSyncStatusGroup(card, '种子任务', item.torrents, 'torrent');
+      const actions = makeEl('div', 'link-sync-actions');
+      const keep = makeEl('button', 'btn btn-secondary', '保留文件');
+      keep.type = 'button';
+      keep.title = '保留源文件、库内硬链接和种子任务，并忽略本次缺失提醒';
+      keep.addEventListener('click', () => void handleLinkSyncKeep(item));
+      const remove = makeEl('button', 'btn btn-danger', '确认删除');
+      remove.type = 'button';
+      remove.addEventListener('click', () => void handleLinkSyncDelete(item));
+      if (state.linkSyncBusyKey) {
+        keep.disabled = true;
+        remove.disabled = true;
+      }
+      actions.appendChild(keep);
+      actions.appendChild(remove);
+      card.appendChild(actions);
+      fragment.appendChild(card);
+    }
+    els.linkSyncList.replaceChildren(fragment);
+  }
+
+  function openLinkSyncDialog(trigger) {
+    if (!els.linkSyncDialog) return;
+    state.linkSyncReturnFocus = trigger || document.activeElement;
+    if (!els.linkSyncDialog.open) els.linkSyncDialog.showModal();
+    syncBodyLock();
+    setLinkSyncStatus('');
+    void loadLinkSyncPending({ showLoading: true });
+  }
+
+  function closeLinkSyncDialog() {
+    if (state.linkSyncBusyKey) return;
+    if (!els.linkSyncDialog || !els.linkSyncDialog.open) return;
+    els.linkSyncDialog.close();
+  }
+
+  async function loadLinkSyncPending({ showLoading = true } = {}) {
+    if (!els.linkSyncDialog) return;
+    const request = ++state.linkSyncRequest;
+    if (showLoading) {
+      els.linkSyncSummary.textContent = '正在检查下载器、源文件和库内硬链接状态…';
+      els.linkSyncList.replaceChildren();
+      if (els.linkSyncWarning) {
+        els.linkSyncWarning.hidden = true;
+        els.linkSyncWarning.textContent = '';
+      }
+      setLinkSyncStatus('');
+    }
+    els.linkSyncRefresh.disabled = true;
+    try {
+      const data = await api('/api/link-sync/pending', { timeoutMs: 180000 });
+      if (request !== state.linkSyncRequest) return;
+      renderLinkSyncDialog(data);
+      updateLinkSyncBanner({ ...data, pending: data.pending || 0 });
+      setLinkSyncStatus('');
+    } catch (error) {
+      if (request !== state.linkSyncRequest) return;
+      els.linkSyncSummary.textContent = '读取失败';
+      els.linkSyncList.replaceChildren();
+      if (els.linkSyncWarning) els.linkSyncWarning.hidden = true;
+      setLinkSyncStatus((error && error.message) || '读取失败', true);
+    } finally {
+      if (request === state.linkSyncRequest) els.linkSyncRefresh.disabled = false;
+    }
+  }
+
+  async function runLinkSyncAction(kind, item) {
+    const key = item && item.key;
+    if (!key || state.linkSyncBusyKey) return;
+    state.linkSyncBusyKey = key;
+    setLinkSyncActionsDisabled(true);
+    setLinkSyncStatus(kind === 'delete' ? '正在删除剩余文件和种子任务…' : '正在保留文件并忽略本次提醒…');
+    let ok = false;
+    let message = '';
+    try {
+      const data = await api(
+        `/api/link-sync/${kind === 'delete' ? 'delete' : 'ignore'}`,
+        {
+          method: 'POST',
+          body: kind === 'delete' ? { key, confirm: true } : { key },
+          timeoutMs: 180000,
+        }
+      );
+      ok = true;
+      message = (data && data.message)
+        || (kind === 'delete' ? '已确认删除' : '已保留文件');
+    } catch (error) {
+      message = (error && error.message) || '操作失败';
+    }
+    state.linkSyncBusyKey = null;
+    if (!ok) {
+      setLinkSyncActionsDisabled(false);
+      setLinkSyncStatus(message, true);
+      return;
+    }
+    state.linkSyncPending = state.linkSyncPending.filter((entry) => entry.key !== key);
+    renderLinkSyncDialog({
+      items: state.linkSyncPending,
+      pending: state.linkSyncPending.length,
+      task_errors: state.linkSyncTaskErrors,
+    });
+    updateLinkSyncBanner({ pending: state.linkSyncPending.length });
+    setLinkSyncStatus(message);
+    showToast(message, 3200);
+    void loadLinkSyncSummary({ silent: true });
+  }
+
+  function handleLinkSyncDelete(item) {
+    if (!item || !item.key || state.linkSyncBusyKey) return;
+    const title = item.title || item.key || '该文件';
+    const confirmed = window.confirm(
+      `确认删除「${title}」剩余的源文件、库内硬链接和对应种子任务？\n\n此操作不可撤销。`
+    );
+    if (!confirmed) return;
+    void runLinkSyncAction('delete', item);
+  }
+
+  function handleLinkSyncKeep(item) {
+    if (!item || !item.key || state.linkSyncBusyKey) return;
+    void runLinkSyncAction('ignore', item);
+  }
+
   // ---- 播放器 ----
 
   function isIsoItem(item) {
@@ -4527,11 +4812,13 @@
     const mangaOpen = Boolean(els.mangaReaderDialog && els.mangaReaderDialog.open);
     const organizeOpen = Boolean(els.organizeDialog && els.organizeDialog.open);
     const seriesOpen = Boolean(els.seriesDialog && els.seriesDialog.open);
+    const linkSyncOpen = Boolean(els.linkSyncDialog && els.linkSyncDialog.open);
     const locked = deleteOpen
       || settingsOpen
       || mangaOpen
       || organizeOpen
       || seriesOpen
+      || linkSyncOpen
       || !els.categoryLayer.hidden
       || !els.detailLayer.hidden
       || !els.statusLayer.hidden
@@ -4542,8 +4829,8 @@
       if (node) node.inert = locked;
     }
     // 播放器打开时，详情页位于其下方，不应再接收键盘焦点。
-    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden || deleteOpen || settingsOpen;
-    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden || deleteOpen || settingsOpen;
+    els.detailLayer.inert = playerOpen || !els.statusLayer.hidden || deleteOpen || settingsOpen || linkSyncOpen;
+    els.categoryLayer.inert = playerOpen || !els.statusLayer.hidden || !els.detailLayer.hidden || deleteOpen || settingsOpen || linkSyncOpen;
     els.statusLayer.inert = playerOpen || settingsOpen;
   }
 
@@ -4854,6 +5141,36 @@
       state.organizePreview = null;
       syncBodyLock();
     });
+    if (els.linkSyncBanner) {
+      els.linkSyncBanner.addEventListener('click', (event) => openLinkSyncDialog(event.currentTarget));
+    }
+    if (els.linkSyncDialog) {
+      els.linkSyncClose.addEventListener('click', closeLinkSyncDialog);
+      els.linkSyncRefresh.addEventListener('click', () => {
+        void loadLinkSyncPending({ showLoading: true });
+      });
+      els.linkSyncDialog.addEventListener('cancel', (event) => {
+        if (state.linkSyncBusyKey) {
+          event.preventDefault();
+        }
+      });
+      els.linkSyncDialog.addEventListener('click', (event) => {
+        if (event.target === els.linkSyncDialog && !state.linkSyncBusyKey) {
+          closeLinkSyncDialog();
+        }
+      });
+      els.linkSyncDialog.addEventListener('close', () => {
+        state.linkSyncRequest += 1;
+        state.linkSyncBusyKey = null;
+        const returnFocus = state.linkSyncReturnFocus;
+        state.linkSyncReturnFocus = null;
+        syncBodyLock();
+        if (returnFocus && returnFocus.isConnected && !returnFocus.hidden && returnFocus.offsetParent !== null) {
+          window.requestAnimationFrame(() => returnFocus.focus({ preventScroll: true }));
+        }
+        void loadLinkSyncSummary({ silent: true });
+      });
+    }
     els.emptyStatusBtn.addEventListener('click', (event) => openStatus(event.currentTarget));
     els.statusClose.addEventListener('click', closeStatus);
     els.detailClose.addEventListener('click', () => closeDetail());
